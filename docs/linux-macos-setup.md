@@ -172,7 +172,8 @@ References: [Ubuntu package management](https://documentation.ubuntu.com/server/
 and [Tauri Debian file packaging](https://v2.tauri.app/distribute/debian/).
 
 For portable Linux packages, build on the
-oldest supported distribution (the workflow uses Ubuntu 22.04). A package built
+oldest supported distribution (the workflow uses Ubuntu 24.04; 22.04 lacks the
+PipeWire 1.x headers the screen-capture bindings need). A package built
 locally on Ubuntu 26.04 is only a local test artifact, not proof of compatibility
 with older distributions. Fedora development is supported by the setup script;
 RPM/AppImage distribution is not included in this workflow.

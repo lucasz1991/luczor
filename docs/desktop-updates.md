@@ -53,7 +53,8 @@ updater switched off. The `Luczor Local Test` identity never updates itself.
 4. Tag the released commit: `git tag v<version>` and push the tag.
 
 Local fallback (e.g. a Windows build made on a workstation): build with
-`pnpm tauri build --bundles nsis --config src-tauri/tauri.updater.conf.json`
+`pnpm tauri build --bundles nsis --config src-tauri/tauri.updater.conf.json --config src-tauri/tauri.updater-key.conf.json`
+(the second file contains only `{"plugins":{"updater":{"pubkey":"<content of luczor-updater.key.pub>"}}}` and is ignored by git)
 with `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` and
 `LUCZOR_UPDATER_PUBKEY` set, then upload the bundle and its `.sig`:
 

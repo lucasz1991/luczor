@@ -47,7 +47,8 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundle: nsis
             pattern: bundle/nsis/*-setup.exe
-          - os: ubuntu-22.04
+          # libspa 0.10 (PipeWire bindings) needs the PipeWire 1.x headers of 24.04.
+          - os: ubuntu-24.04
             platform: linux-x86_64-deb
             target: x86_64-unknown-linux-gnu
             bundle: deb
@@ -102,10 +103,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node scripts/prepare-voice-runtime.mjs
       - name: Build signed updater bundle
+        shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --config src-tauri/tauri.updater.conf.json
+        run: |
+          set -euo pipefail
+          # The bundler checks the signature against plugins.updater.pubkey; the committed
+          # config keeps it empty, so the public key is supplied for this build only.
+          node -e 'require("fs").writeFileSync("src-tauri/tauri.updater-key.conf.json", JSON.stringify({ plugins: { updater: { pubkey: process.env.LUCZOR_UPDATER_PUBKEY } } }))'
+          pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --config src-tauri/tauri.updater.conf.json --config src-tauri/tauri.updater-key.conf.json
       - name: Collect bundle and signature
         shell: bash
         run: |

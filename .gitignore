@@ -29,3 +29,5 @@ LOCAL_NOTES.md
 .env.voice
 .env.local-model
 target/
+# Build-only updater public key overlay (docs/desktop-updates.md)
+src-tauri/tauri.updater-key.conf.json

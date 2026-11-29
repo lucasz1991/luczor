@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          # libspa 0.10 (PipeWire bindings) needs the PipeWire 1.x headers of 24.04.
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             bundle: deb
           # Per architecture: the bundled repository LSP uses the host's Node runtime.
