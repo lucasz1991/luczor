@@ -1,8 +1,9 @@
-import { reactive } from 'vue'
+import { markRaw, reactive, type Raw } from 'vue'
+import { createLocalMediaFiles } from '@/components/media/mediaFiles'
 
 export type ChatPlaygroundTab = {
   id: string
-  kind: 'files' | 'browser' | 'terminal' | 'file'
+  kind: 'files' | 'browser' | 'terminal' | 'file' | 'media'
   title: string
   path?: string
   url?: string
@@ -13,6 +14,7 @@ export type ChatPlaygroundTab = {
 
 export type ChatPlaygroundState = {
   tabs: ChatPlaygroundTab[]
+  mediaFiles: Raw<ReturnType<typeof createLocalMediaFiles>> | null
   activeTabId: string
   expandedDirectories: Set<string>
   directories: Map<string, Array<{ path: string; name: string; kind: string; bytes: number }>>
@@ -26,6 +28,7 @@ export function chatPlaygroundToolSessionId(projectId: string, conversationId: s
 
 function initialState(): ChatPlaygroundState {
   return reactive({
+    mediaFiles: null,
     tabs: [
       { id: 'files', kind: 'files', title: 'Dateien' },
       { id: 'browser', kind: 'browser', title: 'Browser' },
@@ -48,6 +51,7 @@ export function getChatPlaygroundState(projectId: string, conversationId: string
 }
 
 export function appendPlaygroundTab(state: ChatPlaygroundState, tab: ChatPlaygroundTab): void {
+  if (tab.kind === 'media') state.mediaFiles ??= markRaw(createLocalMediaFiles())
   const existing = state.tabs.find(item => item.id === tab.id)
   if (existing) {
     Object.assign(existing, tab)
@@ -69,6 +73,17 @@ export function closePlaygroundTab(state: ChatPlaygroundState, tabId: string): v
   if (tabId === 'files') return
   const index = state.tabs.findIndex(tab => tab.id === tabId)
   if (index < 0) return
+  if (state.tabs.at(index)?.kind === 'media') {
+    state.mediaFiles?.dispose()
+    state.mediaFiles = null
+  }
   state.tabs.splice(index, 1)
   if (state.activeTabId === tabId) state.activeTabId = state.tabs[Math.max(0, index - 1)]?.id ?? 'files'
+}
+
+export function clearPlaygroundMedia(): void {
+  for (const state of scopedPlaygrounds.values()) {
+    const tab = state.tabs.find(item => item.kind === 'media')
+    if (tab) closePlaygroundTab(state, tab.id)
+  }
 }

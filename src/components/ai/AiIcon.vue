@@ -1,6 +1,7 @@
 <script setup lang="ts">
 withDefaults(defineProps<{ name?: string; size?: number }>(), { name: 'spark', size: 16 })
 const paths: Record<string, string> = {
+  camera: 'M3 7h4l2-3h6l2 3h4v13H3ZM16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
   spark: 'M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z',
   chevron: 'm9 5 7 7-7 7',
   check: 'm5 12 4 4L19 6',

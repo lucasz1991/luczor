@@ -137,6 +137,8 @@ import BrowserPanel from './components/browser/BrowserPanel.vue'
 import { browserPanel } from '@/services/browserPanel'
 import { useChatPlaygroundHost } from '@/composables/useChatPlaygroundHost'
 import { openPlaygroundNative } from '@/services/chatPlaygroundNative'
+import { clearPlaygroundMedia } from '@/services/chatPlayground'
+import { announceMediaIdentityChange, publishMediaStop } from '@/services/media/windowControls'
 import { useMiniChatHost } from '@/composables/useMiniChatHost'
 import AssistantResponseFooter from '@/components/ai/AssistantResponseFooter.vue'
 import {
@@ -707,7 +709,10 @@ function openSettings(tab: SettingsStartTab = 'server') {
   showSettings.value = true
 }
 
+watch(() => hud.killSwitch, publishMediaStop, { immediate: true, flush: 'sync' })
 const stopAccountRuns = () => {
+  clearPlaygroundMedia()
+  announceMediaIdentityChange()
   clearResearch()
   void chatRuns.stopAll(executionAbortReason('execution_session_changed'))
 }

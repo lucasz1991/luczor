@@ -259,7 +259,7 @@ pub fn open(
         return Ok(binding);
     }
 
-    WebviewWindowBuilder::new(
+    let window = WebviewWindowBuilder::new(
         app,
         CHAT_PLAYGROUND_LABEL,
         WebviewUrl::App("index.html#chat-playground".into()),
@@ -273,12 +273,11 @@ pub fn open(
     .decorations(true)
     .visible(false)
     .build()
-    .map_err(|e| e.to_string())?
-    .show()
     .map_err(|e| e.to_string())?;
-    if let Some(window) = app.get_webview_window(CHAT_PLAYGROUND_LABEL) {
-        window.set_focus().map_err(|e| e.to_string())?;
-    }
+    #[cfg(target_os = "linux")]
+    crate::media_permission::attach(&window).map_err(|e| e.to_string())?;
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())?;
     Ok(binding)
 }
 

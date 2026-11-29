@@ -113,6 +113,7 @@ windows-sys = { version = "0.61.2", features = [
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
 x11rb = "=0.13.2"
 libc = "0.2"
 zbus = { version = "=5.19.0", features = ["blocking-api"] }

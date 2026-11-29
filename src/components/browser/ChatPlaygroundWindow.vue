@@ -4,6 +4,8 @@ import { loadAppearance } from '@/services/appearance'
 import { browserPanel } from '@/services/browserPanel'
 import BrowserPanel from '@/components/browser/BrowserPanel.vue'
 import AiIcon from '@/components/ai/AiIcon.vue'
+import { clearPlaygroundMedia } from '@/services/chatPlayground'
+import { detachedMediaStopped, mediaIdentityKey, mediaStopKey } from '@/services/media/windowControls'
 import {
   disposePlaygroundNative,
   initializePlaygroundNative,
@@ -13,6 +15,7 @@ import {
 
 const error = ref('')
 const ready = ref(false)
+const mediaStopped = ref(true)
 const binding = computed(() => playgroundBinding.value)
 watch(binding, applyBinding)
 
@@ -30,7 +33,14 @@ function reportBindError(reason: unknown) {
   error.value = reason instanceof Error ? reason.message : String(reason)
 }
 
+function updateMediaControls(event: StorageEvent) {
+  if (event.key === mediaIdentityKey || event.key === null) clearPlaygroundMedia()
+  if (event.key === mediaStopKey || event.key === null) mediaStopped.value = detachedMediaStopped()
+}
+
 onMounted(async () => {
+  window.addEventListener('storage', updateMediaControls)
+  mediaStopped.value = detachedMediaStopped()
   document.documentElement.classList.add('chat-playground-window')
   await loadAppearance()
   try {
@@ -43,6 +53,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('storage', updateMediaControls)
+  clearPlaygroundMedia()
   document.documentElement.classList.remove('chat-playground-window')
   // The native child webview closes with this OS window. Do not send a main-window
   // layout update here: it could otherwise hide a browser belonging to another surface.
@@ -66,6 +78,7 @@ onBeforeUnmount(() => {
       :workspace-ready="binding.workspaceReady"
       :mode="binding.mode"
       :kill-switch="binding.killSwitch"
+      :media-stopped="mediaStopped"
       detached
       @bind-folder="requestPlaygroundAction({ type: 'bind_folder' }).catch(reportBindError)"
     />

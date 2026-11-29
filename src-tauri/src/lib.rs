@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(any(target_os = "linux", test))]
+mod media_permission;
 
 use tauri::Manager;
 
@@ -41,6 +43,10 @@ pub fn run() {
             Some(vec![]),
         ))
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                media_permission::attach(&window)?;
+            }
             commands::desktop_control::initialize(app.handle());
             commands::device_jobs::initialize_trust(app.handle());
             #[cfg(debug_assertions)]

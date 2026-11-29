@@ -9,6 +9,7 @@ import { closePlaygroundNative, openPlaygroundNative, requestPlaygroundAction } 
 import { closeToolSession, listToolSessions } from '@/services/tools/toolSessionCoordinator'
 import ChatPlaygroundFiles from '@/components/browser/ChatPlaygroundFiles.vue'
 import ChatPlaygroundTerminal from '@/components/browser/ChatPlaygroundTerminal.vue'
+import MediaPanel from '@/components/media/MediaPanel.vue'
 import { executionGate } from '@/services/executionGate'
 import {
   appendPlaygroundTab,
@@ -31,6 +32,7 @@ const props = defineProps<{
   workspaceReady: boolean
   mode: 'observe' | 'act' | 'unrestricted'
   killSwitch: boolean
+  mediaStopped?: boolean
   suspended?: boolean
   detached?: boolean
 }>()
@@ -65,6 +67,7 @@ const visible = computed(
     isBrowserTab.value &&
     !!activeTab.value.url &&
     !props.suspended &&
+    !showAddMenu.value &&
     !dialogOpen.value &&
     (typeof document === 'undefined' || !document.hidden)
 )
@@ -562,7 +565,9 @@ onBeforeUnmount(() => {
           <strong>{{ activeTab.title }}</strong>
           <span>{{ projectName }} · {{ conversationId ? 'Chat' : 'Arbeitsbereich' }}</span>
         </div>
-        <span class="browser-panel__state" :class="{ 'is-open': opened }">{{ opened ? 'Aktiv' : 'Bereit' }}</span>
+        <span v-if="isBrowserTab" class="browser-panel__state" :class="{ 'is-open': opened }">{{
+          opened ? 'Aktiv' : 'Bereit'
+        }}</span>
         <button
           type="button"
           class="browser-panel__icon"
@@ -601,45 +606,55 @@ onBeforeUnmount(() => {
         </button>
       </header>
 
-      <nav class="browser-panel__tabs" aria-label="Chat-Playground-Tabs">
+      <div class="browser-panel__tab-row" @keydown.esc="showAddMenu = false">
+        <nav class="browser-panel__tabs" aria-label="Chat-Playground-Tabs">
+          <div
+            v-for="tab in playground.tabs"
+            :key="tab.id"
+            class="browser-panel__tab"
+            :class="{ 'is-active': tab.id === activeTab.id }"
+          >
+            <button
+              type="button"
+              class="browser-panel__tab-select"
+              :aria-current="tab.id === activeTab.id ? 'page' : undefined"
+              @click="activateTab(tab)"
+            >
+              <AiIcon
+                :name="
+                  tab.kind === 'files'
+                    ? 'folder'
+                    : tab.kind === 'terminal'
+                      ? 'code'
+                      : tab.kind === 'media'
+                        ? 'camera'
+                        : tab.kind === 'file'
+                          ? 'edit'
+                          : 'panel'
+                "
+                :size="13"
+              />
+              <span>{{ tab.title }}</span>
+            </button>
+            <button
+              v-if="tab.kind !== 'files'"
+              type="button"
+              class="browser-panel__tab-close"
+              :aria-label="`${tab.title} schließen`"
+              title="Tab schließen"
+              @click="removeTab(tab.id)"
+            >
+              <AiIcon name="close" :size="11" />
+            </button>
+          </div>
+        </nav>
         <div
-          v-for="tab in playground.tabs"
-          :key="tab.id"
-          class="browser-panel__tab"
-          :class="{ 'is-active': tab.id === activeTab.id }"
+          class="browser-panel__add"
+          @focusout="
+            !($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) &&
+            (showAddMenu = false)
+          "
         >
-          <button
-            type="button"
-            class="browser-panel__tab-select"
-            :aria-current="tab.id === activeTab.id ? 'page' : undefined"
-            @click="activateTab(tab)"
-          >
-            <AiIcon
-              :name="
-                tab.kind === 'files'
-                  ? 'folder'
-                  : tab.kind === 'terminal'
-                    ? 'code'
-                    : tab.kind === 'file'
-                      ? 'edit'
-                      : 'panel'
-              "
-              :size="13"
-            />
-            <span>{{ tab.title }}</span>
-          </button>
-          <button
-            v-if="tab.kind !== 'files'"
-            type="button"
-            class="browser-panel__tab-close"
-            :aria-label="`${tab.title} schließen`"
-            title="Tab schließen"
-            @click="removeTab(tab.id)"
-          >
-            <AiIcon name="close" :size="11" />
-          </button>
-        </div>
-        <div class="browser-panel__add">
           <button
             type="button"
             class="browser-panel__add-button"
@@ -658,12 +673,23 @@ onBeforeUnmount(() => {
             <button type="button" role="menuitem" @click="addTerminalTab">
               <AiIcon name="code" :size="13" /> Terminal-Tab
             </button>
+            <button type="button" role="menuitem" @click="openTab({ id: 'media', kind: 'media', title: 'Medien' })">
+              <AiIcon name="camera" :size="13" /> Medien
+            </button>
           </div>
         </div>
-      </nav>
+      </div>
 
       <p v-if="browserPanel.error" class="browser-panel__error" role="alert">{{ browserPanel.error }}</p>
       <main class="browser-panel__content">
+        <MediaPanel
+          v-if="playground.mediaFiles"
+          v-show="activeTab.kind === 'media'"
+          :key="chatPlaygroundToolSessionId(projectId, conversationId)"
+          :workspace="playground.mediaFiles"
+          :active="activeTab.kind === 'media' && expanded"
+          :disabled="(detached ? mediaStopped : killSwitch) || suspended"
+        />
         <ChatPlaygroundFiles
           v-if="activeTab.kind === 'files'"
           :project-id="projectId"
@@ -694,7 +720,7 @@ onBeforeUnmount(() => {
           </header>
           <pre>{{ activeTab.content }}</pre>
         </article>
-        <section v-else class="browser-panel__browser">
+        <section v-else-if="isBrowserTab" class="browser-panel__browser">
           <form class="browser-panel__address" @submit.prevent="navigate">
             <input
               id="browser-address"
@@ -887,16 +913,21 @@ onBeforeUnmount(() => {
   cursor: default;
   opacity: 0.45;
 }
+.browser-panel__tab-row {
+  display: flex;
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--playground-line);
+}
 .browser-panel__tabs {
   position: relative;
   display: flex;
   min-height: 36px;
-  flex: 0 0 auto;
+  min-width: 0;
+  flex: 1;
   align-items: stretch;
   gap: 2px;
   padding: 0 10px;
   overflow-x: auto;
-  border-bottom: 1px solid var(--playground-line);
   scrollbar-width: thin;
 }
 .browser-panel__tab {
@@ -950,8 +981,7 @@ onBeforeUnmount(() => {
   margin-inline-end: 4px;
 }
 .browser-panel__add {
-  position: sticky;
-  right: 0;
+  position: relative;
   display: grid;
   flex: 0 0 32px;
   place-items: center;

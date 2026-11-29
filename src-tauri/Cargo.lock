@@ -5808,6 +5808,7 @@ dependencies = [
  "enigo",
  "gio",
  "glib",
+ "gtk",
  "hound",
  "ignore",
  "image",
