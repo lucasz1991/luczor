@@ -102,17 +102,18 @@ jobs:
           workspaces: src-tauri -> target
       - run: pnpm install --frozen-lockfile
       - run: node scripts/prepare-voice-runtime.mjs
-      - name: Build signed updater bundle
+      - name: Updater public key for this build
+        # The bundler checks the signature against plugins.updater.pubkey; the committed
+        # config keeps it empty, so the public key is supplied for this build only.
         shell: bash
+        run: |
+          node -e 'require("fs").writeFileSync("src-tauri/tauri.updater-key.conf.json", JSON.stringify({ plugins: { updater: { pubkey: process.env.LUCZOR_UPDATER_PUBKEY } } }))'
+      - name: Build signed updater bundle
+        # Default shell: Git Bash's GNU tar cannot unpack the Windows build tools.
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          # The bundler checks the signature against plugins.updater.pubkey; the committed
-          # config keeps it empty, so the public key is supplied for this build only.
-          node -e 'require("fs").writeFileSync("src-tauri/tauri.updater-key.conf.json", JSON.stringify({ plugins: { updater: { pubkey: process.env.LUCZOR_UPDATER_PUBKEY } } }))'
-          pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --config src-tauri/tauri.updater.conf.json --config src-tauri/tauri.updater-key.conf.json
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --config src-tauri/tauri.updater.conf.json --config src-tauri/tauri.updater-key.conf.json
       - name: Collect bundle and signature
         shell: bash
         run: |
