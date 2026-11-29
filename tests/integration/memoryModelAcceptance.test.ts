@@ -17,6 +17,9 @@ const isolated = vi.hoisted(() => ({
     config: { baseUrl: 'https://synthetic.invalid', deviceKey: 'synthetic-not-a-real-key', clientId: 'synthetic' },
   },
 }))
+vi.mock('@/services/memory/memoryStateFile', async importOriginal =>
+  (await import('../unit/support/memoryStateFileStoreBridge')).memoryStateFileStoreBridge(await importOriginal())
+)
 vi.mock('@tauri-apps/plugin-store', async () => {
   const fs = await import('node:fs')
   const path = await import('node:path')

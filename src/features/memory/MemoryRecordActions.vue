@@ -133,18 +133,18 @@ const forget = () =>
       : props.record.visibility && props.record.visibility !== 'private'
         ? 'Gelöscht wird die Kopie auf diesem Gerät, ebenso eine eventuell schon übertragene Kopie auf dem Server.'
         : 'Gelöscht wird die Kopie auf diesem Gerät.'
+    const question = isProtected.value
+      ? 'Diese geschützte Erinnerung vergessen? Ihr Inhalt wird dabei nicht angezeigt.'
+      : 'Diese Erinnerung vergessen?'
     const decision = await requestConfirmation(
-      `${isProtected.value ? 'Diese geschützte Erinnerung vergessen? Ihr Inhalt wird dabei nicht angezeigt.' : 'Diese Erinnerung vergessen?'}\n\n${where}\nDanach bleiben ${UNDO_SECONDS} Sekunden für „Rückgängig“; erst dann wird gelöscht.`,
+      `${question}\n\n${where}\nDanach bleiben ${UNDO_SECONDS} Sekunden für „Rückgängig“; erst dann wird gelöscht.`,
       'Luczor – Erinnerung vergessen'
     )
     if (decision.error) error.value = decision.error
     if (!decision.approved) return
     const id = props.record.id
-    deferMemoryForget(
-      `Erinnerung wird in ${UNDO_SECONDS} Sekunden vergessen.`,
-      () => memoryExplorerData.forget(id),
-      [id]
-    )
+    const forgetNow = () => memoryExplorerData.forget(id)
+    deferMemoryForget(`Erinnerung wird in ${UNDO_SECONDS} Sekunden vergessen.`, forgetNow, [id])
   })
 </script>
 

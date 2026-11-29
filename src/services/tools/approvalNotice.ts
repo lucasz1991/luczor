@@ -8,8 +8,9 @@ export const LOCAL_RESULT_NOTICE =
 export const MEMORY_REMEMBER_NOTICE =
   'Speichert den Text dauerhaft als aktive private Erinnerung auf diesem Gerät. Sie wird nicht synchronisiert.'
 export const EXTERNAL_RESULT_NOTICE = 'Das Ergebnis wird an Claude (das externe Hauptmodell) gesendet.'
+/** The agent loop sends Claude only the status of such a call (`withheldResult`), never its result. */
 export const EXTERNAL_RESULT_WITHHELD_NOTICE =
-  'Das Ergebnis bleibt auf diesem Gerät. Claude (das externe Hauptmodell) erhält nur den Hinweis, dass es lokal bleibt.'
+  'Das Ergebnis bleibt auf diesem Gerät. Claude (das externe Hauptmodell) erfährt nur, ob der Aufruf erfolgreich war, und bei einem Fehler den Fehlercode.'
 
 /**
  * Data notice of an approval card. `externalModel` is true when the run that proposed the call sends

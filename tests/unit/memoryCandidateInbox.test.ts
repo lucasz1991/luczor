@@ -1,5 +1,5 @@
 import { effectScope } from 'vue'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 
 vi.mock('@/services/memory/luczorMemory', () => ({ luczorMemory: {} }))
 
@@ -10,6 +10,7 @@ import {
   type CandidateInboxService,
 } from '@/features/memory/candidateInbox'
 import type { CandidatePageOptions, MemoryRecord } from '@/services/memory/luczorMemory'
+import type { ConfirmationResult } from '@/services/confirmation'
 
 function candidate(index: number, patch: Partial<MemoryRecord> = {}): MemoryRecord {
   return {
@@ -85,8 +86,8 @@ describe('memory candidate inbox', () => {
   let records: MemoryRecord[]
   let service: ReturnType<typeof fakeService>
   let standalone: boolean
-  let changed: ReturnType<typeof vi.fn>
-  let confirm: ReturnType<typeof vi.fn>
+  let changed: Mock<() => void>
+  let confirm: Mock<(message: string) => Promise<ConfirmationResult>>
 
   function create() {
     return scope.run(() =>
@@ -105,8 +106,8 @@ describe('memory candidate inbox', () => {
     records = Array.from({ length: 45 }, (_, index) => candidate(index + 1))
     service = fakeService(records)
     standalone = false
-    changed = vi.fn()
-    confirm = vi.fn(async () => ({ approved: true }))
+    changed = vi.fn<() => void>()
+    confirm = vi.fn(async (_message: string): Promise<ConfirmationResult> => ({ approved: true }))
   })
   afterEach(() => {
     scope.stop()
@@ -153,7 +154,10 @@ describe('memory candidate inbox', () => {
     await inbox.accept('c2', 'user')
     expect(service.acceptCandidate).toHaveBeenLastCalledWith('c2', { target: 'user' })
     await inbox.accept('c3', 'project', 'Korrigierter Vorschlag')
-    expect(service.acceptCandidate).toHaveBeenLastCalledWith('c3', { content: 'Korrigierter Vorschlag', target: 'project' })
+    expect(service.acceptCandidate).toHaveBeenLastCalledWith('c3', {
+      content: 'Korrigierter Vorschlag',
+      target: 'project',
+    })
     expect(inbox.records.map(record => record.id)).not.toContain('c1')
     expect(inbox.openCount).toBe(42)
     expect(inbox.totals).toEqual({ user: 14, assistant: 28 })
@@ -270,7 +274,10 @@ describe('memory candidate inbox', () => {
     const today = new Date(2026, 10, 29, 9, 5).getTime()
     const view = { id: 'x1', content: 'Text', fromUser: true, observationCount: 3, updatedAt: today }
     expect(candidateEvidence(view, now)).toMatch(/^Du · 3× gesagt · 09:05$/u)
-    const older = candidateEvidence({ ...view, fromUser: false, observationCount: 1, updatedAt: now - 3 * 86_400_000 }, now)
+    const older = candidateEvidence(
+      { ...view, fromUser: false, observationCount: 1, updatedAt: now - 3 * 86_400_000 },
+      now
+    )
     expect(older.startsWith('Assistent · ')).toBe(true)
     expect(older).not.toContain('gesagt')
     expect(older).toContain('26.11.')

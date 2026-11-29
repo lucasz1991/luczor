@@ -3,6 +3,7 @@ import { validateToolArguments } from './validateArguments'
 import { executionGate } from '@/services/executionGate'
 import { getProjectWorkspace, resolveWorkspacePrincipalId } from '@/services/projectWorkspace'
 import {
+  canShareRepositoryContext,
   getRepositoryExternalPolicy,
   readRepositorySnippets,
   repositoryGraphStatus,
@@ -30,7 +31,12 @@ async function withRepository<T>(ctx: ToolContext, read: (principalId: string) =
   check()
   if (!workspace || workspace.status !== 'ready')
     throw new Error('repository_workspace_unavailable: bind a project folder first.')
-  if (ctx.inferenceTarget !== 'local' && (await getRepositoryExternalPolicy()) !== 'allow_selected')
+  // 'allow_selected' releases evidence to an external model; 'ask' ("Nur nach Freigabe") only when a
+  // person approved exactly this call; 'deny' never. Auto execution and full access are no approval.
+  if (
+    ctx.inferenceTarget !== 'local' &&
+    !canShareRepositoryContext(await getRepositoryExternalPolicy(), ctx.humanApproved === true)
+  )
     throw new Error(
       'repository_external_access_unavailable: local repository evidence is not approved for this external route.'
     )
@@ -56,6 +62,9 @@ const base = {
   requiresApproval: true,
   dataHandling: 'ephemeral' as const,
   retentionPolicy: 'local_only' as const,
+  // withRepository refuses non-local targets unless the repository policy releases evidence:
+  // 'allow_selected', or 'ask' for a call a person approved.
+  externalSafe: true,
   risk: 'sensitive' as const,
   scope: 'project' as const,
   effects: ['read' as const],

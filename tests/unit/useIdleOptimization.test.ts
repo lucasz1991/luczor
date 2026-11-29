@@ -8,6 +8,8 @@ const fixture = vi.hoisted(() => ({
   invalidations: new Set<() => void>(),
   storeChanges: new Map<string, (key?: string) => void>(),
   deferredSubscriptions: new Map<string, Promise<() => void>>(),
+  memorySaved: undefined as ((detail: { maintenance: boolean }) => void) | undefined,
+  memoryEventsAvailable: true,
   unlistenMemory: vi.fn(),
   unlistenSettings: vi.fn(),
   releaseAdmission: vi.fn(),
@@ -36,12 +38,16 @@ vi.mock('@tauri-apps/plugin-store', () => ({
     load: async (file: string) => ({
       onChange: async (callback: (key?: string) => void) => {
         fixture.storeChanges.set(file, callback)
-        return (
-          fixture.deferredSubscriptions.get(file) ??
-          (file === 'luczor.memory.json' ? fixture.unlistenMemory : fixture.unlistenSettings)
-        )
+        return fixture.deferredSubscriptions.get(file) ?? fixture.unlistenSettings
       },
     }),
+  },
+}))
+vi.mock('@/services/memory/memoryStateFile', () => ({
+  onMemoryStateSaved: (listener: (detail: { maintenance: boolean }) => void) => {
+    if (!fixture.memoryEventsAvailable) throw new Error('memory_state_events_unavailable')
+    fixture.memorySaved = listener
+    return fixture.unlistenMemory
   },
 }))
 vi.mock('@/services/agents/idleOptimization', async () => {
@@ -124,6 +130,8 @@ beforeEach(() => {
   fixture.invalidations.clear()
   fixture.storeChanges.clear()
   fixture.deferredSubscriptions.clear()
+  fixture.memorySaved = undefined
+  fixture.memoryEventsAvailable = true
   fixture.context = undefined
   fixture.statusListener = undefined
   fixture.phase = 'running'
@@ -158,16 +166,30 @@ describe('idle optimizer lifecycle and invalidation', () => {
   it('invalidates memory during generation and preserves its own candidate commit', async () => {
     const harness = setup()
     await harness.mount()
-    const memoryChanged = fixture.storeChanges.get('luczor.memory.json')!
-    memoryChanged()
+    const memorySaved = fixture.memorySaved!
+    memorySaved({ maintenance: false })
     expect(fixture.interrupt).toHaveBeenLastCalledWith('memory_changed')
     fixture.interrupt.mockClear()
+    // The optimizer's own maintenance commits never cancel its pass.
+    memorySaved({ maintenance: true })
+    expect(fixture.interrupt).not.toHaveBeenCalled()
     fixture.phase = 'committing'
-    memoryChanged()
+    memorySaved({ maintenance: false })
     expect(fixture.interrupt).not.toHaveBeenCalled()
     fixture.phase = 'cooldown'
-    memoryChanged()
+    memorySaved({ maintenance: false })
     expect(fixture.interrupt).toHaveBeenCalledWith('memory_changed')
+  })
+
+  it('fails closed when memory saves cannot be observed', async () => {
+    fixture.memoryEventsAvailable = false
+    idleOptimizationEnabled.value = true
+    const harness = setup()
+    await harness.mount()
+    expect(idleOptimizationEnabled.value).toBe(false)
+    expect(fixture.storeChanges.has('luczor.settings.json')).toBe(false)
+    expect(fixture.loadSetting).not.toHaveBeenCalled()
+    expect(fixture.start).not.toHaveBeenCalled()
   })
 
   it('resets user idle grace synchronously for typing, busy state and selected project', async () => {
@@ -292,27 +314,25 @@ describe('idle optimizer lifecycle and invalidation', () => {
     expect(fixture.releaseAdmission).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['luczor.memory.json', 'luczor.settings.json'])(
-    'disposes a late %s subscription after unmount without starting',
-    async filename => {
-      const registration = deferred<() => void>()
-      fixture.deferredSubscriptions.set(filename, registration.promise)
-      const harness = setup()
-      const mounted = harness.mount()
-      // Let the async store loads reach the listener handshake.
-      for (let tick = 0; tick < 5; tick++) await nextTick()
-      expect(fixture.storeChanges.has(filename)).toBe(true)
-      harness.unmount()
-      const lateUnlisten = vi.fn()
-      registration.resolve(lateUnlisten)
-      await mounted
-      await nextTick()
-      expect(lateUnlisten).toHaveBeenCalledTimes(1)
-      expect(fixture.start).not.toHaveBeenCalled()
-      expect(fixture.loadSetting).not.toHaveBeenCalled()
-      expect(fixture.unlistenMemory).toHaveBeenCalledTimes(filename === 'luczor.settings.json' ? 1 : 0)
-    }
-  )
+  it('disposes a late luczor.settings.json subscription after unmount without starting', async () => {
+    const registration = deferred<() => void>()
+    fixture.deferredSubscriptions.set('luczor.settings.json', registration.promise)
+    const harness = setup()
+    const mounted = harness.mount()
+    // Let the async store load reach the listener handshake.
+    for (let tick = 0; tick < 5; tick++) await nextTick()
+    expect(fixture.storeChanges.has('luczor.settings.json')).toBe(true)
+    harness.unmount()
+    const lateUnlisten = vi.fn()
+    registration.resolve(lateUnlisten)
+    await mounted
+    await nextTick()
+    expect(lateUnlisten).toHaveBeenCalledTimes(1)
+    expect(fixture.start).not.toHaveBeenCalled()
+    expect(fixture.loadSetting).not.toHaveBeenCalled()
+    // Memory saves are observed synchronously at mount and released with the other listeners.
+    expect(fixture.unlistenMemory).toHaveBeenCalledTimes(1)
+  })
 
   it('does not start from a setting load completed after unmount', async () => {
     const setting = deferred<void>()

@@ -95,6 +95,7 @@ declare module 'vue' {
     StatusOrb: typeof import('./src/components/mini/StatusOrb.vue')['default']
     StreamingText: typeof import('./src/components/ai/StreamingText.vue')['default']
     SystemActivityCharts: typeof import('./src/components/SystemActivityCharts.vue')['default']
+    SystemNoticeBanner: typeof import('./src/components/memory/SystemNoticeBanner.vue')['default']
     SystemStatusPanel: typeof import('./src/components/SystemStatusPanel.vue')['default']
     SystemStatusWindow: typeof import('./src/components/SystemStatusWindow.vue')['default']
     SystemStopButton: typeof import('./src/components/SystemStopButton.vue')['default']

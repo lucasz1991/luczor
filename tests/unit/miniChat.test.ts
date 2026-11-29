@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs'
+import { toRaw } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import { createMiniChatController } from '@/services/miniChat/controller'
 import { miniStatus } from '@/services/miniChat/presentation'
-import { emptyMiniSnapshot } from '@/services/miniChat/types'
+import { emptyMiniSnapshot, type MiniDecision } from '@/services/miniChat/types'
+import { MEMORY_REMEMBER_NOTICE } from '@/services/tools/approvalNotice'
 import type { RunAgentOptions } from '@/services/agent'
 import { executionGate } from '@/services/executionGate'
 import { LocalInferenceError } from '@/services/inference/localModelManager'
@@ -186,6 +189,56 @@ describe('temporary mini chat session', () => {
     await pending
     expect(result).toBe(false)
     expect(controller.state.decision).toBeNull()
+  })
+  it('shows the data notice of the queued call on its approval card', async () => {
+    const decisions: Array<MiniDecision | null> = []
+    const { controller, send } = setup(
+      vi.fn(async options => {
+        options.toolSession!.queue({
+          id: 'remember',
+          name: 'memory_remember',
+          args: { content: 'Antworten kurz halten.' },
+          category: 'app',
+          requiresApproval: true,
+          status: 'proposed',
+          notice: MEMORY_REMEMBER_NOTICE,
+        })
+        options.toolSession!.queue({
+          id: 'plain',
+          name: 'task_list',
+          args: {},
+          category: 'project',
+          requiresApproval: true,
+          status: 'proposed',
+          notice: '',
+        })
+        for (const id of ['remember', 'plain']) {
+          const approval = options.toolSession!.approve(id)
+          decisions.push(structuredClone(toRaw(controller.state.decision)))
+          controller.dispatch({
+            type: 'decide',
+            sessionId: controller.state.sessionId,
+            id: controller.state.decision!.id,
+            approved: true,
+          })
+          await approval
+        }
+        return { finalText: 'Fertig' }
+      })
+    )
+    await send()
+    expect(decisions[0]).toMatchObject({ title: 'memory_remember ausführen?', notice: MEMORY_REMEMBER_NOTICE })
+    expect(decisions[1]).not.toHaveProperty('notice')
+  })
+  it('renders the decision notice in the mini approval card', () => {
+    // MiniChatSurface needs the native window; its card binding is checked at the source.
+    const surface = readFileSync('src/components/mini/MiniChatSurface.vue', 'utf8')
+    const card = surface.slice(
+      surface.indexOf('<ApprovalCard'),
+      surface.indexOf('/>', surface.indexOf('<ApprovalCard'))
+    )
+    expect(card).toContain(':key="`${decision.id}')
+    expect(card).toContain(':notice="decision.notice"')
   })
   it('cancellation settles a pending approval without leaving a spinner', async () => {
     let approved: boolean | undefined

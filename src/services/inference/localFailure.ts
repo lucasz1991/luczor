@@ -16,6 +16,8 @@ const failureCodes = [
   'runtime_progress_timeout',
   'runtime_total_timeout',
   'runtime_start_failed',
+  // Idle work only: the resident runtime is bound to another project's scope (a wait, not a failure).
+  'idle_scope_mismatch',
 ] as const
 
 const stages = ['preparation', 'tokenization', 'generation', 'unknown'] as const
@@ -185,6 +187,8 @@ const codeDescriptions: Partial<Record<LocalFailureCode, string>> = {
     'Die Generierung hat ihr festes Zeitbudget erreicht. Eine kleinere Quellenportion oder ein schnelleres geeignetes Modell verwenden; unvollständige Ergebnisse werden nicht übernommen.',
   runtime_start_failed:
     'Das lokale Modell konnte nicht vorbereitet werden. Installationsstatus, Ressourcen und Runtime-Status prüfen.',
+  idle_scope_mismatch:
+    'Die Leerlauf-Pflege wartet, bis das geladene Modell wieder für dieses Projekt arbeitet. Das ist kein Fehler.',
 }
 
 /** Public text is composed solely from the fixed diagnostic vocabulary and validated counters. */

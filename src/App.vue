@@ -126,6 +126,7 @@ import { getVerifiedAccountSnapshot } from '@/services/accountPrincipal'
 import ContextCards from './components/ai/ContextCards.vue'
 import MemoryCandidateInbox from './components/memory/MemoryCandidateInbox.vue'
 import MemoryUndoToast from './components/memory/MemoryUndoToast.vue'
+import SystemNoticeBanner from './components/memory/SystemNoticeBanner.vue'
 import { createMemoryCandidateInbox } from '@/features/memory/candidateInbox'
 import SelectionActions from './components/ai/SelectionActions.vue'
 import AiIcon from './components/ai/AiIcon.vue'
@@ -3122,6 +3123,9 @@ async function executeChatTurn(
       execution: turnExecution,
       conversationId,
       runId: handle.runId,
+      // Host-supplied chat source for memory_remember evidence; mirrors rememberExchange below.
+      triggerMessageId:
+        resume || (goalInput && !goalInput.foreground) ? undefined : captured.userMessageId || undefined,
       onRunWaiting: async state => {
         await handle.setWaiting(state)
         if (archiveScope)
@@ -4745,6 +4749,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
     />
     <ToastHost />
     <MemoryUndoToast />
+    <SystemNoticeBanner />
   </div>
 </template>
 

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MemoryRecord } from '@/services/memory/luczorMemory'
 
 const mocks = vi.hoisted(() => ({ recall: vi.fn(), recallLocal: vi.fn(), analyze: vi.fn(), remember: vi.fn() }))
@@ -20,6 +20,15 @@ import { validateToolArguments } from '@/services/tools/validateArguments'
 
 const tool = memoryTools[0]!
 const CONTEXT = { projectId: 'project-1' }
+
+// The real write planner, loaded once outside every test's own time budget: transforming the real
+// luczorMemory graph takes seconds while the complete suite transforms many dependencies concurrently.
+let planMemoryWrite: (typeof import('@/services/memory/luczorMemory'))['planMemoryWrite']
+beforeAll(async () => {
+  ;({ planMemoryWrite } = await vi.importActual<typeof import('@/services/memory/luczorMemory')>(
+    '@/services/memory/luczorMemory'
+  ))
+}, 30_000)
 
 function memory(overrides: Partial<MemoryRecord> = {}): MemoryRecord {
   return {
@@ -455,9 +464,6 @@ describe('provider-safe explicit memory recall tool', () => {
   })
 
   it('chooses write intents that the real write planner turns into candidate and active records', async () => {
-    const { planMemoryWrite } = await vi.importActual<typeof import('@/services/memory/luczorMemory')>(
-      '@/services/memory/luczorMemory'
-    )
     const remember = memoryTools.find(item => item.name === 'memory_remember')!
     mocks.remember.mockResolvedValue(memory())
     await remember.execute({ content: 'Die Migration bleibt reversibel.', priority: 'normal' }, CONTEXT)

@@ -177,9 +177,12 @@ export function createMiniChatController(deps: Dependencies) {
     if (state.messages.length > 40) state.messages.splice(0, state.messages.length - 40)
     boundHistory()
     touch()
+    // Data notices of this turn's calls; the agent loop derives them from the resolved tool.
+    const approvalNotices = new Map<string, string>()
     const toolSession: AgentToolSession = {
       queue(call) {
         if (!valid()) return
+        if (call.notice) approvalNotices.set(call.id, call.notice)
         state.tools.push({
           id: call.id,
           name: call.name,
@@ -198,6 +201,7 @@ export function createMiniChatController(deps: Dependencies) {
       approve(id, approvalSignal) {
         const tool = state.tools.find(item => item.id === id)
         if (!valid() || !tool) return Promise.resolve(false)
+        const notice = approvalNotices.get(id)
         return ask(
           {
             id: crypto.randomUUID(),
@@ -205,10 +209,14 @@ export function createMiniChatController(deps: Dependencies) {
             title: `${tool.name} ausführen?`,
             description: `Einmalige Freigabe für ${project.name}.`,
             detail: tool.detail,
+            // An approval here counts as the person's own (humanApproval), e.g. for memory_remember.
+            ...(notice ? { notice } : {}),
           },
           approvalSignal ?? turnExecution.signal
         )
       },
+      // Every call is confirmed by the person in the mini chat.
+      humanApproval: true,
     }
     let latestCheckpoint = continuation
     try {

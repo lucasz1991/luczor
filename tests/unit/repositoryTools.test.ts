@@ -12,7 +12,10 @@ vi.mock('@/services/projectWorkspace', () => ({
   resolveWorkspacePrincipalId: mock.principal,
   getProjectWorkspace: mock.workspace,
 }))
-vi.mock('@/services/repositoryGraph', () => ({
+vi.mock('@/services/repositoryGraph', async importOriginal => ({
+  // The real policy rule; only native graph access and the stored setting are replaced.
+  canShareRepositoryContext: (await importOriginal<typeof import('@/services/repositoryGraph')>())
+    .canShareRepositoryContext,
   repositoryGraphStatus: mock.status,
   searchRepository: mock.search,
   readRepositorySnippets: mock.read,
@@ -111,6 +114,34 @@ describe('repository graph tools', () => {
     await expect(
       tool('repository_search').execute({ query: 'Symbol' }, { ...context, inferenceTarget: 'external' })
     ).resolves.toHaveProperty('hits')
+  })
+
+  it("releases evidence under 'Nur nach Freigabe' only for a call a person approved, never under 'deny'", async () => {
+    const external = { ...context, inferenceTarget: 'external' as const }
+    mock.policy.mockResolvedValue('ask')
+    // Auto execution and full access reach the tool without a person's approval of this call.
+    await expect(
+      tool('repository_search').execute({ query: 'Symbol' }, { ...external, humanApproved: false })
+    ).rejects.toThrow('repository_external_access_unavailable')
+    expect(mock.search).not.toHaveBeenCalled()
+    await expect(
+      tool('repository_search').execute({ query: 'Symbol' }, { ...external, humanApproved: true })
+    ).resolves.toMatchObject({ hits: [{ evidence_id: 'exact-1' }] })
+    await expect(
+      tool('repository_read').execute({ evidence_ids: ['exact-1'] }, { ...external, humanApproved: true })
+    ).resolves.toMatchObject({ snippets: [{ evidence_id: 'exact-1' }] })
+
+    mock.search.mockClear()
+    mock.read.mockClear()
+    mock.policy.mockResolvedValue('deny')
+    await expect(
+      tool('repository_search').execute({ query: 'Symbol' }, { ...external, humanApproved: true })
+    ).rejects.toThrow('repository_external_access_unavailable')
+    await expect(
+      tool('repository_read').execute({ evidence_ids: ['exact-1'] }, { ...external, humanApproved: true })
+    ).rejects.toThrow('repository_external_access_unavailable')
+    expect(mock.search).not.toHaveBeenCalled()
+    expect(mock.read).not.toHaveBeenCalled()
   })
 
   it('discards an answer arriving after Stop', async () => {

@@ -256,6 +256,61 @@ describe('LocalModelManager runtime safety', () => {
     // The earlier foreground evidence stays as it was: idle work never pushes the model into cooldown.
     expect(manager.getHealth(model)).toMatchObject({ state: 'degraded', consecutiveFailures: 1 })
   })
+  it('reports the scope binding when a request reaches native and rolls back only a refused claim', async () => {
+    const model = await release()
+    const finishes: Array<(result: InferenceResult) => void> = []
+    const stream = vi.fn(
+      () =>
+        new Promise<InferenceResult>(resolve => {
+          finishes.push(resolve)
+        })
+    )
+    const transport: LocalRuntimeTransport = { stream, cancel: vi.fn(async () => undefined), stop: vi.fn() }
+    const manager = new LocalModelManager(transport, () => new Date('2026-08-30T12:30:00Z'))
+    const rollback = vi.fn()
+    const binding = { dispatched: vi.fn(() => rollback) }
+    const chat = manager.gateway(model, readiness(model), catalogBinding, 'b'.repeat(64), false, binding)
+    const idle = manager.gateway(model, readiness(model), catalogBinding, 'b'.repeat(64), true, binding)
+    // A request still waiting for the slot has not reached native: cancelling it binds nothing.
+    const running = manager.gateway(model, readiness(model), catalogBinding, 'c'.repeat(64))
+    const first = running.streamChatWithTools({ messages: [] })
+    await vi.waitFor(() => expect(stream).toHaveBeenCalledOnce())
+    const abort = new AbortController()
+    const queued = chat.streamChatWithTools({ messages: [], signal: abort.signal })
+    abort.abort()
+    await expect(queued).rejects.toMatchObject({ name: 'AbortError' })
+    finishes[0]!(successfulResult)
+    await first
+    expect(binding.dispatched).not.toHaveBeenCalled()
+    // Reported right before the native call; success and cancellation keep native's binding.
+    const done = chat.streamChatWithTools({ messages: [] })
+    await vi.waitFor(() => expect(stream).toHaveBeenCalledTimes(2))
+    expect(binding.dispatched).toHaveBeenCalledOnce()
+    finishes[1]!(successfulResult)
+    await done
+    const cancel = new AbortController()
+    const cancelled = idle.streamChatWithTools({ messages: [], signal: cancel.signal })
+    await vi.waitFor(() => expect(stream).toHaveBeenCalledTimes(3))
+    cancel.abort()
+    finishes[2]!(successfulResult)
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+    expect(binding.dispatched).toHaveBeenCalledTimes(2)
+    expect(rollback).not.toHaveBeenCalled()
+    // Native refused the claim: nothing was bound; a scope mismatch is reported as such.
+    stream.mockRejectedValueOnce(new LocalInferenceError('Start failed', 'runtime_start_failed', false, false))
+    await expect(idle.streamChatWithTools({ messages: [] })).rejects.toMatchObject({ code: 'runtime_start_failed' })
+    expect(rollback).toHaveBeenLastCalledWith(false)
+    stream.mockRejectedValueOnce(IDLE_SCOPE_MISMATCH_NATIVE_ERROR)
+    await expect(idle.streamChatWithTools({ messages: [] })).rejects.toMatchObject({ code: 'idle_scope_mismatch' })
+    expect(rollback).toHaveBeenLastCalledWith(true)
+    // A failure after the claim ran on the bound resident and keeps the binding; a refused chat
+    // start is rolled back like a refused idle claim.
+    stream.mockRejectedValueOnce(new LocalInferenceError('Stream failed', 'runtime_stream_failed', true, false))
+    await expect(chat.streamChatWithTools({ messages: [] })).rejects.toMatchObject({ code: 'runtime_stream_failed' })
+    stream.mockRejectedValueOnce(new LocalInferenceError('Start failed', 'runtime_start_failed', false, false))
+    await expect(chat.streamChatWithTools({ messages: [] })).rejects.toMatchObject({ code: 'runtime_start_failed' })
+    expect(rollback.mock.calls).toEqual([[false], [true], [false]])
+  })
   it('rejects a readiness renewal from a different resource configuration', async () => {
     const model = await release()
     const old = { ...readiness(model), resourceRevision: 3 }

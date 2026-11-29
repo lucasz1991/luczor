@@ -165,6 +165,8 @@ export const filesystemTools: EphemeralToolDef[] = [
     requiresApproval: true,
     dataHandling: 'ephemeral',
     retentionPolicy: 'local_only',
+    // Has its own external branch (enforceRepositoryReadEgress), and every call is approved per call.
+    externalSafe: true,
     risk: 'sensitive',
     scope: 'project',
     effects: ['read'],
@@ -195,6 +197,8 @@ export const filesystemTools: EphemeralToolDef[] = [
     requiresApproval: true,
     dataHandling: 'ephemeral',
     retentionPolicy: 'local_only',
+    // Has its own external branch (enforceRepositoryReadEgress), and every call is approved per call.
+    externalSafe: true,
     risk: 'sensitive',
     scope: 'project',
     effects: ['read'],
@@ -220,6 +224,8 @@ export const filesystemTools: EphemeralToolDef[] = [
     requiresApproval: true,
     dataHandling: 'ephemeral',
     retentionPolicy: 'local_only',
+    // Has its own external branch (enforceRepositoryReadEgress), and every call is approved per call.
+    externalSafe: true,
     risk: 'sensitive',
     scope: 'project',
     effects: ['read'],
@@ -278,6 +284,8 @@ export const filesystemTools: EphemeralToolDef[] = [
     requiresApproval: true,
     dataHandling: 'ephemeral',
     retentionPolicy: 'local_only',
+    // Has its own external branch (enforceRepositoryReadEgress), and every call is approved per call.
+    externalSafe: true,
     risk: 'sensitive',
     scope: 'project',
     effects: ['read'],

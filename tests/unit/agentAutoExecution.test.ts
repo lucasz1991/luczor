@@ -461,7 +461,8 @@ describe('runAgent auto execution', () => {
     expect(mocks.awaitApproval).not.toHaveBeenCalled()
     expect(mocks.execute).toHaveBeenCalledWith(
       { value: 1 },
-      expect.objectContaining({ projectId: 'project-1', signal: expect.any(AbortSignal), inferenceTarget: 'local' })
+      // The mocked coordinator resolves the Laravel proxy, so tools run with the external target.
+      expect.objectContaining({ projectId: 'project-1', signal: expect.any(AbortSignal), inferenceTarget: 'external' })
     )
   })
 

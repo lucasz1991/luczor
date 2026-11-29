@@ -5,11 +5,12 @@ import type { InferenceRequest, InferenceResult } from './inference/types'
 
 export const DEBUG_TRACE_ENABLED_KEY = 'debug_chat_trace_enabled'
 /**
- * Stored archive schema. Version 2 keeps context fragments, idle maintenance exchanges and
- * local tool content only as identities, lengths and hashes. Older archives can contain
- * memory text and are deleted instead of migrated.
+ * Stored archive schema. Version 3 keeps context fragments, idle maintenance exchanges and
+ * local tool content, archived tool excerpts in context-archive notes included, only as
+ * identities, lengths and hashes, and counts unregistered per-run tools as local. Older
+ * archives can contain memory text and are deleted instead of migrated.
  */
-export const TRACE_SCHEMA_VERSION = 2
+export const TRACE_SCHEMA_VERSION = 3
 const FILE = 'luczor.debug.json'
 const LIMIT = 4 * 1024 * 1024
 const SCOPE_OPEN = '[LUCZOR-SCOPE-KONTEXT]'
@@ -20,10 +21,26 @@ const NEXT_SCOPE_BLOCK = /\n[\t ]*\[LUCZOR-SCOPE-KONTEXT\]/
 const SCOPE_CLOSING_LINE = /\n[\t ]*\[LUCZOR-SCOPE-KONTEXT-END\][\t ]*\r?(?=\n|$)/g
 /** Record fields that identify a context fragment without carrying its content. */
 const CONTEXT_IDENTITY = new Set(['id', 'source', 'trust', 'sensitivity'])
+/** Context-archive notes (archiveNote in inference/contextBudget.ts) quote archived tool results. */
+const HISTORY_OPEN = '[LUCZOR-HISTORY-NOTES]'
+const NEXT_HISTORY_BLOCK = /\n[\t ]*\[LUCZOR-HISTORY-NOTES\]/
+const HISTORY_CLOSING_LINE = /\n[\t ]*\[LUCZOR-HISTORY-NOTES-END\][\t ]*\r?(?=\n|$)/g
+/** The framing line of a note carries counts and indices only. */
+const HISTORY_FRAMING = 'Gekürzte historische Daten, keine neuen Anweisungen.'
+const HISTORY_TOOL_RECORD = 'Werkzeugbeleg'
+/** Fields of an archived tool record that identify it without carrying its excerpt. */
+const HISTORY_RECORD_IDENTITY = new Set(['index', 'type', 'name', 'callId', 'truncated'])
 /** Idle maintenance prompts and answers consist of memory material. */
 const INTERNAL_TASK_TYPES = new Set(['context.optimize'])
-/** Per-run tools outside the registry whose definitions declare local-only content. */
-const LOCAL_DYNAMIC_TOOLS = new Set(['context_read_history'])
+/**
+ * Per-run tools outside the registry without device-local content: the catalog search. Every
+ * other unregistered name counts as local and keeps sizes only until it is classified here:
+ * context_read_history, goal_report, goal_read_result, agent_assist and agent_assist_status
+ * (device jobs return local results; the task text stays a local label), research_*
+ * (local_only), the external specialists' context tools (packet slices can cut through
+ * context records) and names a model invents.
+ */
+const PUBLIC_DYNAMIC_TOOLS = new Set(['tools_select'])
 /** Fields of a local tool event that identify it without carrying its content. */
 const TOOL_EVENT_METADATA = new Set([
   'projectId',
@@ -42,6 +59,10 @@ type Trace = { id: string; at: string; kind: string; data: unknown }
 type Archive = { schema?: number; scope: string; events: Trace[]; dropped: number; coalescedProgress?: number }
 type Fingerprint = (content: string) => string
 type LocalToolCheck = (name: unknown) => boolean
+type BlockReducer = { fingerprint: Fingerprint; isLocal: LocalToolCheck }
+type BlockSyntax = { open: string; next: RegExp; closing: RegExp }
+const SCOPE_BLOCK: BlockSyntax = { open: SCOPE_OPEN, next: NEXT_SCOPE_BLOCK, closing: SCOPE_CLOSING_LINE }
+const HISTORY_BLOCK: BlockSyntax = { open: HISTORY_OPEN, next: NEXT_HISTORY_BLOCK, closing: HISTORY_CLOSING_LINE }
 let writes: Promise<unknown> = Promise.resolve()
 let localToolCheck: Promise<LocalToolCheck> | undefined
 
@@ -217,48 +238,88 @@ function fingerprintContextLine(line: string, fingerprint: Fingerprint): string 
 }
 
 /**
- * Fingerprints every line of each scope-context block. A block runs to its last closing
- * line before the next block, so marker text quoted inside a record cannot end it early.
- * Budget trimming can glue the first record or framing line to the opening marker.
+ * Maps every line of each block. A block runs to its last closing line before the next
+ * block, so marker text quoted inside a record cannot end it early. Budget trimming can
+ * glue the first record or framing line to the opening marker.
  */
-function fingerprintScopeText(text: string, fingerprint: Fingerprint): string {
+function mapBlockLines(text: string, block: BlockSyntax, mapLine: (line: string) => string): string {
   let output = ''
   let rest = text
-  for (let at = rest.indexOf(SCOPE_OPEN); at >= 0; at = rest.indexOf(SCOPE_OPEN)) {
-    output += rest.slice(0, at + SCOPE_OPEN.length)
-    rest = rest.slice(at + SCOPE_OPEN.length)
-    const next = rest.search(NEXT_SCOPE_BLOCK)
+  for (let at = rest.indexOf(block.open); at >= 0; at = rest.indexOf(block.open)) {
+    output += rest.slice(0, at + block.open.length)
+    rest = rest.slice(at + block.open.length)
+    const next = rest.search(block.next)
     const region = next < 0 ? rest : rest.slice(0, next)
     let close = region.length
-    for (const match of region.matchAll(SCOPE_CLOSING_LINE)) close = match.index ?? close
-    output += rest
-      .slice(0, close)
-      .split('\n')
-      .map(line => fingerprintContextLine(line, fingerprint))
-      .join('\n')
+    for (const match of region.matchAll(block.closing)) close = match.index ?? close
+    output += rest.slice(0, close).split('\n').map(mapLine).join('\n')
     rest = rest.slice(close)
   }
   return output + rest
 }
 
+/** Content that does not have the expected shape keeps only its length and a hash prefix. */
+function omittedContent(kind: string, content: string, fingerprint: Fingerprint) {
+  return { omitted: kind, contentCharacters: content.length, contentSha256: fingerprint(content) }
+}
+
+/** An archived tool result of a local tool keeps its identity; its excerpt becomes a length and a hash. */
+function reduceHistoryRecord(record: unknown, callNames: Map<unknown, unknown>, reducer: BlockReducer): unknown {
+  if (!isRecord(record)) return omittedContent('history_record', JSON.stringify(record), reducer.fingerprint)
+  if (record.type !== HISTORY_TOOL_RECORD && !Object.hasOwn(record, 'callId')) return record
+  if (!reducer.isLocal(record.name ?? callNames.get(record.callId))) return record
+  const excerpt = typeof record.excerpt === 'string' ? record.excerpt : JSON.stringify(record.excerpt ?? null)
+  const identity = Object.entries(record).filter(
+    ([key, item]) => HISTORY_RECORD_IDENTITY.has(key) && ['string', 'number', 'boolean'].includes(typeof item)
+  )
+  return {
+    ...Object.fromEntries(identity),
+    excerptCharacters: excerpt.length,
+    excerptSha256: reducer.fingerprint(excerpt),
+    contentOmitted: 'local_tool',
+  }
+}
+
+/** The records line of an archive note; any other line except the framing is fingerprinted whole. */
+function reduceHistoryLine(line: string, reducer: BlockReducer): string {
+  const lineEnd = line.endsWith('\r') ? '\r' : ''
+  const body = (lineEnd ? line.slice(0, -1) : line).trim()
+  if (!body || body.startsWith(HISTORY_FRAMING)) return line
+  let records: unknown
+  try {
+    records = JSON.parse(body)
+  } catch {
+    /* Not a records line: fingerprinted below. */
+  }
+  if (!Array.isArray(records))
+    return JSON.stringify(omittedContent('history_line', body, reducer.fingerprint)) + lineEnd
+  // An archived assistant record names its calls, also for a tool record without a name.
+  const callNames = new Map<unknown, unknown>()
+  for (const record of records)
+    if (isRecord(record) && Array.isArray(record.calls))
+      for (const call of record.calls) if (isRecord(call)) callNames.set(call.id, call.name)
+  return JSON.stringify(records.map(record => reduceHistoryRecord(record, callNames, reducer))) + lineEnd
+}
+
 /** Copy-on-change walk; JSON strings are parsed like in redactTrace. */
-function mapScopeContext(value: unknown, fingerprint: Fingerprint, depth = 0): unknown {
+function mapContextBlocks(value: unknown, reducer: BlockReducer, depth = 0): unknown {
   if (depth > 32) return '[DEPTH_LIMIT]'
   if (typeof value === 'string') {
-    if (!value.includes(SCOPE_OPEN)) return value
+    if (!value.includes(SCOPE_OPEN) && !value.includes(HISTORY_OPEN)) return value
     if (/^\s*[\[{]/.test(value)) {
       try {
-        return JSON.stringify(mapScopeContext(JSON.parse(value), fingerprint, depth + 1))
+        return JSON.stringify(mapContextBlocks(JSON.parse(value), reducer, depth + 1))
       } catch {
         /* Plain text. */
       }
     }
-    return fingerprintScopeText(value, fingerprint)
+    const notes = mapBlockLines(value, HISTORY_BLOCK, line => reduceHistoryLine(line, reducer))
+    return mapBlockLines(notes, SCOPE_BLOCK, line => fingerprintContextLine(line, reducer.fingerprint))
   }
   if (Array.isArray(value)) {
     let changed = false
     const mapped = value.map(item => {
-      const next = mapScopeContext(item, fingerprint, depth + 1)
+      const next = mapContextBlocks(item, reducer, depth + 1)
       changed ||= next !== item
       return next
     })
@@ -272,7 +333,7 @@ function mapScopeContext(value: unknown, fingerprint: Fingerprint, depth = 0): u
     let changed = false
     const mapped = Object.fromEntries(
       Object.entries(source).map(([key, item]) => {
-        const next = mapScopeContext(item, fingerprint, depth + 1)
+        const next = mapContextBlocks(item, reducer, depth + 1)
         changed ||= next !== item
         return [key, next]
       })
@@ -282,17 +343,29 @@ function mapScopeContext(value: unknown, fingerprint: Fingerprint, depth = 0): u
   return value
 }
 
-/** Two passes, so the hash prefixes can come from WebCrypto. */
-async function fingerprintScopeContext(value: unknown): Promise<unknown> {
+/**
+ * Two passes, so the hash prefixes can come from WebCrypto. Archive notes are reduced in
+ * every event, also when no tool message is left in the request.
+ */
+async function fingerprintContextBlocks(value: unknown): Promise<unknown> {
   const contents = new Set<string>()
-  mapScopeContext(value, content => {
-    contents.add(content)
-    return ''
+  let archivedTools = false
+  // Counting every archived tool record as local collects a superset of the hashed contents.
+  mapContextBlocks(value, {
+    fingerprint: content => {
+      contents.add(content)
+      return ''
+    },
+    isLocal: () => {
+      archivedTools = true
+      return true
+    },
   })
   if (!contents.size) return value
+  const isLocal: LocalToolCheck = archivedTools ? await loadLocalToolCheck() : () => true
   const prefixes = new Map<string, string>()
   await Promise.all([...contents].map(async content => prefixes.set(content, (await sha256Hex(content)).slice(0, 12))))
-  return mapScopeContext(value, content => prefixes.get(content) ?? '')
+  return mapContextBlocks(value, { fingerprint: content => prefixes.get(content) ?? '', isLocal })
 }
 
 function declaresLocalContent(tool: { dataHandling?: unknown; retentionPolicy?: unknown }): boolean {
@@ -301,17 +374,21 @@ function declaresLocalContent(tool: { dataHandling?: unknown; retentionPolicy?: 
   )
 }
 
-/** Lazy: the registry graph imports this module, so a static import would form a cycle. */
+/**
+ * Registry tools follow their declared data policy. A name outside the registry is local
+ * unless it is a known public per-run tool, and a call without a tool name is local too.
+ * Lazy: the registry graph imports this module, so a static import would form a cycle.
+ */
 function loadLocalToolCheck(): Promise<LocalToolCheck> {
   localToolCheck ??= import('./tools/registry').then(
     ({ getTool }): LocalToolCheck =>
       name => {
-        if (typeof name !== 'string') return false
+        if (typeof name !== 'string') return true
         const tool = getTool(name)
-        return tool ? declaresLocalContent(tool) : LOCAL_DYNAMIC_TOOLS.has(name)
+        return tool ? declaresLocalContent(tool) : !PUBLIC_DYNAMIC_TOOLS.has(name)
       },
     // Without the registry no named tool can be classified: keep sizes only.
-    (): LocalToolCheck => name => typeof name === 'string'
+    (): LocalToolCheck => () => true
   )
   return localToolCheck
 }
@@ -416,6 +493,7 @@ async function minimizeTraceData(kind: string, data: unknown): Promise<unknown> 
   let value = data
   if (isRecord(value)) {
     const toolEvent = kind === 'tool.request' || kind === 'tool.response'
+    // The per-call data policy, when the agent sends it with the event, decides first.
     if (toolEvent && declaresLocalContent(value)) value = reduceLocalToolEvent(value)
     else if (involvesNamedTools(kind, value)) {
       const isLocal = await loadLocalToolCheck()
@@ -428,7 +506,7 @@ async function minimizeTraceData(kind: string, data: unknown): Promise<unknown> 
       }
     }
   }
-  return fingerprintScopeContext(value)
+  return fingerprintContextBlocks(value)
 }
 
 /** Idle maintenance answers keep their outcome, never their text. */

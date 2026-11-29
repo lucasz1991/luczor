@@ -10,10 +10,11 @@ import { invoke } from '@tauri-apps/api/core'
  * - `missing`: no memory file and no usable backup (fresh installation).
  * - `ok`: the memory file holds a non-empty JSON object.
  * - `restored`: the memory file was missing, empty or damaged; `content` comes from the backup.
- * - `corrupt`: the memory file was damaged and no usable backup exists.
+ * - `corrupt`: the memory file is damaged and no usable backup exists. The damaged
+ *   file stays in place, so every read reports it until the user starts over.
  *
- * A damaged memory file is never deleted: it is renamed aside and its file name
- * (in the app data folder) is reported in `preserved`.
+ * A damaged memory file is never deleted: when the backup replaces it, it is renamed
+ * aside and its file name (in the app data folder) is reported in `preserved`.
  */
 export type MemoryStateFileStatus = 'missing' | 'ok' | 'restored' | 'corrupt'
 export type MemoryStateFileRead = { status: MemoryStateFileStatus; content?: string; preserved?: string }
@@ -45,9 +46,18 @@ export async function readMemoryStateFile(): Promise<MemoryStateFileRead> {
 /**
  * Atomically replaces the memory file with `content` (a non-empty JSON object).
  * Pass `refreshBackup` after deletions so forgotten data leaves the backup as well.
+ * Pass `preserveDamaged` only after the user chose to start over from a damaged file:
+ * the damaged file is then renamed aside; otherwise a damaged file refuses the write.
  */
-export async function writeMemoryStateFile(content: string, options: { refreshBackup?: boolean } = {}): Promise<void> {
-  await invoke('memory_state_write', { content, refreshBackup: options.refreshBackup === true })
+export async function writeMemoryStateFile(
+  content: string,
+  options: { refreshBackup?: boolean; preserveDamaged?: boolean } = {}
+): Promise<void> {
+  await invoke('memory_state_write', {
+    content,
+    refreshBackup: options.refreshBackup === true,
+    preserveDamaged: options.preserveDamaged === true,
+  })
 }
 
 export function emitMemoryStateSaved(detail: MemoryStateSavedDetail): void {

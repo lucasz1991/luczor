@@ -71,7 +71,12 @@ function remove(id: number): void {
   if (index !== -1) memoryUndoState.items.splice(index, 1)
 }
 
-function add(kind: MemoryUndoEntry['kind'], message: string, recordIds: readonly string[], run: () => Promise<unknown>) {
+function add(
+  kind: MemoryUndoEntry['kind'],
+  message: string,
+  recordIds: readonly string[],
+  run: () => Promise<unknown>
+) {
   const id = nextId++
   memoryUndoState.items.push({
     id,
@@ -120,14 +125,18 @@ export function markMemoryForgotten(ids: readonly string[]): void {
 async function commitForget(id: number): Promise<void> {
   const item = entry(id)
   const action = actions.get(id)
-  if (!item || !action) return
-  remove(id)
+  if (!item || !action || item.busy) return
+  action.timer = undefined
+  // Stays pending (and cannot be undone) until the store answered, so views never flash back.
+  item.busy = true
   try {
     await action.run()
     markMemoryForgotten(item.recordIds)
     pushToast('Erinnerung vergessen.', 'success', 3000)
   } catch (error) {
     pushToast(`Vergessen fehlgeschlagen: ${memoryActionError(error)}`, 'error', 8000)
+  } finally {
+    remove(id)
   }
 }
 
@@ -163,12 +172,14 @@ export function closeMemoryUndo(id: number): void {
 }
 
 /**
- * Drops every pending entry. Used when the account changes: a deferred erasure bound to the old
- * account is not run against the new one, and the user is told the memory was kept.
+ * Drops every waiting entry. Used when the account changes: a deferred erasure bound to the old
+ * account is not run against the new one, and the user is told the memory was kept. An action
+ * already running finishes; the store's account guard keeps it in its own account.
  */
 export function cancelPendingMemoryActions(): void {
-  const forgets = memoryUndoState.items.filter(item => item.kind === 'forget').length
-  for (const item of [...memoryUndoState.items]) remove(item.id)
+  const waiting = memoryUndoState.items.filter(item => !item.busy)
+  const forgets = waiting.filter(item => item.kind === 'forget').length
+  for (const item of waiting) remove(item.id)
   forgottenMemoryIds.clear()
   if (forgets) pushToast('Kontowechsel: Das Vergessen wurde abgebrochen, die Erinnerung bleibt erhalten.', 'info', 8000)
 }

@@ -7,6 +7,9 @@ import type { idleOptimizationDependencies } from '@/services/agents/idleOptimiz
 // Only the native storage boundary is replaced. The worker, planner, validation,
 // encryption, CAS checks, memory application and receipt journal are production code.
 const isolated = vi.hoisted(() => ({ root: '', seed: '22'.repeat(32), principalId: 'synthetic-dream-worker' }))
+vi.mock('@/services/memory/memoryStateFile', async importOriginal =>
+  (await import('./support/memoryStateFileStoreBridge')).memoryStateFileStoreBridge(await importOriginal())
+)
 vi.mock('@tauri-apps/plugin-store', () => ({
   Store: {
     load: async (name: string) => {

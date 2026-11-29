@@ -21,6 +21,9 @@ const harness = vi.hoisted(() => {
   }
 })
 
+vi.mock('@/services/memory/memoryStateFile', async importOriginal =>
+  (await import('./support/memoryStateFileStoreBridge')).memoryStateFileStoreBridge(await importOriginal())
+)
 vi.mock('@tauri-apps/plugin-store', () => ({ Store: { load: harness.loadStore } }))
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (command: string) => {

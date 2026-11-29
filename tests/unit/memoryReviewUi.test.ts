@@ -38,10 +38,16 @@ import {
   isCandidateMemoryFragment,
   memoryFragmentRecordId,
   stalenessLabel,
+  taskTypeLabel,
   type ContextSnapshot,
 } from '@/services/contextInspector'
 import * as memoryUndoModule from '@/services/memory/memoryUndo'
-import { MEMORY_UNDO_MS, memoryUndoState, resetMemoryUndoForTests, undoMemoryAction } from '@/services/memory/memoryUndo'
+import {
+  MEMORY_UNDO_MS,
+  memoryUndoState,
+  resetMemoryUndoForTests,
+  undoMemoryAction,
+} from '@/services/memory/memoryUndo'
 import * as promptAssembler from '@/services/prompt/promptContextAssembler'
 import type { PromptFragment } from '@/services/prompt/promptContextAssembler'
 
@@ -86,8 +92,21 @@ const MemoryFragmentActions = compileComponent(
     ['@/services/memory/luczorMemory', { luczorMemory: memory }],
     ['@/services/memory/memoryUndo', memoryUndoModule],
     ['@/services/toast', { pushToast: toasts }],
-    ['@/services/chatNavigation', { isStandaloneChat: (project?: { kind?: string }) => project?.kind === 'standalone-chat' }],
-    ['@/state/store', { state: { projects: [{ id: 'p1', kind: 'project' }, { id: 'solo', kind: 'standalone-chat' }] } }],
+    [
+      '@/services/chatNavigation',
+      { isStandaloneChat: (project?: { kind?: string }) => project?.kind === 'standalone-chat' },
+    ],
+    [
+      '@/state/store',
+      {
+        state: {
+          projects: [
+            { id: 'p1', kind: 'project' },
+            { id: 'solo', kind: 'standalone-chat' },
+          ],
+        },
+      },
+    ],
   ])
 )
 const ContextInspector = compileComponent(
@@ -168,8 +187,7 @@ const renderer = createRenderer<Node, Node>({
   },
   setScopeId() {},
 })
-const textOf = (node: Node): string =>
-  node.tag === '#comment' ? '' : node.text + node.children.map(textOf).join('')
+const textOf = (node: Node): string => (node.tag === '#comment' ? '' : node.text + node.children.map(textOf).join(''))
 const allNodes = (node: Node): Node[] => [node, ...node.children.flatMap(allNodes)]
 const disposals: Array<() => void> = []
 
@@ -238,6 +256,8 @@ describe('context inspector labels', () => {
     expect(stalenessLabel('stale')).toBe('veraltet')
     expect(stalenessLabel('unknown')).toBe('Alter unbekannt')
     expect(stalenessLabel('custom')).toBe('custom')
+    expect(taskTypeLabel('coding.fix_bug')).toBe('Code · Fehler beheben')
+    expect(taskTypeLabel('server.custom')).toBe('server.custom')
     expect(fragmentTrustLabel(memoryFragment())).toBe('bestätigt')
     expect(fragmentTrustLabel(memoryFragment({ provenance: { recordId: 'm1', writeIntent: 'explicit' } }))).toBe(
       'bestätigt'

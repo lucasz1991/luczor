@@ -107,6 +107,21 @@ function idleScopeMismatch(error: unknown): boolean {
   return message === IDLE_SCOPE_MISMATCH_NATIVE_ERROR
 }
 
+/** Native refused the request at its claim or start: nothing ran and no scope was newly bound. */
+function refusedClaim(error: unknown): boolean {
+  return idleScopeMismatch(error) || (error instanceof LocalInferenceError && error.code === 'runtime_start_failed')
+}
+
+/**
+ * Lets a gateway's owner mirror native's resident scope binding. Native binds an unbound resident to
+ * the scope of the first request that reaches it (an idle claim, or a chat that may restart the
+ * resident for its own scope) and keeps that binding when the request is cancelled later on.
+ */
+export type LocalScopeBinding = Readonly<{
+  /** The request is handed to native now. Returns the rollback for a claim that native refuses. */
+  dispatched(): (scopeMismatch: boolean) => void
+}>
+
 type ActiveLocalRequest = {
   controller: AbortController
   catalogBinding: LocalCatalogBinding
@@ -205,7 +220,8 @@ export class LocalModelManager {
     readiness: LocalReadinessEvidence,
     catalogBinding: LocalCatalogBinding,
     scopeDigest: string,
-    idleOptimization = false
+    idleOptimization = false,
+    scopeBinding?: LocalScopeBinding
   ): InferenceGateway {
     const fixedBinding = Object.freeze({ ...catalogBinding })
     const gatewayEpoch = this.boundaryEpoch
@@ -216,7 +232,7 @@ export class LocalModelManager {
       contextTokens: Math.min(release.contextLimit ?? 32768, release.runtime?.maxContextTokens ?? 32768),
       streamChatWithTools: (request: InferenceRequest) =>
         traceInference(release.id, request, value =>
-          this.stream(release, lease, fixedBinding, scopeDigest, gatewayEpoch, value, idleOptimization)
+          this.stream(release, lease, fixedBinding, scopeDigest, gatewayEpoch, value, idleOptimization, scopeBinding)
         ),
     })
   }
@@ -256,7 +272,8 @@ export class LocalModelManager {
     scopeDigest: string,
     gatewayEpoch: number,
     request: InferenceRequest,
-    idleOptimization = false
+    idleOptimization = false,
+    scopeBinding?: LocalScopeBinding
   ): Promise<InferenceResult> {
     const slotGeneration = this.slotGeneration
     const slot = this.acquireSlot(
@@ -273,7 +290,8 @@ export class LocalModelManager {
         scopeDigest,
         gatewayEpoch,
         request,
-        idleOptimization
+        idleOptimization,
+        scopeBinding
       )
     } finally {
       if (this.slotGeneration === slotGeneration) this.releaseSlot()
@@ -287,7 +305,8 @@ export class LocalModelManager {
     scopeDigest: string,
     gatewayEpoch: number,
     request: InferenceRequest,
-    idleOptimization = false
+    idleOptimization = false,
+    scopeBinding?: LocalScopeBinding
   ): Promise<InferenceResult> {
     if (gatewayEpoch !== this.boundaryEpoch) {
       throw new LocalInferenceError(
@@ -439,8 +458,10 @@ export class LocalModelManager {
       },
     }
 
+    let rollbackScope: ((scopeMismatch: boolean) => void) | undefined
     try {
       if (controller.signal.aborted) throw abortError()
+      rollbackScope = scopeBinding?.dispatched()
       const result = await this.transport.stream(release, runtimeRequest)
       if (controller.signal.aborted) throw abortError()
       const visible = visibleLocalContent(result.content)
@@ -461,6 +482,10 @@ export class LocalModelManager {
         target: 'local_llama_cpp',
       }
     } catch (error) {
+      // Only a claim native refused leaves the previous scope binding standing; a cancelled or failed
+      // request keeps the binding native made. A cancelled request still carries native's exact
+      // refusal text, so a scope mismatch is recognized here as well.
+      if (refusedClaim(error)) rollbackScope?.(idleScopeMismatch(error))
       if (controller.signal.aborted) {
         if (operationEpoch === this.boundaryEpoch) {
           this.health.set(release.id, {
@@ -477,10 +502,7 @@ export class LocalModelManager {
       // A refused idle claim ran no inference: another project's scope owns the resident
       // (a scheduling wait) or no matching resident exists. Neither is model-health
       // evidence, so idle work can never put the chat model into cooldown.
-      if (
-        idleOptimization &&
-        (idleScopeMismatch(error) || (error instanceof LocalInferenceError && error.code === 'runtime_start_failed'))
-      ) {
+      if (idleOptimization && refusedClaim(error)) {
         if (operationEpoch === this.boundaryEpoch) {
           this.health.set(release.id, { ...previous, updatedAt: nowIso(this.now) })
         }

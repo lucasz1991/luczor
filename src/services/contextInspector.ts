@@ -62,6 +62,21 @@ export function stalenessLabel(staleness: string): string {
   return CONTEXT_STALENESS_LABELS.get(staleness) ?? staleness
 }
 
+/** Task classes of `inferTaskType`; a server-assigned class stays visible as it is. */
+const CONTEXT_TASK_LABELS = new Map([
+  ['chat.general', 'Chat'],
+  ['coding.fix_bug', 'Code · Fehler beheben'],
+  ['coding.refactor', 'Code · Umbau'],
+  ['coding.review', 'Code · Prüfung'],
+  ['planning.architecture', 'Planung · Architektur'],
+  ['browser.automation', 'Browser-Automatisierung'],
+  ['admin.server_debug', 'Server-Diagnose'],
+])
+
+export function taskTypeLabel(taskType: string): string {
+  return CONTEXT_TASK_LABELS.get(taskType) ?? taskType
+}
+
 const CONFIRMED_WRITE_INTENTS = new Set(['explicit', 'confirmed'])
 const CANDIDATE_WRITE_INTENTS = new Set(['automatic', 'inferred'])
 

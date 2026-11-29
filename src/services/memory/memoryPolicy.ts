@@ -36,17 +36,38 @@ export function canReuseMemory(
 }
 
 /**
+ * When the text was last stated or observed. A repeat from another message folds into the stored
+ * record (`provenance.last_observed_at`) instead of becoming a new one, so the record's creation
+ * time is only its first statement.
+ */
+export function lastObservedAt(record: Pick<MemoryRecord, 'createdAt' | 'provenance'>): number {
+  const observed = Number(record.provenance?.last_observed_at)
+  return Number.isFinite(observed) ? Math.max(record.createdAt, observed) : record.createdAt
+}
+
+/**
  * Prompt content for the user's own statement that is still a candidate. Fragments reach the model
  * without provenance, so the text itself says that it is unconfirmed and when it was stated: two
- * statements can contradict each other, and only the date tells which one is newer.
+ * statements can contradict each other, and only the date tells which one is newer. A restated
+ * rule carries the date of its latest statement.
  */
-export function statedMemoryContent(record: Pick<MemoryRecord, 'content' | 'createdAt'>): string {
+export function statedMemoryContent(record: Pick<MemoryRecord, 'content' | 'createdAt' | 'provenance'>): string {
   return JSON.stringify({
     notice:
       'Vom Nutzer selbst in einem Chat dieses Projekts formulierte Vorgabe, noch nicht ausdrücklich bestätigt. Bei Widerspruch gilt die neuere Vorgabe.',
-    statedAt: new Date(record.createdAt).toISOString().slice(0, 10),
+    statedAt: new Date(lastObservedAt(record)).toISOString().slice(0, 10),
     content: record.content,
   })
+}
+
+/**
+ * Automatic excerpts one chat message may contribute, by author, across all of its capture calls
+ * (commentary rounds, final answer, repeated captures). Commentary rounds (`progress`) take at most
+ * half of it, so the final answer keeps room.
+ */
+export const MESSAGE_EXCERPT_CAP: Readonly<Record<'user' | 'assistant', number>> = { user: 6, assistant: 4 }
+export function progressExcerptCap(author: 'user' | 'assistant'): number {
+  return Math.floor(MESSAGE_EXCERPT_CAP[author] / 2)
 }
 
 export function memoryCanPrepareProjectContext(record: MemoryRecord): boolean {

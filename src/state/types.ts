@@ -281,6 +281,12 @@ export type PendingToolCall = {
   dataHandling?: 'syncable' | 'ephemeral'
 
   /**
+   * Gateway of the run that queued the call: 'laravel_proxy' means the result would be sent to
+   * Claude (the external main model), so the approval card must say so.
+   */
+  inferenceTarget?: 'local_llama_cpp' | 'laravel_proxy'
+
+  /**
    * Whether user approval is required before execution.
    */
   requiresApproval: boolean

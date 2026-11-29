@@ -23,6 +23,24 @@ Unter **Server** befinden sich Quelle, automatische Kontextergänzung, automatis
 
 Private lokale Daten werden durch diese Erweiterung nicht automatisch für externe Modelle freigegeben. Flüchtige Werkzeugargumente und Ergebnisse werden für das gespeicherte Chatarchiv redigiert. Die aktuelle Freigabeanzeige und die laufende Modellrunde erhalten weiterhin die benötigten Inhalte. Beim Wiederladen sind redigierte, zuvor noch laufende Werkzeugvorschläge als abgebrochen markiert.
 
+## Vorschläge, Kontrolle und Schutz des Gedächtnisses
+
+Stand: 29. November 2026.
+
+**Vorschläge** (Kontextspalte → Projekt): Die Liste zeigt die echte Anzahl offener Vorschläge, filtert nach „Von mir“ und „Assistent“ und blättert in Schritten von 20. Mehrfach Gesagtes steht oben („3× gesagt“). Ein Vorschlag lässt sich vor dem Übernehmen bearbeiten, für dieses Projekt oder für alle Projekte übernehmen, oder verwerfen; verworfener Text wird nicht erneut vorgeschlagen. Markierte Vorschläge lassen sich gesammelt übernehmen oder verwerfen. Übernommene Einträge nutzt Luczor in allen Chats des Projekts (bzw. in allen Projekten); sie bleiben auf diesem Gerät. Aus Antworten des Assistenten entstehen nur Vorschläge für Absätze mit einem Ergebnis oder einer Entscheidung; unbestätigte Assistenten-Vorschläge laufen nach 14 Tagen ab. Pro Nachricht entstehen höchstens 6 Vorschläge aus eigenen Nachrichten und 4 aus Antworten; Auszüge des laufenden Chats werden nicht zusätzlich eingeblendet.
+
+**Kontrolle:** Auf der Gedächtnis-Seite lässt sich eine Erinnerung korrigieren (die neue Fassung ersetzt die alte), als „nicht mehr gültig“ markieren und wieder gültig machen, zurück zu einem Vorschlag machen oder vergessen. Nach jeder Aktion gibt es 10 Sekunden lang „Rückgängig“; „Vergessen“ wird erst danach ausgeführt und löscht auch eine synchronisierte Serverkopie. In der Kontextansicht lassen sich verwendete Erinnerungen direkt mit „Stimmt nicht – vergessen“ entfernen und Vorschläge übernehmen.
+
+**Merken durch das Modell:** `memory_remember` wird nie automatisch ausgeführt. Die Freigabekarte sagt, dass der Text dauerhaft als private Erinnerung auf diesem Gerät gespeichert wird. Ohne persönliche Freigabe (etwa im Vollzugriff) entsteht nur ein Vorschlag; bei ausgeschalteten Erinnerungsvorschlägen wird nichts gespeichert.
+
+**Claude als Hauptmodell:** Werkzeuge laufen dann als externe Route. Ergebnisse, die das Gerät nicht verlassen sollen (Gerätedaten, private Erinnerungen, lokale Zusammenfassungen), gehen nicht an Claude; Claude erhält stattdessen den Hinweis, dass das Ergebnis lokal bleibt. Ausnahmen sind Werkzeuge mit eigener Außenregel: Die Erinnerungssuche liefert nur teilbare Erinnerungen (und nichts, wenn der Server-Speicher ausgeschaltet ist), Datei- und Repository-Lesen folgt der Repository-Freigaberegel. Freigabekarten nennen in diesem Fall Claude als Empfänger.
+
+**Speicherdatei:** Das verschlüsselte Gedächtnis wird über eine temporäre Datei atomar ersetzt; eine Sicherungsgeneration bleibt erhalten und wird nach dem Vergessen sofort erneuert. Ist die Datei beschädigt, nutzt Luczor die Sicherung und meldet das; ohne lesbare Sicherung bleibt das Gedächtnis gesperrt, bis „Neu beginnen“ gewählt wird – die beschädigte Datei bleibt dabei als Kopie im App-Datenordner. Fehlt der Schlüssel im Schlüsselspeicher des Betriebssystems, erzeugt Luczor keinen neuen, sondern meldet das Problem.
+
+**Diagnose:** Der Diagnose-Mitschnitt enthält keine Erinnerungstexte, keine Inhalte der Leerlauf-Pflege und keine Inhalte lokaler Werkzeuge mehr, nur Kennungen, Längen und Fehlercodes. Das Ausschalten der Diagnose löscht den Mitschnitt. Bittet die Server-Administration um einen Diagnosebericht, wird er erst nach „Senden“ im Hinweisbalken übertragen; unbeantwortete Anfragen verfallen nach 24 Stunden.
+
+**Leerlauf-Pflege:** Sie bearbeitet nur Aufträge des Projekts, für das das lokale Modell gerade geladen ist; Aufträge anderer Projekte warten, ohne Versuche zu verbrauchen, und können das Chatmodell nicht mehr in eine Abkühlpause schicken.
+
 ## Computeranalyse und Steuerung
 
 `os_environment` liefert native Bildschirm-IDs, Positionen, Auflösung, Skalierungsfaktoren, Fenstergeometrien und Systemmetriken. Die Antwort unterscheidet vollständige, teilweise und fehlende Daten (`ready`, `partial`, `unavailable`) und nennt den Zustand jeder Quelle. Teilweise Ergebnisse bleiben für das Modell nutzbar, ohne vollständigen Erfolg vorzutäuschen.

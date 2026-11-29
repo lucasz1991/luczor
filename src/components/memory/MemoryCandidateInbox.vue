@@ -13,15 +13,18 @@ const chips = computed<Array<{ value: CandidateFilter; label: string; count: num
 ])
 const remaining = computed(() => Math.max(0, props.inbox.total - props.inbox.records.length))
 const someSelected = computed(() => props.inbox.selected.size > 0 && !props.inbox.allSelected)
+const reach = computed(() =>
+  props.standalone
+    ? 'in allen deinen Chats und Projekten genutzt werden.'
+    : 'in allen Chats dieses Projekts genutzt werden, mit „Für alle Projekte“ in allen Projekten.'
+)
 </script>
 
 <template>
   <section class="memory-inbox" aria-label="Vorschläge prüfen">
     <p class="memory-inbox__help">
       Vorschläge bleiben auf diesem Gerät, bis du sie prüfst. Übernommenes bleibt ebenfalls auf diesem Gerät und kann
-      <template v-if="standalone">in allen deinen Chats und Projekten genutzt werden.</template>
-      <template v-else>in allen Chats dieses Projekts genutzt werden, mit „Für alle Projekte“ in allen Projekten.</template>
-      Verworfenes wird nicht wieder vorgeschlagen.
+      {{ reach }} Verworfenes wird nicht wieder vorgeschlagen.
     </p>
 
     <div class="memory-inbox__filters" role="group" aria-label="Vorschläge filtern">

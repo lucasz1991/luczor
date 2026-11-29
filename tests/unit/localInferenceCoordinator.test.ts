@@ -793,6 +793,66 @@ describe('local inference coordinator and approved external gateway', () => {
     expect(harness.prepareModel).not.toHaveBeenCalled()
   })
 
+  it('binds the resident scope when a request reaches native, never when a route is only resolved', async () => {
+    const verified = await manifest('promoted_preferred')
+    const harness = makeHarness(verified)
+    await harness.coordinator.initialize(bootstrap())
+    const chat = await harness.coordinator.resolveTurn({
+      projectId: 'project-1',
+      repoId: 'repo-1',
+      routingSettings: { preference: 'local_only' },
+    })
+    expect(harness.coordinator.status().residentProjectId).toBeUndefined()
+    await chat.gateway.streamChatWithTools(basicRequest)
+    expect(harness.coordinator.status().residentProjectId).toBe('project-1')
+    // Background preparation re-resolves the open project without its repository, another
+    // opened project or the startup pseudo project, and a model switch its own pseudo project.
+    // None of them sends a request, so none of them may move the binding native keeps.
+    for (const projectId of ['project-1', 'project-2', '__luczor_background__', '__luczor_model_switch__'])
+      await harness.coordinator.resolveTurn({
+        projectId,
+        contextEgress: 'local_only',
+        routingSettings: { preference: 'local_only' },
+      })
+    expect(harness.coordinator.status().residentProjectId).toBe('project-1')
+    const idle = await harness.coordinator.residentOptimizationGateway('project-1', chat.decision!.modelReleaseId!)
+    await idle.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })
+    // The idle claim carries exactly the digest native bound for the chat (repository included).
+    expect(harness.requests.map(request => request.scopeDigest)).toEqual([
+      harness.requests[0]!.scopeDigest,
+      harness.requests[0]!.scopeDigest,
+    ])
+  })
+
+  it('leaves the runtime a model switch prepares unbound instead of binding the switch pseudo project', async () => {
+    const verified = await manifest('promoted_preferred')
+    const harness = makeHarness(verified)
+    await harness.coordinator.initialize(bootstrap())
+    const chat = await harness.coordinator.resolveTurn({
+      projectId: 'p1',
+      routingSettings: { preference: 'local_only' },
+    })
+    await chat.gateway.streamChatWithTools(basicRequest)
+    const modelId = chat.decision!.modelReleaseId!
+    harness.dependencies.nativeStatus = vi.fn(async () => ({
+      manifestAvailable: true,
+      activeModelId: modelId,
+      state: 'ready' as const,
+      readiness: [],
+    }))
+    await harness.coordinator.unloadResidentForModelChange(modelId, () => undefined)
+    expect(harness.coordinator.status().residentProjectId).toBeUndefined()
+    // useLocalModelSwitch prepares the selected release through route resolution only.
+    const route = await harness.coordinator.resolveTurn({
+      projectId: '__luczor_model_switch__',
+      taskType: 'chat.general',
+      contextEgress: 'local_only',
+      routingSettings: { preference: 'local_only', localModelId: modelId, allowDegradedLocal: false },
+    })
+    expect(route.decision?.modelReleaseId).toBe(modelId)
+    expect(harness.coordinator.status().residentProjectId).toBeUndefined()
+  })
+
   async function releasedResident() {
     const verified = await manifest('promoted_preferred')
     const harness = makeHarness(verified)
@@ -802,6 +862,7 @@ describe('local inference coordinator and approved external gateway', () => {
       routingSettings: { preference: 'local_only' },
     })
     const modelId = foreground.decision!.modelReleaseId!
+    await foreground.gateway.streamChatWithTools(basicRequest)
     const exposed = [harness.coordinator.residentScopeProjectId(), harness.coordinator.status().residentProjectId]
     harness.coordinator.runtimeReleased()
     // A freshly prepared, still unbound resident of the same release.
@@ -816,7 +877,7 @@ describe('local inference coordinator and approved external gateway', () => {
     return { harness, modelId, exposed }
   }
 
-  it('exposes the project that owns the resident runtime and records a completed idle claim', async () => {
+  it('exposes the project that owns the resident runtime and records an idle claim', async () => {
     const { harness, modelId, exposed } = await releasedResident()
     expect(exposed).toEqual(['p1', 'p1'])
     expect(harness.coordinator.residentScopeProjectId()).toBeUndefined()
@@ -834,23 +895,103 @@ describe('local inference coordinator and approved external gateway', () => {
     expect(harness.coordinator.residentScopeProjectId()).toBe('p2')
     const again = await harness.coordinator.residentOptimizationGateway('p2', modelId)
     await again.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })
-    expect(harness.requests).toHaveLength(2)
-    expect(harness.requests[1]?.scopeDigest).toBe(harness.requests[0]?.scopeDigest)
+    // requests[0] is the chat of releasedResident(); both p2 claims carry one digest.
+    expect(harness.requests).toHaveLength(3)
+    expect(harness.requests[2]?.scopeDigest).toBe(harness.requests[1]?.scopeDigest)
     harness.coordinator.runtimeReleased()
     expect(harness.coordinator.residentScopeProjectId()).toBeUndefined()
   })
 
-  it('never lets a finishing idle claim overwrite a newer chat binding', async () => {
+  it('records an idle claim when it reaches native and keeps it after the request is cancelled', async () => {
     const { harness, modelId } = await releasedResident()
     const pending = deferred<InferenceResult>()
     vi.mocked(harness.transport.stream).mockImplementationOnce(() => pending.promise)
     const idle = await harness.coordinator.residentOptimizationGateway('p2', modelId)
-    const claim = idle.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })
-    await harness.coordinator.resolveTurn({ projectId: 'p5', routingSettings: { preference: 'local_only' } })
-    expect(harness.coordinator.residentScopeProjectId()).toBe('p5')
+    const abort = new AbortController()
+    const claim = idle.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize', signal: abort.signal })
+    // Native binds the unbound resident at the claim, long before an answer exists.
+    await vi.waitFor(() => expect(harness.coordinator.residentScopeProjectId()).toBe('p2'))
+    abort.abort()
     pending.resolve({ content: 'lokal', toolCalls: [], rawToolCalls: [], finishReason: 'stop' })
-    await claim
+    await expect(claim).rejects.toMatchObject({ name: 'AbortError' })
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p2')
+    // The next chat reaches native later and owns the binding from then on.
+    const chat = await harness.coordinator.resolveTurn({
+      projectId: 'p5',
+      routingSettings: { preference: 'local_only' },
+    })
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p2')
+    await chat.gateway.streamChatWithTools(basicRequest)
     expect(harness.coordinator.residentScopeProjectId()).toBe('p5')
+  })
+
+  it('keeps the previous binding when native refuses a chat start before binding', async () => {
+    const verified = await manifest('promoted_preferred')
+    const harness = makeHarness(verified)
+    await harness.coordinator.initialize(bootstrap())
+    const first = await harness.coordinator.resolveTurn({
+      projectId: 'p1',
+      routingSettings: { preference: 'local_only' },
+    })
+    await first.gateway.streamChatWithTools(basicRequest)
+    const second = await harness.coordinator.resolveTurn({
+      projectId: 'p2',
+      routingSettings: { preference: 'local_only' },
+    })
+    vi.mocked(harness.transport.stream).mockRejectedValueOnce(
+      new LocalInferenceError('Start failed', 'runtime_start_failed', true, false)
+    )
+    await expect(second.gateway.streamChatWithTools(basicRequest)).rejects.toMatchObject({
+      code: 'runtime_start_failed',
+    })
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p1')
+  })
+
+  it('drops a binding that native contradicts by refusing an idle claim in that very scope', async () => {
+    const { harness, modelId } = await releasedResident()
+    const idle = await harness.coordinator.residentOptimizationGateway('p2', modelId)
+    await idle.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p2')
+    vi.mocked(harness.transport.stream).mockRejectedValueOnce(
+      new LocalInferenceError('Scope wait', 'idle_scope_mismatch', true, false)
+    )
+    const stale = await harness.coordinator.residentOptimizationGateway('p2', modelId)
+    await expect(stale.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })).rejects.toMatchObject({
+      code: 'idle_scope_mismatch',
+    })
+    // Native is bound elsewhere: the scheduler must not keep waiting on this project.
+    expect(harness.coordinator.residentScopeProjectId()).toBeUndefined()
+  })
+
+  it('forgets a binding once native reports that no runtime is left, unless a newer request bound it', async () => {
+    const verified = await manifest('promoted_preferred')
+    const harness = makeHarness(verified)
+    await harness.coordinator.initialize(bootstrap())
+    const chat = await harness.coordinator.resolveTurn({
+      projectId: 'p1',
+      routingSettings: { preference: 'local_only' },
+    })
+    await chat.gateway.streamChatWithTools(basicRequest)
+    const stopped = {
+      manifestAvailable: true,
+      catalogVersion: verified.catalogVersion,
+      policyVersion: verified.policyVersion,
+      activeModelId: null,
+      state: 'stopped' as const,
+      readiness: [],
+    }
+    // A request dispatched while the native read is in flight belongs to a newer binding.
+    const read = deferred<NativeLocalModelStatus>()
+    harness.dependencies.nativeStatus = vi.fn(() => read.promise)
+    const pending = harness.coordinator.resolveTurn({ projectId: 'p2', routingSettings: { preference: 'local_only' } })
+    await chat.gateway.streamChatWithTools(basicRequest)
+    read.resolve(stopped)
+    await pending
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p1')
+    // A failed request made native stop the runtime: the old binding owns nothing any more.
+    harness.dependencies.nativeStatus = vi.fn(async () => stopped)
+    await harness.coordinator.resolveTurn({ projectId: 'p2', routingSettings: { preference: 'local_only' } })
+    expect(harness.coordinator.residentScopeProjectId()).toBeUndefined()
   })
 
   it('idle routing cannot prepare a cold model, refresh policy or choose a provider fallback', async () => {

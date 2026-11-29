@@ -9,7 +9,6 @@ import {
 } from './debugTrace'
 import { state } from '@/state/store'
 import { getApiConfig, LuczorApi } from '@/services/api/luczorApi'
-import { pushToast } from '@/services/toast'
 import { voiceRuntimeStatus, type VoiceRuntimeStatus } from '@/services/voice/localVoice'
 
 const SETTINGS_STORE = 'luczor.settings.json'
@@ -421,12 +420,8 @@ async function registerReportRequest(
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(DIAGNOSTIC_REPORT_REQUESTED_EVENT, { detail: publicRequest(entry) }))
   }
+  // The app-wide notice banner offers Senden / Ablehnen; settings list the request as well.
   emitRequestsChanged()
-  pushToast(
-    'Die Server-Administration bittet um einen Diagnosebericht. Unter Einstellungen → Datenschutz kannst du ihn senden oder ablehnen.',
-    'info',
-    0
-  )
   return 'pending'
 }
 

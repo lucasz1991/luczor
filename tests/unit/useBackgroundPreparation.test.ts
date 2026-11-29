@@ -7,6 +7,8 @@ const fixture = vi.hoisted(() => ({
   storeChanges: new Map<string, () => void>(),
   settings: new Map<string, unknown>(),
   unlisten: vi.fn(),
+  unlistenMemory: vi.fn(),
+  memorySaved: undefined as (() => void) | undefined,
   memoryObserved: true,
   generation: 1,
   build: vi.fn(),
@@ -27,11 +29,17 @@ vi.mock('@tauri-apps/plugin-store', () => ({
     load: async (file: string) => ({
       get: async (key: string) => fixture.settings.get(key),
       onChange: async (callback: () => void) => {
-        if (file === 'luczor.memory.json' && !fixture.memoryObserved) throw new Error('No native notifications')
         fixture.storeChanges.set(file, callback)
         return fixture.unlisten
       },
     }),
+  },
+}))
+vi.mock('@/services/memory/memoryStateFile', () => ({
+  onMemoryStateSaved: (listener: () => void) => {
+    if (!fixture.memoryObserved) throw new Error('memory_state_events_unavailable')
+    fixture.memorySaved = listener
+    return fixture.unlistenMemory
   },
 }))
 vi.mock('@/services/accountPrincipal', () => ({
@@ -114,6 +122,7 @@ beforeEach(() => {
   fixture.invalidations.clear()
   fixture.storeChanges.clear()
   fixture.settings.clear()
+  fixture.memorySaved = undefined
   fixture.memoryObserved = true
   fixture.generation = 1
   fixture.build.mockImplementation(async () => ({ providerText: 'initial', sourceFragments: [] }))
@@ -250,7 +259,7 @@ describe('main-window background preparation integration', () => {
   it('invalidates memory and project source changes before the next send', async () => {
     const { api, sources } = await setup()
     fixture.build.mockResolvedValue({ providerText: 'memory-revised', sourceFragments: [] })
-    fixture.storeChanges.get('luczor.memory.json')!()
+    fixture.memorySaved!()
     await expect(api.projectContext(sources.project, null, { inject: true, injectCount: 5 })).resolves.toMatchObject({
       providerText: 'memory-revised',
     })
@@ -277,7 +286,8 @@ describe('main-window background preparation integration', () => {
     const calls = fixture.updateWarm.mock.calls.length
     await vi.advanceTimersByTimeAsync(20_000)
     expect(fixture.updateWarm).toHaveBeenCalledTimes(calls)
-    expect(fixture.unlisten).toHaveBeenCalledTimes(2)
+    expect(fixture.unlisten).toHaveBeenCalledOnce()
+    expect(fixture.unlistenMemory).toHaveBeenCalledOnce()
     expect(fixture.stopWarm).toHaveBeenCalledOnce()
   })
 })

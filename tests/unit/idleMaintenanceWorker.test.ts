@@ -906,6 +906,21 @@ describe('mounted persistent maintenance worker', () => {
     }
   })
 
+  it('uses the open project while the loaded runtime is not bound to any project yet', async () => {
+    // A freshly switched or warmed-up runtime: ready, but no request has bound it (no residentProjectId).
+    const testCase = setup()
+    const gateway = vi.fn(async () => ({ target: 'local_llama_cpp', streamChatWithTools: testCase.stream }))
+    testCase.deps.gateway = gateway as unknown as typeof testCase.deps.gateway
+    const worker = testCase.create()
+    try {
+      await run(worker)
+      expect(fixture.apply.mock.calls.map(call => call[0].jobId)).toEqual(['project:p1'])
+      expect(gateway.mock.calls.map(call => (call as unknown[])[0])).toEqual(['p1', 'p1'])
+    } finally {
+      await worker.stop()
+    }
+  })
+
   it('sends internal maintenance prompts without the assistant profile or skills', async () => {
     const testCase = setup()
     const worker = testCase.create()

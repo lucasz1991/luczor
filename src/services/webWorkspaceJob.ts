@@ -146,6 +146,8 @@ export async function runWebWorkspaceJob(
       assertCurrent()
       return decision.approved === true && !decision.error
     },
+    // Every call is confirmed by the person at this device.
+    humanApproval: true,
   }
   const options = webWorkspaceAgentOptions(
     payload,

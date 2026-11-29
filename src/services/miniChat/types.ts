@@ -36,6 +36,8 @@ export type MiniDecision = {
   title: string
   description: string
   detail: string
+  /** Data notice of the approval card, e.g. that the result goes to Claude or becomes a durable memory. */
+  notice?: string
 }
 /** Display-only copy of the main window's system monitor for the nudge's Systemstatus pane. */
 export type MiniActivityCounters = {

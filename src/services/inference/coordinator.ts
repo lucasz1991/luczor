@@ -24,6 +24,7 @@ import {
   LocalModelManager,
   type LocalCatalogBinding,
   type LocalReadinessEvidence,
+  type LocalScopeBinding,
 } from '@/services/inference/localModelManager'
 import {
   isExecutableLocalModel,
@@ -580,6 +581,9 @@ function cloneMessages(messages: readonly WireMessage[]): WireMessage[] {
   )
 }
 
+/** The scope digest (and its project) that native binds the resident runtime to. */
+type LocalScope = Readonly<{ projectId: string; digest: string }>
+
 export type LocalModelAdmission = Readonly<{
   modelReleaseId: string
   enabled: boolean
@@ -611,7 +615,7 @@ export class LocalInferenceCoordinator {
   private generation = 0
   private resourceEpoch = 0
   private resourceRevision = 0
-  private localScope?: { projectId: string; digest: string }
+  private localScope?: LocalScope
   private preparationTail: Promise<void> = Promise.resolve()
   private recovery?: { generation: number; diagnoseUnavailable: boolean; promise: Promise<InferenceConnectionResult> }
 
@@ -817,7 +821,7 @@ export class LocalInferenceCoordinator {
     reason: string
     appliedResourceRevision?: number
     preparingModelId?: string
-    /** Project whose scope digest owns the resident runtime; see residentScopeProjectId(). */
+    /** Project whose scope digest native bound the resident runtime to; see residentScopeProjectId(). */
     residentProjectId?: string
     manifest?: VerifiedLocalModelManifest
     admissions: readonly LocalModelAdmission[]
@@ -834,12 +838,41 @@ export class LocalInferenceCoordinator {
   }
 
   /**
-   * Project whose scope digest this renderer bound the resident runtime to (by a chat turn
-   * or a completed idle request); undefined while unbound or after the runtime was released.
-   * Native refuses idle requests of any other scope, so idle work schedules only this project.
+   * Project of the scope digest the last scoped request handed to native carried (a chat turn or
+   * an idle claim); undefined while unbound, after native refused that digest for idle work, or
+   * after the runtime was released. Resolving a route alone never binds anything. Native refuses
+   * idle requests of any other scope, so idle work schedules only this project.
    */
   residentScopeProjectId(): string | undefined {
     return this.localScope?.projectId
+  }
+
+  /**
+   * Native binds an unbound resident to the scope of the first request that reaches it, a chat
+   * restarts a resident bound elsewhere, and both keep the binding after a cancellation. So the
+   * binding is recorded when a request is handed to native and rolled back only when native
+   * refused it before binding. A refused idle claim in the recorded digest proves the record stale.
+   */
+  private scopeBinding(projectId: string, digest: string, generation: number): LocalScopeBinding {
+    const resourceEpoch = this.resourceEpoch
+    return Object.freeze({
+      dispatched: () => {
+        if (this.generation !== generation || this.resourceEpoch !== resourceEpoch) return () => undefined
+        const previous = this.localScope
+        const recorded = { projectId, digest }
+        this.localScope = recorded
+        return (scopeMismatch: boolean) => {
+          // A newer request has recorded its own binding meanwhile.
+          if (this.localScope !== recorded) return
+          this.localScope = scopeMismatch && previous?.digest === digest ? undefined : previous
+        }
+      },
+    })
+  }
+
+  /** No process and nothing in flight: a binding recorded before this native read owns nothing. */
+  private forgetStoppedScope(native: NativeLocalModelStatus, scopeAtRead: LocalScope | undefined): void {
+    if (native.state === 'stopped' && this.localScope === scopeAtRead) this.localScope = undefined
   }
 
   modelAdmissions(taskType?: string, capability?: InferenceCapability): readonly LocalModelAdmission[] {
@@ -1041,10 +1074,12 @@ export class LocalInferenceCoordinator {
       signal.throwIfAborted()
       this.requireActiveGeneration(generation)
       if (this.dependencies.nativeStatus) {
+        const scopeAtRead = this.localScope
         const native = await this.dependencies.nativeStatus()
         signal.throwIfAborted()
         this.requireActiveGeneration(generation)
         this.reconcileNativeStatus(native)
+        this.forgetStoppedScope(native, scopeAtRead)
       }
       await this.refreshCapacityIfStale(generation, false)
       signal.throwIfAborted()
@@ -1186,20 +1221,16 @@ export class LocalInferenceCoordinator {
     const digest = bound?.projectId === projectId ? bound.digest : await this.scopeDigest({ projectId }, generation)
     this.requireActiveGeneration(generation)
     signal?.throwIfAborted()
-    const gateway = this.dependencies.manager.gateway(release, readiness, this.catalogBinding!, digest, true)
-    if (bound?.projectId === projectId) return gateway
-    const resourceEpoch = this.resourceEpoch
-    return Object.freeze({
-      ...gateway,
-      streamChatWithTools: async (request: InferenceRequest) => {
-        const result = await gateway.streamChatWithTools(request)
-        // Native binds an unbound (prepared) runtime to the first scoped request, so a completed
-        // idle request proves this scope owns the resident. Never overwrite a newer chat binding.
-        if (this.localScope === bound && this.generation === generation && this.resourceEpoch === resourceEpoch)
-          this.localScope = { projectId, digest }
-        return result
-      },
-    })
+    // Native binds an unbound resident at the idle claim itself and keeps that binding when the
+    // request is cancelled afterwards, so the binding is recorded when the claim is dispatched.
+    return this.dependencies.manager.gateway(
+      release,
+      readiness,
+      this.catalogBinding!,
+      digest,
+      true,
+      this.scopeBinding(projectId, digest, generation)
+    )
   }
 
   async resolveTurn(input: TurnRoutingInput): Promise<ResolvedTurnRoute> {
@@ -1251,9 +1282,11 @@ export class LocalInferenceCoordinator {
     // approval bound to this exact packet hash.
     const skipLocalPreparation = preferExternal || settings.preference === 'force_external'
     if (!skipLocalPreparation && this.dependencies.nativeStatus) {
+      const scopeAtRead = this.localScope
       const native = await this.dependencies.nativeStatus()
       this.requireActiveGeneration(generation)
       this.reconcileNativeStatus(native)
+      this.forgetStoppedScope(native, scopeAtRead)
     }
     if (!skipLocalPreparation) await this.refreshCapacityIfStale(generation)
     this.requireActiveGeneration(generation)
@@ -1290,11 +1323,19 @@ export class LocalInferenceCoordinator {
       const readiness = this.readiness.get(decision.modelReleaseId)
       if (!release || !readiness) throw new Error('Selected local release lost readiness.')
       const scopeDigest = await this.scopeDigest(input, generation)
-      this.localScope = { projectId: input.projectId, digest: scopeDigest }
       const catalogBinding = this.catalogBinding
       if (!catalogBinding) throw new Error('Selected local release lost its native catalog binding.')
+      // Route-only callers (background preparation, model switch) send nothing and bind nothing;
+      // the scope is recorded once a request of this route actually reaches native.
       return {
-        gateway: this.dependencies.manager.gateway(release, readiness, catalogBinding, scopeDigest),
+        gateway: this.dependencies.manager.gateway(
+          release,
+          readiness,
+          catalogBinding,
+          scopeDigest,
+          false,
+          this.scopeBinding(input.projectId, scopeDigest, generation)
+        ),
         decision,
       }
     }

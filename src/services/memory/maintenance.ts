@@ -1,6 +1,11 @@
 import type { MemoryRecord } from './luczorMemory'
 import type { RepositoryMaintenanceCursor } from './repositoryMaintenance'
-import { memoryMetadataOf, parseMemoryClassification, type MemoryClassification } from './memoryMetadata'
+import {
+  memoryCategory,
+  memoryMetadataOf,
+  parseMemoryClassification,
+  type MemoryClassification,
+} from './memoryMetadata'
 import { memoryReuse } from './memoryPolicy'
 
 export const MAINTENANCE_POLICY = 'luczor-maintenance-v1'
@@ -303,6 +308,13 @@ export function memoryRevision(record: MemoryRecord): string {
   ])
 }
 /**
+ * "Zurück zu Vorschlag": the user took this record out of use until they accept it again. Like recall,
+ * idle maintenance then leaves it alone: no classification, consolidation or prepared context from it.
+ */
+export function demotedByUser(record: MemoryRecord): boolean {
+  return record.status === 'candidate' && record.provenance?.demoted_by === 'user'
+}
+/**
  * Classification never grants truth/retention/access, including for AI candidates and derived memories.
  * Records reusable only inside their own conversation (e.g. assistant excerpts) are not worth a model pass.
  */
@@ -312,7 +324,8 @@ export function metadataMaintenanceEligible(record: MemoryRecord, now = Date.now
     record.sensitivity === 'normal' &&
     ['active', 'candidate'].includes(record.status) &&
     (!record.expiresAt || record.expiresAt > now) &&
-    memoryReuse(record) !== 'conversation'
+    memoryReuse(record) !== 'conversation' &&
+    !demotedByUser(record)
   )
 }
 export function maintenanceEligible(record: MemoryRecord, now = Date.now(), allowDerived = false): boolean {
@@ -323,7 +336,8 @@ export function maintenanceEligible(record: MemoryRecord, now = Date.now(), allo
     (!record.expiresAt || record.expiresAt > now) &&
     !record.tags.includes('idle-optimization') &&
     (allowDerived || !record.tags.includes('maintenance-derived')) &&
-    (record.status !== 'candidate' || record.source === 'user')
+    (record.status !== 'candidate' || record.source === 'user') &&
+    !demotedByUser(record)
   )
 }
 /** Reconcile by stable work identity, not runtime/account-session generation. No source text is journaled. */
@@ -433,11 +447,13 @@ function ids(value: unknown, allowed: Set<string>, location: ContractLocation): 
     contractError('fabricated_source', { ...location, expected: 'known_source_ids' }, 'semantic')
   return [...new Set(value)] as string[]
 }
-/** Labels of the former copyable prompt example and generic schema words, never a real classification. */
-const PLACEHOLDER_LABELS = new Set([
-  'begriff',
-  'bereich',
-  'unterbereich',
+/** Labels of the former copyable prompt example: an output that carries one copied that template. */
+const FORMER_EXAMPLE_LABELS = new Set(['begriff', 'bereich', 'unterbereich'])
+/**
+ * Generic schema words. They are ordinary words too (a Git tag, a button label, a Kafka topic), so
+ * one counts as a label only where the source uses that very word, not merely inside a longer one.
+ */
+const GENERIC_LABELS = new Set([
   'oberbereich',
   'kategorie',
   'unterkategorie',
@@ -468,6 +484,17 @@ const PLACEHOLDER_LABELS = new Set([
   'unbekannt',
 ])
 const labelKey = (label: string) => label.normalize('NFC').trim().toLocaleLowerCase('de')
+const WORD_CHARACTER = /[\p{L}\p{N}]/u
+/** True when `word` occurs in `corpus` with no letter or digit directly before or after it. */
+function standsAsWord(corpus: string, word: string): boolean {
+  for (let index = corpus.indexOf(word); index >= 0; index = corpus.indexOf(word, index + 1)) {
+    // Two code units cover a surrogate pair; spreading splits them into code points.
+    const before = [...corpus.slice(Math.max(0, index - 2), index)].at(-1) ?? ''
+    const after = [...corpus.slice(index + word.length, index + word.length + 2)].at(0) ?? ''
+    if (!WORD_CHARACTER.test(before) && !WORD_CHARACTER.test(after)) return true
+  }
+  return false
+}
 function stringLeaves(value: unknown, depth = 0): string[] {
   if (typeof value === 'string') return [value]
   if (depth > 3 || !value || typeof value !== 'object') return []
@@ -496,13 +523,27 @@ function annotationCorpus(source: MaintenanceSource): string {
 /**
  * Keeps only what the source supports. Copies of the former prompt example and empty, null-only or
  * unknown-only outputs are no annotation; new category/tag labels must occur in the source text or its
- * existing metadata. Unsupported fields are omitted so they never clear existing metadata.
+ * existing metadata, and an unsupported label is dropped on its own. Category labels are checked as the
+ * model wrote them, since alias canonicalization rewrites words of the text (programming → Software);
+ * the canonical form counts too. Unsupported fields are omitted so they never clear existing metadata.
  */
-function groundedAnnotation(proposed: MemoryClassification, corpus: string): MemoryClassification | undefined {
-  const labels = [...(proposed.categories ?? []).flat(), ...(proposed.tags ?? [])]
-  if (labels.some(label => PLACEHOLDER_LABELS.has(labelKey(label)))) return undefined
-  const known = (label: string) => corpus.includes(labelKey(label))
-  const categories = proposed.categories?.filter(path => path.every(known))
+function groundedAnnotation(
+  proposed: MemoryClassification,
+  modelPaths: string[][],
+  corpus: string
+): MemoryClassification | undefined {
+  const labels = [...modelPaths.flat(), ...(proposed.tags ?? [])]
+  if (labels.some(label => FORMER_EXAMPLE_LABELS.has(labelKey(label)))) return undefined
+  const known = (label: string) => {
+    const key = labelKey(label)
+    return GENERIC_LABELS.has(key) ? standsAsWord(corpus, key) : corpus.includes(key)
+  }
+  // A category label counts in the model's own words or in its canonical form.
+  const grounded = (label: string) => known(label) || known(memoryCategory([label]).path[0]!)
+  const groundedPaths = modelPaths.filter(path => path.every(grounded))
+  const categories = groundedPaths.length
+    ? parseMemoryClassification({ categories: groundedPaths }).categories
+    : undefined
   const tags = proposed.tags?.filter(known)
   const result: MemoryClassification = {}
   if (proposed.kind && proposed.kind !== 'unknown') result.kind = proposed.kind
@@ -522,7 +563,11 @@ export function parseMemoryAnnotation(text: string, sources: MaintenanceSource[]
   const source = sources[0]
   if (sources.length !== 1 || !source || !['memory', 'shared'].includes(source.kind))
     throw new Error('invalid_annotation_source')
-  const metadata = groundedAnnotation(parseMemoryClassification(json(text, 'proposal')), annotationCorpus(source))
+  const output = json(text, 'proposal')
+  // Validates the whole output first; its category paths are then grounded in the model's own words.
+  const proposed = parseMemoryClassification(output)
+  const modelPaths = proposed.categories ? (Reflect.get(output as object, 'categories') as string[][]) : []
+  const metadata = groundedAnnotation(proposed, modelPaths, annotationCorpus(source))
   if (!metadata)
     return {
       operations: [

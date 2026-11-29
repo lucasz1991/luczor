@@ -34,7 +34,11 @@ describe('memory undo window', () => {
     const undo = vi.fn(async () => undefined)
     offerMemoryUndo('Erinnerung als nicht mehr gültig markiert.', undo, ['m1'])
     expect(memoryUndoState.items).toEqual([
-      expect.objectContaining({ kind: 'undo', message: 'Erinnerung als nicht mehr gültig markiert.', recordIds: ['m1'] }),
+      expect.objectContaining({
+        kind: 'undo',
+        message: 'Erinnerung als nicht mehr gültig markiert.',
+        recordIds: ['m1'],
+      }),
     ])
     expect(MEMORY_UNDO_MS).toBe(10_000)
     await vi.advanceTimersByTimeAsync(MEMORY_UNDO_MS - 1)
@@ -57,7 +61,11 @@ describe('memory undo window', () => {
     })
     await undoMemoryAction(failing)
     expect(memoryUndoState.items).toEqual([
-      expect.objectContaining({ id: failing, busy: false, error: 'Diese Erinnerung kann nicht wiederhergestellt werden.' }),
+      expect.objectContaining({
+        id: failing,
+        busy: false,
+        error: 'Diese Erinnerung kann nicht wiederhergestellt werden.',
+      }),
     ])
     // The window no longer closes on its own once a revert failed; the user closes it.
     await vi.advanceTimersByTimeAsync(MEMORY_UNDO_MS * 2)
@@ -98,6 +106,23 @@ describe('memory undo window', () => {
       'info',
       8000
     )
+  })
+
+  it('keeps a running erasure pending until the store answered; it can no longer be undone', async () => {
+    let finish!: () => void
+    const forget = vi.fn(() => new Promise<void>(resolve => (finish = resolve)))
+    const id = deferMemoryForget('Erinnerung wird vergessen.', forget, ['m1'])
+    await vi.advanceTimersByTimeAsync(MEMORY_UNDO_MS)
+    expect(forget).toHaveBeenCalledTimes(1)
+    expect(isMemoryForgetPending('m1')).toBe(true)
+    await undoMemoryAction(id)
+    cancelPendingMemoryActions()
+    expect(isMemoryForgetPending('m1')).toBe(true)
+    expect(toasts).not.toHaveBeenCalledWith(expect.stringContaining('Kontowechsel'), 'info', 8000)
+    finish()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(isMemoryForgetPending('m1')).toBe(false)
+    expect(forgottenMemoryIds.has('m1')).toBe(true)
   })
 
   it('reports a failed deferred erasure and keeps the record unmarked', async () => {

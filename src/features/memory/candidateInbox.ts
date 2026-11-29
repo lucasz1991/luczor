@@ -1,5 +1,10 @@
 import { computed, getCurrentScope, onScopeDispose, reactive, ref } from 'vue'
-import { luczorMemory, type CandidatePage, type LuczorMemoryService, type MemoryRecord } from '@/services/memory/luczorMemory'
+import {
+  luczorMemory,
+  type CandidatePage,
+  type LuczorMemoryService,
+  type MemoryRecord,
+} from '@/services/memory/luczorMemory'
 import { requestConfirmation, type ConfirmationResult } from '@/services/confirmation'
 import { memoryActionError } from '@/services/memory/memoryUndo'
 
@@ -104,9 +109,7 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
   const hasMore = computed(() => records.value.length < total.value)
   // Read at action time: in a standalone chat "Übernehmen" reaches all chats.
   const defaultTarget = (): CandidateTarget => (options.standalone() ? 'user' : 'project')
-  const allSelected = computed(
-    () => records.value.length > 0 && records.value.every(record => selected.has(record.id))
-  )
+  const allSelected = computed(() => records.value.length > 0 && records.value.every(record => selected.has(record.id)))
   const source = () => (filter.value === 'all' ? undefined : filter.value)
 
   function clearList() {
@@ -248,23 +251,30 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     return single(id, () => service.rejectCandidate(id))
   }
 
+  async function confirmBulk(kind: 'accept' | 'reject', count: number, target: CandidateTarget) {
+    if (count <= CANDIDATE_BULK_CONFIRM_ABOVE) return true
+    const reach = target === 'user' ? 'in allen Projekten und Chats' : 'in allen Chats dieses Projekts'
+    const decision = await confirm(
+      kind === 'accept'
+        ? `${count} markierte Vorschläge übernehmen?\n\nSie bleiben auf diesem Gerät und können ${reach} genutzt werden.`
+        : `${count} markierte Vorschläge verwerfen?\n\nSie werden gelöscht und nicht wieder vorgeschlagen.`
+    )
+    if (decision.error) bulkError.value = decision.error
+    return decision.approved
+  }
+
   async function bulk(kind: 'accept' | 'reject', target: CandidateTarget) {
     if (bulkBusy.value) return
     const ids = records.value.filter(record => selected.has(record.id) && !busy.has(record.id)).map(record => record.id)
     if (!ids.length) return
     bulkError.value = ''
     notice.value = ''
-    if (ids.length > CANDIDATE_BULK_CONFIRM_ABOVE) {
-      const reach = target === 'user' ? 'in allen Projekten und Chats' : 'in allen Chats dieses Projekts'
-      const decision = await confirm(
-        kind === 'accept'
-          ? `${ids.length} markierte Vorschläge übernehmen?\n\nSie bleiben auf diesem Gerät und werden ${reach} genutzt.`
-          : `${ids.length} markierte Vorschläge verwerfen?\n\nSie werden gelöscht und nicht wieder vorgeschlagen.`
-      )
-      if (decision.error) bulkError.value = decision.error
-      if (!decision.approved) return
-    }
+    // Busy already while the confirmation is open, so a second click cannot start a second run.
     bulkBusy.value = true
+    if (!(await confirmBulk(kind, ids.length, target))) {
+      bulkBusy.value = false
+      return
+    }
     for (const id of ids) busy.add(id)
     try {
       if (kind === 'accept') {

@@ -15,12 +15,14 @@ import {
   maintenanceFailureDetail,
   isCorrectableMaintenanceFormat,
   isEmptyAnnotation,
+  demotedByUser,
+  maintenanceEligible,
   metadataMaintenanceEligible,
   verificationPrompt,
   type MaintenanceJob,
   type MaintenanceSource,
 } from '@/services/memory/maintenance'
-import { maintenanceContextPrompt } from '@/services/memory/maintenanceContext'
+import { maintenanceContextPrompt, selectMaintenanceContext } from '@/services/memory/maintenanceContext'
 import { matchesEvaluationAnswer, MAINTENANCE_EVALUATION } from '@/services/memory/maintenanceEvaluation'
 import { memoryMaintenanceSource, planMaintenance } from '@/services/memory/maintenancePlanner'
 import type { Message, Project } from '@/state/types'
@@ -693,6 +695,115 @@ describe('durable maintenance policy', () => {
       parseMemoryAnnotation(JSON.stringify({ categories: [['Kubernetes']], tags: ['Helm'] }), source).operations[0]!
         .operation
     ).toBe('noop')
+  })
+  it('keeps kind and the other labels when a grounded label is an ordinary word such as Tag, Label or Topic', () => {
+    const annotate = (text: string, output: unknown) => {
+      const changes = parseMemoryAnnotation(JSON.stringify(output), [
+        { id: 'a', revision: 'v1', kind: 'memory', content: JSON.stringify({ text }) },
+      ])
+      expect(changes.operations[0]!.operation).toBe('annotate')
+      return changes.operations[0]!.metadata
+    }
+    expect(
+      annotate('Release-Tags im Git folgen dem Schema vX.Y.Z; ein Tag wird nie verschoben.', {
+        kind: 'rule',
+        tags: ['Git', 'Tag'],
+      })
+    ).toEqual({ kind: 'rule', tags: ['Git', 'Tag'] })
+    expect(
+      annotate('Jedes Button-Label steht in Sentence Case.', {
+        kind: 'rule',
+        categories: [['UI', 'Label']],
+        tags: ['Button', 'Label'],
+      })
+    ).toEqual({ kind: 'rule', tags: ['Button', 'Label'] })
+    expect(
+      annotate('Das Kafka-Topic orders hat zwölf Partitionen; das SEO-Keyword bleibt Elbe.', {
+        kind: 'fact',
+        categories: [['Kafka', 'Topic']],
+        tags: ['Keyword', 'Pfad'],
+      })
+    ).toEqual({ kind: 'fact', categories: [['Kafka', 'Topic']], tags: ['Keyword'] })
+    // A generic word only inside a longer word is no label: it alone is dropped, nothing else.
+    expect(
+      annotate('Beispielsweise läuft der Cronjob am Montag.', { kind: 'fact', tags: ['Cronjob', 'Beispiel', 'Tag'] })
+    ).toEqual({ kind: 'fact', tags: ['Cronjob'] })
+  })
+  it('grounds category labels in the words the model wrote, before aliases rewrite them', () => {
+    const annotate = (text: string, output: unknown, metadata?: unknown) =>
+      parseMemoryAnnotation(JSON.stringify(output), [
+        { id: 'a', revision: 'v1', kind: 'memory', content: JSON.stringify({ text, metadata }) },
+      ]).operations[0]!
+    expect(annotate('Programming in Rust is my main hobby.', { categories: [['Programming', 'Rust']] })).toMatchObject({
+      operation: 'annotate',
+      metadata: { categories: [['Software', 'Rust']] },
+    })
+    expect(
+      annotate('I prefer short documentation comments in code.', {
+        kind: 'preference',
+        categories: [['Documentation']],
+      }).metadata
+    ).toEqual({ kind: 'preference', categories: [['Dokumentation']] })
+    expect(annotate('All databases moved to Postgres.', { categories: [['Databases', 'Postgres']] }).metadata).toEqual({
+      categories: [['Datenbanken', 'Postgres']],
+    })
+    // The canonical label still counts where the record's existing metadata carries it.
+    expect(
+      annotate('Rust lernen.', { categories: [['Programming', 'Rust']] }, { categories: [{ path: ['Software'] }] })
+        .metadata
+    ).toEqual({ categories: [['Software', 'Rust']] })
+    expect(annotate('Rust lernen.', { categories: [['Programming', 'Rust']] }).operation).toBe('noop')
+  })
+  it('leaves a record the user sent back to the suggestions out of every idle job until it is accepted again', async () => {
+    const project = { id: 'p1', name: 'Elbe', goals: [], archivedAt: null } as unknown as Project
+    const user = {
+      source: 'user' as const,
+      writeIntent: 'confirmed' as const,
+      scope: 'project' as const,
+      projectId: 'p1',
+      dataset: 'p1',
+    }
+    const accepted = memory('accepted', {
+      ...user,
+      status: 'active',
+      provenance: { reuse_scope: 'project' },
+      content: 'Release-Branches heißen release/x.y.',
+    })
+    // "Zurück zu Vorschlag" keeps source, intent and reuse scope; only status and provenance change.
+    const demoted = memory('demoted', {
+      ...user,
+      status: 'candidate',
+      provenance: { reuse_scope: 'project', requested_visibility: 'private', demoted_at: 5, demoted_by: 'user' },
+      content: 'Commits nennen immer die Ticketnummer.',
+    })
+    expect([accepted, demoted].map(record => maintenanceEligible(record, 10, true))).toEqual([true, false])
+    expect([accepted, demoted].map(record => metadataMaintenanceEligible(record, 10))).toEqual([true, false])
+    expect(demotedByUser(demoted)).toBe(true)
+    // Accepted again it is in use once more, although the demotion stamp stays in its provenance.
+    expect(demotedByUser({ ...demoted, status: 'active' })).toBe(false)
+    expect(maintenanceEligible({ ...demoted, status: 'active' }, 10, true)).toBe(true)
+    const jobs = await planMaintenance({
+      principalId: 'owner',
+      projects: [project],
+      records: [accepted, demoted],
+      now: 10,
+    })
+    const kinds = (id: string) =>
+      new Set(jobs.filter(job => job.sources.some(source => source.id === id)).map(job => job.kind))
+    expect(kinds('accepted')).toEqual(new Set(['metadata', 'memory', 'context']))
+    expect(kinds('demoted')).toEqual(new Set())
+    expect(
+      selectMaintenanceContext({
+        principalId: 'owner',
+        project,
+        records: [accepted, demoted],
+        current: [memoryMaintenanceSource(accepted)],
+        kind: 'context',
+        request: { query: 'Commits Ticketnummer', limit: 2 },
+        maxChars: 6_000,
+        now: 10,
+      })
+    ).toEqual([])
   })
   it('describes the metadata, memory and read-request schemas without copyable sample values', () => {
     const prompts = [

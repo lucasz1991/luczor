@@ -1,8 +1,10 @@
 // Unified desktop memory facade. The device is the privacy gate; Laravel is
 // the canonical shared store and Cognee is only a rebuildable server index.
 
-import { Store } from '@tauri-apps/plugin-store'
 import { invoke } from '@tauri-apps/api/core'
+// Only luczor.settings.json goes through plugin-store; the memory file uses the native store.
+import { Store } from '@tauri-apps/plugin-store'
+import { emitMemoryStateSaved, readMemoryStateFile, writeMemoryStateFile } from './memoryStateFile'
 import { getVerifiedAccountSnapshot, type VerifiedAccountSnapshot } from '@/services/accountPrincipal'
 import { projectExternalIdForServer } from '@/services/cloudProjectAccess'
 import { memoryImportance, memoryPriority, MEMORY_PRIORITIES, type MemoryPriority } from './memoryPriority'
@@ -12,7 +14,15 @@ import { trackMemoryUsage, type MemoryUsageOrigin } from './usage'
 import { recordMemoryLinks } from './modelActivity'
 import { getMemoryServerCapabilities } from './memoryServerCapabilities'
 import { safeDisjointMetadataMerge } from './metadataConflictMerge'
-import { canReuseMemory, memoryReuse, type CaptureCoverage, type CaptureDescriptor } from './memoryPolicy'
+import {
+  canReuseMemory,
+  lastObservedAt,
+  memoryReuse,
+  MESSAGE_EXCERPT_CAP,
+  progressExcerptCap,
+  type CaptureCoverage,
+  type CaptureDescriptor,
+} from './memoryPolicy'
 import {
   emptyMemorySyncState,
   memorySyncIdentityKey,
@@ -67,7 +77,6 @@ import {
 } from '@/services/api/luczorApi'
 
 const SETTINGS_FILE = 'luczor.settings.json'
-const MEMORY_FILE = 'luczor.memory.json'
 const ENCRYPTED_STATE_KEY = 'state_v3_encrypted'
 const PLAINTEXT_STATE_KEY = 'state_v2'
 const LEGACY_KEY = 'records_v1'
@@ -84,16 +93,28 @@ const MIGRATION_CAPTURE_CLEANUP = 'capture-cleanup-v1'
 const MIGRATION_ACCEPTED_REUSE = 'accepted-reuse-v1'
 /** Lineage tags of derived records; a user's correction is not derived. */
 const INTERNAL_LINEAGE_TAGS: readonly string[] = ['checkpoint', 'maintenance-derived', 'idle-optimization']
-let maintenanceWrites = 0
-const maintenanceNonces = new Set<string>()
-export function isMaintenanceWrite(value?: unknown): boolean {
-  if (maintenanceWrites > 0) return true
-  try {
-    const envelope = typeof value === 'string' ? JSON.parse(value) : null
-    return typeof envelope?.iv === 'string' && maintenanceNonces.has(envelope.iv)
-  } catch {
-    return false
-  }
+
+/**
+ * A problem with the local memory file that the user has to see. It never carries memory
+ * content: `restored` means the backup generation replaced a missing or damaged file (the
+ * damaged file is kept under `preserved`), `corrupt` means the file is damaged without a
+ * usable backup (memory stays unavailable until the user starts over), and `key_missing`
+ * means the OS credential store lost the key of an existing encrypted memory file.
+ */
+export type MemoryStorageProblem =
+  { kind: 'restored'; preserved?: string } | { kind: 'corrupt' } | { kind: 'key_missing' }
+export const MEMORY_STORAGE_PROBLEM_EVENT = 'luczor:memory-storage-problem'
+let memoryStorageProblemState: MemoryStorageProblem | null = null
+export function currentMemoryStorageProblem(): MemoryStorageProblem | null {
+  return memoryStorageProblemState
+}
+function reportMemoryStorageProblem(problem: MemoryStorageProblem | null): void {
+  memoryStorageProblemState = problem
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<MemoryStorageProblem | null>(MEMORY_STORAGE_PROBLEM_EVENT, { detail: problem }))
+}
+function isMemoryKeyMissing(error: unknown): boolean {
+  return String(error instanceof Error ? error.message : error).includes('memory_key_missing')
 }
 
 export type MemoryScope =
@@ -195,28 +216,56 @@ export type SessionCandidateQuery = RecallQuery & {
   excludeCurrentConversation?: boolean
 }
 
-/** Review list page of one project's candidates, most often observed first. */
+/**
+ * Review list page of one project's candidates, most often observed first. It also lists the
+ * account's candidates for all projects (`record.scope === 'user'`, e.g. a demoted all-projects
+ * memory or an unapproved user-scope note): they belong to no single project, so every project's
+ * list shows them.
+ */
 export type CandidatePageOptions = {
   offset?: number
   /** 1 to 50, default 20. */
   limit?: number
   /** `user`: written by the user; `assistant`: every other source. */
   source?: 'user' | 'assistant'
+  /** `project`: only this project's candidates; `user`: only those for all projects; both when omitted. */
+  scope?: 'project' | 'user'
 }
 
 export type CandidatePage = {
+  /** Candidates for all projects are marked by `scope === 'user'`. */
   records: MemoryRecord[]
-  /** Candidates matching `source` (all when omitted), for paging. */
+  /** Candidates matching `source` and `scope` (all when omitted), for paging. */
   total: number
-  /** All candidates of the project by author, independent of `source`. */
-  totals: { user: number; assistant: number }
+  /**
+   * All open candidates by author (project and all-projects together), independent of the filters.
+   * `allProjects` counts those for all projects among them; the service always sets it (optional
+   * only so stand-ins of the earlier shape stay valid).
+   */
+  totals: { user: number; assistant: number; allProjects?: number }
 }
 
 export type AcceptCandidateOptions = {
   /** Replaces the text before accepting; it must pass the privacy policy. */
   content?: string
-  /** `project`: reusable in every chat of the project; `user`: in all projects (private, user scope). */
+  /**
+   * `project`: reusable in every chat of the project; `user`: in all projects (private, user scope).
+   * A candidate that already belongs to all projects (user scope) is accepted there for either target.
+   */
   target?: 'project' | 'user'
+}
+
+/** Result of `restoreRecordDetailed`: what became active and which versions stepped back for it. */
+export type MemoryRestoreResult = {
+  /** The active record; a new, device-local id when the record's server copy was erased. */
+  record: MemoryRecord
+  /**
+   * Ids of the versions of the same correction chain that were active and are superseded now,
+   * usually the correction that had replaced the restored record; empty for a plain retirement.
+   * Exact undo: `restoreRecord(superseded[0])` when present (it steps the restored record back
+   * again), otherwise `retireRecord(record.id)`.
+   */
+  superseded: string[]
 }
 
 type MemoryContext = {
@@ -783,53 +832,103 @@ class OfflineMemoryStore {
   private writes: Promise<unknown> = Promise.resolve()
   private encryptionKey: Promise<CryptoKey> | null = null
 
+  /** Set once the user chose to start over from a damaged memory file. */
+  private freshStartConfirmed = false
+
   private async load(): Promise<MemoryState> {
     try {
-      const store = await Store.load(MEMORY_FILE)
-      const encrypted = await store.get<string>(ENCRYPTED_STATE_KEY)
-      if (encrypted) return normalizeState(await decryptMemoryState(encrypted, await this.key()))
+      const file = await readMemoryStateFile()
+      if (file.status === 'corrupt') {
+        // A damaged file without a usable backup is never read as an empty memory.
+        if (!this.freshStartConfirmed) {
+          if (memoryStorageProblemState?.kind !== 'corrupt') reportMemoryStorageProblem({ kind: 'corrupt' })
+          throw new Error('memory_state_corrupt')
+        }
+        return normalizeState({ version: 2, records: [], outbox: [], tombstones: [] })
+      }
+      const values = new Map<string, unknown>(
+        file.content ? Object.entries(JSON.parse(file.content) as Record<string, unknown>) : []
+      )
+      if (file.status === 'restored') {
+        if (memoryStorageProblemState?.kind !== 'restored')
+          reportMemoryStorageProblem({ kind: 'restored', preserved: file.preserved })
+        // Make the restored generation the main file again; the next read is then ordinary.
+        await writeMemoryStateFile(file.content as string).catch(() => undefined)
+      }
+      const encrypted = values.get(ENCRYPTED_STATE_KEY)
+      if (typeof encrypted === 'string' && encrypted)
+        return normalizeState(await decryptMemoryState(encrypted, await this.key()))
 
-      // One-time migration from the former plaintext store. The plaintext key
-      // is removed in the same serialized operation after encryption succeeds.
-      const current = await store.get<MemoryState>(PLAINTEXT_STATE_KEY)
+      // One-time migration from the former plaintext store. The rewrite keeps only the
+      // encrypted state and refreshes the backup, so no plaintext copy remains.
+      const current = values.get(PLAINTEXT_STATE_KEY) as MemoryState | undefined
       if (current?.version === 2) {
         const migrated = normalizeState(current)
-        await this.saveToStore(store, migrated)
+        await this.write(migrated, { refreshBackup: true })
         return migrated
       }
-      const legacy = (await store.get<Array<Partial<MemoryRecord>>>(LEGACY_KEY)) ?? []
+      const legacyValue = values.get(LEGACY_KEY)
+      const legacy = Array.isArray(legacyValue) ? (legacyValue as Array<Partial<MemoryRecord>>) : []
       const migrated = normalizeState({
         version: 2,
         records: legacy.map(migrateLegacyRecord),
         outbox: [],
         tombstones: [],
       })
-      if (legacy.length) await this.saveToStore(store, migrated)
+      if (legacy.length) await this.write(migrated, { refreshBackup: true })
       return migrated
-    } catch {
+    } catch (error) {
+      if (isMemoryKeyMissing(error) && memoryStorageProblemState?.kind !== 'key_missing')
+        reportMemoryStorageProblem({ kind: 'key_missing' })
       throw new Error('Local memory storage is unavailable; refusing to overwrite it.')
     }
   }
 
   private async save(state: MemoryState, maintenance = false): Promise<void> {
-    const store = await Store.load(MEMORY_FILE)
-    await this.saveToStore(store, normalizeState(state), maintenance)
+    await this.write(normalizeState(state), { maintenance, refreshBackup: this.backupRefreshPending })
+    this.backupRefreshPending = false
   }
 
-  private async saveToStore(store: Store, state: MemoryState, maintenance = false): Promise<void> {
+  /**
+   * Encrypts and atomically replaces the memory file (native temp file, fsync, rename, one
+   * backup generation). Only the encrypted state is written, so former plaintext keys vanish.
+   */
+  private async write(
+    state: MemoryState,
+    options: { maintenance?: boolean; refreshBackup?: boolean } = {}
+  ): Promise<void> {
     const encrypted = await encryptMemoryState(state, await this.key())
-    if (maintenance) {
-      maintenanceNonces.add((JSON.parse(encrypted) as { iv: string }).iv)
-      if (maintenanceNonces.size > 32) maintenanceNonces.delete(maintenanceNonces.values().next().value!)
+    const freshStart = this.freshStartConfirmed
+    await writeMemoryStateFile(JSON.stringify({ [ENCRYPTED_STATE_KEY]: encrypted }), {
+      refreshBackup: options.refreshBackup === true,
+      preserveDamaged: freshStart,
+    })
+    if (freshStart) {
+      // The damaged file is now kept aside under its own name; reads are ordinary again.
+      this.freshStartConfirmed = false
+      if (memoryStorageProblemState?.kind === 'corrupt') reportMemoryStorageProblem(null)
     }
-    await store.set(ENCRYPTED_STATE_KEY, encrypted)
-    await store.delete(PLAINTEXT_STATE_KEY)
-    await store.delete(LEGACY_KEY)
-    await store.save()
+    emitMemoryStateSaved({ maintenance: options.maintenance === true })
+  }
+
+  /**
+   * Starts over after the user confirmed it for a damaged memory file: the damaged file is
+   * renamed aside (never deleted) and an empty memory is written in its place.
+   */
+  async startFreshAfterDamage(): Promise<void> {
+    if (memoryStorageProblemState?.kind !== 'corrupt') return
+    this.freshStartConfirmed = true
+    await this.mutate(() => undefined)
   }
 
   private key(): Promise<CryptoKey> {
-    this.encryptionKey ??= invoke<string>('memory_key_get_or_create').then(seed => importMemoryKey(seed))
+    this.encryptionKey ??= invoke<string>('memory_key_get_or_create')
+      .then(seed => importMemoryKey(seed))
+      .catch((error: unknown) => {
+        // A missing key must not stick for the whole session once it becomes available again.
+        this.encryptionKey = null
+        throw error
+      })
     return this.encryptionKey
   }
 
@@ -887,7 +986,6 @@ class OfflineMemoryStore {
     principalId: string,
     operation: (journal: MaintenanceJournal, state: MemoryState) => Promise<T>
   ): Promise<T> {
-    maintenanceWrites++
     return this.mutate(async state => {
       state.maintenance ??= {}
       const journal =
@@ -901,9 +999,7 @@ class OfflineMemoryStore {
         configurable: true,
       })
       return operation(journal, state)
-    }, true).finally(() => {
-      maintenanceWrites--
-    })
+    }, true)
   }
 
   async remember(record: MemoryRecord, enqueueServer: boolean): Promise<MemoryRecord> {
@@ -1218,13 +1314,14 @@ class OfflineMemoryStore {
           updatedAt: Date.now(),
           spans: [...descriptor.spans],
         }
-        const storedForMessage = state.records.filter(
-          record =>
-            record.principalId === descriptor.expectedPrincipalId &&
-            record.provenance?.capture_policy === 'chat-excerpts-v1' &&
-            record.provenance?.source_ref === descriptor.messageId &&
-            record.provenance?.conversation_id === descriptor.conversationId
-        ).length
+        // What this message already contributed, stored or waiting in the queue, from every segment
+        // and phase: the per-message cap applies once per message, not once per capture call.
+        const ofMessage = (item: MemoryRecord) =>
+          isExcerptOfMessage(item, descriptor.expectedPrincipalId, descriptor.conversationId, descriptor.messageId)
+        const tally = messageExcerptTally([
+          ...state.records.filter(ofMessage),
+          ...state.captureQueue.filter(ofMessage),
+        ])
         let captured = 0
         const now = Date.now()
         for (const record of records) {
@@ -1263,8 +1360,12 @@ class OfflineMemoryStore {
             coverage.spans.push({ start, end, status: 'deferred', reason: 'foreground_quota', recordId: queued.id })
             continue
           }
-          const limit = record.provenance?.capture_phase === 'progress' ? 16 : 24
-          if (captured < 8 && storedForMessage + captured < limit) {
+          // A queued excerpt of this message is already counted; a new one needs room in the cap.
+          if (!queued && !tally.admits(record)) {
+            coverage.spans.push({ start, end, status: 'excluded', reason: 'message_cap' })
+            continue
+          }
+          if (captured < 8) {
             const stored = queued ?? record
             state.records.push(stored)
             if (queued) {
@@ -1275,11 +1376,14 @@ class OfflineMemoryStore {
                     span.status = 'stored'
                     delete span.reason
                   }
-            }
+            } else tally.add(record)
             coverage.spans.push({ start, end, status: 'stored', recordId: stored.id })
             captured++
           } else {
-            if (!queued) state.captureQueue.push(record)
+            if (!queued) {
+              state.captureQueue.push(record)
+              tally.add(record)
+            }
             coverage.spans.push({
               start,
               end,
@@ -1314,21 +1418,35 @@ class OfflineMemoryStore {
             !containsSensitiveMemoryData(memoryRecordDlpPayload(record)) &&
             !state.tombstones.some(item => item.recordId === record.id)
           let storedId = record.id
+          let reason = rejected ? 'rejected_by_user' : 'erased_or_restricted'
+          let stored = false
           if (allowed) {
             const repeated = findCaptureDuplicate(state, record, Date.now())
             if (repeated) {
               recordCaptureObservation(state, repeated, record)
               storedId = repeated.id
-            } else state.records.push(record)
+              stored = true
+            } else {
+              // A queue from an earlier version may hold more than the message's cap allows.
+              const messageId = String(record.provenance?.source_ref ?? '')
+              const conversationId = String(record.provenance?.conversation_id ?? '')
+              const admitted = messageExcerptTally(
+                state.records.filter(item => isExcerptOfMessage(item, principalId, conversationId, messageId))
+              ).admits(record)
+              if (admitted) {
+                state.records.push(record)
+                stored = true
+              } else reason = 'message_cap'
+            }
           }
           for (const coverage of state.captureCoverage ?? [])
             for (const span of coverage.spans)
               if (coverage.principalId === principalId && span.recordId === record.id) {
-                span.status = allowed ? 'stored' : 'excluded'
-                if (allowed) {
+                span.status = stored ? 'stored' : 'excluded'
+                if (stored) {
                   delete span.reason
                   span.recordId = storedId
-                } else span.reason = rejected ? 'rejected_by_user' : 'erased_or_restricted'
+                } else span.reason = reason
                 coverage.updatedAt = Date.now()
               }
         }
@@ -1423,7 +1541,10 @@ class OfflineMemoryStore {
               !isTombstoned(state, item)
           )
           if (!record) continue
-          if (options.target === 'project' && record.scope !== 'project')
+          // A candidate for all projects is listed in every project's review list; it is accepted
+          // where it is, never narrowed to the project the list belongs to.
+          const allProjects = record.scope === 'user'
+          if (options.target === 'project' && record.scope !== 'project' && !allProjects)
             throw new Error('Only project memories can be accepted for the project.')
           if (options.content !== undefined) {
             const content = options.content.trim()
@@ -1437,7 +1558,7 @@ class OfflineMemoryStore {
               record.provenance = { ...(record.provenance ?? {}), user_edited: true }
             }
           }
-          if (options.target === 'user') {
+          if (options.target === 'user' && !allProjects) {
             if (record.serverId || record.serverVersionId || record.synced || record.featureKey)
               throw new Error('This memory cannot move to all projects.')
             record.scope = 'user'
@@ -1445,7 +1566,7 @@ class OfflineMemoryStore {
             delete record.projectId
             record.visibility = 'private'
             record.provenance = { ...(record.provenance ?? {}), requested_visibility: 'private', reuse_scope: 'user' }
-          } else if (options.target === 'project')
+          } else if (options.target === 'project' && !allProjects)
             record.provenance = { ...(record.provenance ?? {}), reuse_scope: 'project' }
           promoteCandidate(state, record, principalId)
           accepted.push(structuredClone(record))
@@ -1537,10 +1658,15 @@ class OfflineMemoryStore {
   }
 
   /**
-   * Undoes a retirement or a correction. A restored correction original replaces its correction
-   * again. A record whose server copy was erased returns under a fresh, device-local identity.
+   * Undoes a retirement or a correction. Every other active version of the record's correction chain
+   * steps back (reported in `superseded`), so exactly one version is active afterwards. A record
+   * with a server identity returns under a fresh, device-local identity; its server copy is erased.
    */
-  async restore(principalId: string, recordId: string, assertCurrent?: () => Promise<void>): Promise<MemoryRecord> {
+  async restore(
+    principalId: string,
+    recordId: string,
+    assertCurrent?: () => Promise<void>
+  ): Promise<MemoryRestoreResult> {
     return this.mutate(
       async state => {
         await assertCurrent?.()
@@ -1549,14 +1675,14 @@ class OfflineMemoryStore {
         )
         if (!record || record.provenance?.retired_by !== 'user') throw new Error('Memory cannot be restored.')
         const now = Date.now()
-        const replacement = state.records.find(
-          item =>
-            item.id === record.provenance?.superseded_by &&
-            item.principalId === principalId &&
-            item.status === 'active' &&
-            item.provenance?.replaces === record.id
-        )
-        if (replacement) supersedeByUser(state, replacement, now)
+        // The active head may be a later correction of a correction, or a branch made after an
+        // earlier restore; the whole chain is searched, not only the direct successor.
+        const superseded: string[] = []
+        for (const version of correctionLineage(state, record))
+          if (version !== record && version.status === 'active') {
+            supersedeByUser(state, version, now)
+            superseded.push(version.id)
+          }
         if (
           record.featureKey &&
           state.records.some(
@@ -1569,10 +1695,13 @@ class OfflineMemoryStore {
           )
         )
           throw new Error('A newer version of this memory is active.')
-        const restored =
-          isTombstoned(state, record) || record.serverId || record.serverVersionId || record.synced
-            ? replaceWithDetachedCopy(state, record)
-            : record
+        let restored = record
+        if (isTombstoned(state, record) || record.serverId || record.serverVersionId || record.synced) {
+          // A keyed correction leaves the old server copy to its replacement's upload. Undone before
+          // that upload, nothing would ever erase it, and the detached copy below no longer tracks it.
+          if (!isTombstoned(state, record)) queueRemoteErasure(state, record)
+          restored = replaceWithDetachedCopy(state, record)
+        }
         const {
           retired_at: _retiredAt,
           retired_by: _retiredBy,
@@ -1583,7 +1712,7 @@ class OfflineMemoryStore {
         restored.updatedAt = Math.max(now, restored.updatedAt + 1)
         restored.provenance = { ...provenance, restored_at: now }
         await assertCurrent?.()
-        return structuredClone(restored)
+        return { record: structuredClone(restored), superseded }
       },
       false,
       true
@@ -1658,14 +1787,20 @@ class OfflineMemoryStore {
     })
   }
 
-  async candidatePage(context: MemoryContext, options: CandidatePageOptions): Promise<CandidatePage> {
+  /** Candidates of the project's dataset and of the account's all-projects dataset (`allProjects`). */
+  async candidatePage(
+    context: MemoryContext,
+    allProjects: MemoryContext,
+    options: CandidatePageOptions
+  ): Promise<CandidatePage> {
     await this.writes
     const state = await this.load()
     const now = Date.now()
+    const forAllProjects = (record: MemoryRecord) => record.dataset === allProjects.dataset
     const all = state.records.filter(
       record =>
         record.principalId === context.principalId &&
-        record.dataset === context.dataset &&
+        (record.dataset === context.dataset || forAllProjects(record)) &&
         record.status === 'candidate' &&
         (!record.expiresAt || record.expiresAt > now) &&
         !isTombstoned(state, record) &&
@@ -1673,12 +1808,13 @@ class OfflineMemoryStore {
     )
     const byUser = (record: MemoryRecord) => record.source === 'user'
     const user = all.filter(byUser).length
-    const filtered =
-      options.source === 'user'
-        ? all.filter(byUser)
-        : options.source === 'assistant'
-          ? all.filter(record => !byUser(record))
-          : all
+    const filtered = all
+      .filter(record =>
+        options.source === 'user' ? byUser(record) : options.source === 'assistant' ? !byUser(record) : true
+      )
+      .filter(record =>
+        options.scope === 'user' ? forAllProjects(record) : options.scope === 'project' ? !forAllProjects(record) : true
+      )
     // Said more often first, then the user's own words, then the newest observation.
     filtered.sort(
       (left, right) =>
@@ -1692,7 +1828,7 @@ class OfflineMemoryStore {
     return {
       records: filtered.slice(offset, offset + limit),
       total: filtered.length,
-      totals: { user, assistant: all.length - user },
+      totals: { user, assistant: all.length - user, allProjects: all.filter(forAllProjects).length },
     }
   }
 
@@ -2024,6 +2160,7 @@ class ServerMemoryBackend {
       project_id: context.projectId,
       agent_id: context.agentId,
       session_id: context.sessionId,
+      // The server validates 1 to 20 (MemoryController::recall); a larger request would be refused.
       limit: Math.max(1, Math.min(20, Math.floor(limit))),
     })
     if (!Array.isArray(result.data)) return []
@@ -2514,7 +2651,8 @@ export class LuczorMemoryService {
     const record = await trackMemoryUsage('save', () =>
       trackMemoryActivity('write', () => this.rememberOperation(input))
     )
-    recordMemoryLinks([record.id], 'written', input.writeIntent === 'system' ? 'idle' : 'chat')
+    // memory_remember always passes a host origin; only the idle optimizer writes 'system' without one.
+    recordMemoryLinks([record.id], 'written', input.writeIntent === 'system' && !input.origin ? 'idle' : 'chat')
     notifyMemoryChanged('chat', [record.id], 'written')
     return record
   }
@@ -3171,7 +3309,9 @@ export class LuczorMemoryService {
     const snapshot = await this.operationSnapshot()
     const principalId = snapshot.principalId
     const context = this.context(scope, query, principalId)
-    const limit = Number.isFinite(query.limit) ? Math.max(1, Math.min(20, Math.floor(query.limit!))) : 6
+    // 21 lets memory_recall over-fetch one record past its maximum of 20 to report truncation, like
+    // device-local recall. The server request itself stays within the server's maximum of 20.
+    const limit = Number.isFinite(query.limit) ? Math.max(1, Math.min(21, Math.floor(query.limit!))) : 6
     const localPromise = this.offline.recall(context, query.query, limit * 2).catch(error => {
       markFailed()
       console.warn('[memory] encrypted local store unavailable:', error)
@@ -3233,7 +3373,8 @@ export class LuczorMemoryService {
   private async recallLocalOperation(query: RecallQuery, markFailed: () => void): Promise<MemoryRecord[]> {
     const snapshot = await this.operationSnapshot()
     const context = this.context(query.scope ?? 'project', query, snapshot.principalId)
-    const limit = Number.isFinite(query.limit) ? Math.max(1, Math.min(20, Math.floor(query.limit!))) : 6
+    // 21 lets memory_recall over-fetch one record past its maximum of 20 to report truncation.
+    const limit = Number.isFinite(query.limit) ? Math.max(1, Math.min(21, Math.floor(query.limit!))) : 6
     // Over-fetch like shared recall: a repeated statement exists once per message and only the
     // fusion below collapses equal text, so copies must not use up the requested slots.
     const records = await this.offline.recall(
@@ -3437,17 +3578,27 @@ export class LuczorMemoryService {
 
   /**
    * Undoes `retireRecord` or `correctRecord` (pass the superseded original's id): the record is
-   * active again and a correction replacing it steps back. A record whose server copy was erased
-   * returns under a new, device-local id, so use the id of the resolved record afterwards.
+   * active again and every other active version of its correction chain steps back. A record with a
+   * server identity returns under a new, device-local id (its server copy is erased), so use the id
+   * of the resolved record afterwards. `restoreRecordDetailed` also reports what stepped back.
    */
   async restoreRecord(recordId: string): Promise<MemoryRecord> {
-    const record = await trackMemoryActivity('write', async () => {
+    return (await this.restoreRecordDetailed(recordId)).record
+  }
+
+  /**
+   * `restoreRecord` that also reports the versions it superseded, so an undo can reinstate the
+   * previous state exactly: `restoreRecord(result.superseded[0])` when one stepped back, otherwise
+   * `retireRecord(result.record.id)`.
+   */
+  async restoreRecordDetailed(recordId: string): Promise<MemoryRestoreResult> {
+    const result = await trackMemoryActivity('write', async () => {
       const snapshot = await this.operationSnapshot()
       return this.offline.restore(snapshot.principalId, recordId, this.principalGuard(snapshot.principalId))
     })
-    this.announceUserUpdate([recordId, record.id])
+    this.announceUserUpdate([recordId, result.record.id, ...result.superseded])
     void this.flushPendingSync()
-    return record
+    return result
   }
 
   /**
@@ -3505,16 +3656,22 @@ export class LuczorMemoryService {
 
   /**
    * One page of a project's review list: said more often first (`provenance.observation_count`),
-   * then the user's own words, then the newest. `limit` is 1 to 50 (default 20).
+   * then the user's own words, then the newest. `limit` is 1 to 50 (default 20). The account's
+   * candidates for all projects (`scope === 'user'`) are listed in every project's list, counted
+   * in `totals.allProjects`, and `acceptCandidate`/`rejectCandidate` act on them like on the others.
    */
   async listCandidatePage(projectId: string, options: CandidatePageOptions = {}): Promise<CandidatePage> {
     return trackMemoryActivity('read', async () => {
       if (!projectId.trim()) throw new Error('A project is required for memory candidates.')
       const snapshot = await this.operationSnapshot()
       const principalId = snapshot.principalId
-      const page = await this.offline.candidatePage(this.context('project', { projectId }, principalId), options)
+      const page = await this.offline.candidatePage(
+        this.context('project', { projectId }, principalId),
+        this.context('user', {}, principalId),
+        options
+      )
       if (((await getVerifiedAccountSnapshot())?.principalId ?? 'device-local') !== principalId)
-        return { records: [], total: 0, totals: { user: 0, assistant: 0 } }
+        return { records: [], total: 0, totals: { user: 0, assistant: 0, allProjects: 0 } }
       return page
     })
   }
@@ -3924,6 +4081,12 @@ export class LuczorMemoryService {
     }
   }
 
+  /** The user chose to start over from a damaged memory file; the damaged file is kept aside. */
+  async startFreshAfterDamage(): Promise<void> {
+    await trackMemoryActivity('write', () => this.offline.startFreshAfterDamage())
+    notifyMemoryChanged('user', [], 'updated')
+  }
+
   async memoryHealth(): Promise<boolean | null> {
     if (!(await memoryUseServer())) return null
     try {
@@ -4153,6 +4316,8 @@ function forgetInState(state: MemoryState, context: MemoryContext, recordId: str
     item => item.principalId === context.principalId && item.dataset === context.dataset && item.id === recordId
   )
   const serverId = record?.serverId
+  // Decided before the pending writes are dropped below: one of them may already be on its way.
+  const needsRemoteDelete = !record || mayExistRemotely(state, record)
   state.records = state.records.filter(
     item => !(item.principalId === context.principalId && item.dataset === context.dataset && item.id === recordId)
   )
@@ -4160,7 +4325,7 @@ function forgetInState(state: MemoryState, context: MemoryContext, recordId: str
     const journal = Reflect.get(state.maintenance, context.principalId) as MaintenanceJournal
     journal.artifacts = journal.artifacts.filter(artifact => !artifact.sources.some(source => source.id === recordId))
   }
-  const needsRemoteDelete = !record || record.synced || !!record.serverId || record.visibility !== 'private'
+  dropPendingCopies(state, context.principalId, recordId)
   const hasDelete = state.outbox.some(
     event => event.operation === 'delete' && event.recordId === recordId && event.principalId === context.principalId
   )
@@ -4183,6 +4348,27 @@ function forgetInState(state: MemoryState, context: MemoryContext, recordId: str
   }
   if (needsRemoteDelete && !hasDelete) {
     state.outbox.push(newOutboxEvent(recordId, 'delete', context.principalId))
+  }
+}
+
+/**
+ * Pending writes, metadata versions and sync conflicts of a record that is gone each carry a full
+ * copy of it, and nothing would ever send or resolve them: the upload path skips records that no
+ * longer exist, and a conflict needs its local record. They go with the record, so no copy of an
+ * erased text stays in the state file or its backup. A delete event (ids only) stays: it erases a
+ * copy the server may already hold. Kept while a record with that id remains in another partition.
+ */
+function dropPendingCopies(state: MemoryState, principalId: string, recordId: string): void {
+  if (state.records.some(item => item.principalId === principalId && item.id === recordId)) return
+  state.outbox = state.outbox.filter(
+    event => event.operation === 'delete' || event.recordId !== recordId || event.principalId !== principalId
+  )
+  for (const sync of state.synchronization ?? []) {
+    if (sync.identity?.expectedPrincipalId !== principalId || !Array.isArray(sync.metadataConflicts)) continue
+    const conflicts = sync.metadataConflicts.filter(conflict => conflict.recordId !== recordId)
+    if (conflicts.length === sync.metadataConflicts.length) continue
+    sync.metadataConflicts = conflicts
+    sync.updatedAt = Date.now()
   }
 }
 
@@ -4265,7 +4451,31 @@ function canAbsorbObservation(state: MemoryState, record: MemoryRecord): boolean
   )
 }
 
-/** Adds observations of the same text: evidence and count grow, text and authority stay. */
+/**
+ * A user restatement captured under the user-stated policy hands its stamp to the older unreviewed
+ * user excerpt it folds into (stored before the stamp existed), so the restated text is recalled
+ * as the user's own statement again instead of being lost with the folded copy. Reuse scope and
+ * every other check of `isUserStatedMemory` stay with the target.
+ */
+function adoptsUserStatedStamp(target: MemoryRecord, observation: MemoryRecord): boolean {
+  return (
+    observation.provenance?.reuse_policy === USER_STATED_REUSE_POLICY &&
+    target.provenance?.reuse_policy !== USER_STATED_REUSE_POLICY &&
+    observation.source === 'user' &&
+    target.source === 'user' &&
+    observation.writeIntent === 'automatic' &&
+    target.writeIntent === 'automatic' &&
+    target.status === 'candidate' &&
+    observation.provenance?.capture_policy === CHAT_CAPTURE_POLICY &&
+    target.provenance?.capture_policy === CHAT_CAPTURE_POLICY &&
+    target.dataset === observation.dataset
+  )
+}
+
+/**
+ * Adds observations of the same text: evidence and count grow, text and authority stay. The time
+ * of the latest observation is kept (`last_observed_at`), so a restated rule counts as new again.
+ */
 function absorbObservation(target: MemoryRecord, observation: MemoryRecord, count: number): void {
   const metadata = memoryMetadataOf(target)
   if (metadata) {
@@ -4277,8 +4487,50 @@ function absorbObservation(target: MemoryRecord, observation: MemoryRecord, coun
       sources.length > MAX_EVIDENCE_SOURCES ? [sources[0]!, ...sources.slice(1 - MAX_EVIDENCE_SOURCES)] : sources
     target.meta = { ...(target.meta ?? {}), memory_metadata: metadata }
   }
-  target.provenance = { ...(target.provenance ?? {}), observation_count: observationCount(target) + count }
+  target.provenance = {
+    ...(target.provenance ?? {}),
+    ...(adoptsUserStatedStamp(target, observation) ? { reuse_policy: USER_STATED_REUSE_POLICY } : {}),
+    observation_count: observationCount(target) + count,
+    last_observed_at: Math.max(lastObservedAt(target), lastObservedAt(observation)),
+  }
   target.updatedAt = Math.max(target.updatedAt, observation.updatedAt)
+}
+
+/** An automatic excerpt captured from this chat message. */
+function isExcerptOfMessage(
+  record: MemoryRecord,
+  principalId: string,
+  conversationId: string,
+  messageId: string
+): boolean {
+  return (
+    record.principalId === principalId &&
+    record.provenance?.capture_policy === CHAT_CAPTURE_POLICY &&
+    record.provenance?.source_ref === messageId &&
+    record.provenance?.conversation_id === conversationId
+  )
+}
+
+/**
+ * Counts one message's automatic excerpts by author against MESSAGE_EXCERPT_CAP, commentary rounds
+ * (`progress`) against their share. `admits` tells whether one more excerpt fits.
+ */
+function messageExcerptTally(excerpts: readonly MemoryRecord[]) {
+  const author = (record: MemoryRecord): 'user' | 'assistant' => (record.source === 'user' ? 'user' : 'assistant')
+  const progress = (record: MemoryRecord) => record.provenance?.capture_phase === 'progress'
+  const all = { user: 0, assistant: 0 }
+  const commentary = { user: 0, assistant: 0 }
+  const add = (record: MemoryRecord) => {
+    all[author(record)]++
+    if (progress(record)) commentary[author(record)]++
+  }
+  for (const record of excerpts) add(record)
+  return {
+    add,
+    admits: (record: MemoryRecord) =>
+      all[author(record)] < MESSAGE_EXCERPT_CAP[author(record)] &&
+      (!progress(record) || commentary[author(record)] < progressExcerptCap(author(record))),
+  }
 }
 
 /** One more observation of a stored excerpt or memory; the same message again changes nothing. */
@@ -4343,8 +4595,41 @@ function replaceWithDetachedCopy(state: MemoryState, record: MemoryRecord): Memo
     provenance: { ...(record.provenance ?? {}), requested_visibility: 'private', detached_from: record.id },
   }
   state.records = state.records.filter(item => item !== record)
+  // Writes queued under the erased identity are never sent; forgetting the copy (a new id) later
+  // would not reach them.
+  dropPendingCopies(state, record.principalId, record.id)
   state.records.push(copy)
   return copy
+}
+
+const MAX_LINEAGE_VERSIONS = 64
+
+/**
+ * The versions of one memory: records linked by a correction (`replaces`, `superseded_by`) or by a
+ * device-local continuation (`detached_from`), in either direction and across branches. Bounded
+ * and cycle-safe; an id that no longer exists still links the versions that name it.
+ */
+function correctionLineage(state: MemoryState, start: MemoryRecord): MemoryRecord[] {
+  const links = (record: MemoryRecord) =>
+    [record.provenance?.replaces, record.provenance?.superseded_by, record.provenance?.detached_from].filter(
+      (id): id is string => typeof id === 'string' && id.length > 0
+    )
+  const records = state.records.filter(record => record.principalId === start.principalId)
+  const lineage = new Set<MemoryRecord>([start])
+  const ids = new Set<string>([start.id, ...links(start)])
+  let grown = true
+  while (grown && lineage.size < MAX_LINEAGE_VERSIONS) {
+    grown = false
+    for (const record of records) {
+      if (lineage.size >= MAX_LINEAGE_VERSIONS) break
+      if (lineage.has(record) || (!ids.has(record.id) && !links(record).some(id => ids.has(id)))) continue
+      lineage.add(record)
+      ids.add(record.id)
+      for (const id of links(record)) ids.add(id)
+      grown = true
+    }
+  }
+  return [...lineage]
 }
 
 /** The user's own supersession (retire, correction); restorable until superseded records expire. */
@@ -4551,7 +4836,9 @@ function sameSyncedWrite(left: MemoryRecord, right: MemoryRecord): boolean {
     tags: record.tags,
     meta: stableMeta(record),
     provenance: Object.fromEntries(
-      Object.entries(record.provenance ?? {}).filter(([key]) => key !== 'captured_at' && key !== 'observation_count')
+      Object.entries(record.provenance ?? {}).filter(
+        ([key]) => key !== 'captured_at' && key !== 'observation_count' && key !== 'last_observed_at'
+      )
     ),
   })
   return JSON.stringify(payload(left)) === JSON.stringify(payload(right))
@@ -4607,9 +4894,10 @@ function compareRankedMemories(
 ): number {
   return (
     right.rank - left.rank ||
-    // Between two unreviewed statements the newer one wins (createdAt: annotation bumps updatedAt).
+    // Between two unreviewed statements the newer one wins: the latest statement, as a restatement
+    // folds into the first record (not updatedAt, which annotation also bumps).
     (left.record.status === 'candidate' && right.record.status === 'candidate'
-      ? right.record.createdAt - left.record.createdAt
+      ? lastObservedAt(right.record) - lastObservedAt(left.record)
       : 0) ||
     (memoryMetadataOf(right.record)?.interest ?? 0) - (memoryMetadataOf(left.record)?.interest ?? 0) ||
     right.record.updatedAt - left.record.updatedAt

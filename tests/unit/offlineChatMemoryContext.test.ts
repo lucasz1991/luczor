@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
   repository: vi.fn(),
   fetch: vi.fn(),
 }))
+vi.mock('@/services/memory/memoryStateFile', async importOriginal =>
+  (await import('./support/memoryStateFileStoreBridge')).memoryStateFileStoreBridge(await importOriginal())
+)
 vi.mock('@tauri-apps/plugin-store', () => ({
   Store: {
     load: async (filename: string) => {
@@ -97,7 +100,8 @@ describe('offline App memory contract', () => {
       5,
       'chat.general',
       'chat',
-      { conversationId: 'offline-chat' }
+      // Excerpts of the current chat are already in its history; another chat of the project gets them as hints.
+      { conversationId: 'offline-chat-2' }
     )
     expect(mocks.repository.mock.calls[0]?.[0]).toBe(principal.principalId)
     expect(context.memoryDiagnostics?.conversationExcerpts).toBe(1)

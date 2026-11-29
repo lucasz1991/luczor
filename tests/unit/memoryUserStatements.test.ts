@@ -7,6 +7,9 @@ const mocks = vi.hoisted(() => ({
   repository: vi.fn(),
   fetch: vi.fn(),
 }))
+vi.mock('@/services/memory/memoryStateFile', async importOriginal =>
+  (await import('./support/memoryStateFileStoreBridge')).memoryStateFileStoreBridge(await importOriginal())
+)
 vi.mock('@tauri-apps/plugin-store', () => ({
   Store: {
     load: async (filename: string) => {

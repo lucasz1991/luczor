@@ -813,6 +813,7 @@ onBeforeUnmount(() => {
                     :title="decision.title"
                     :description="decision.description"
                     :detail="decision.detail"
+                    :notice="decision.notice"
                     :busy="!!connectionError"
                     @approve="decide(true)"
                     @reject="decide(false)"

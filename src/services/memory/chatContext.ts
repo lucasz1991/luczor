@@ -9,7 +9,13 @@ import {
 } from './luczorMemory'
 import { memoryMetadataOf } from './memoryMetadata'
 import { memoryRevision } from './maintenance'
-import { canReuseMemory, memoryReuse, type CaptureDescriptor, type CaptureSpan } from './memoryPolicy'
+import {
+  canReuseMemory,
+  memoryReuse,
+  MESSAGE_EXCERPT_CAP,
+  type CaptureDescriptor,
+  type CaptureSpan,
+} from './memoryPolicy'
 import { state } from '@/state/store'
 import { canPersistData, type SharedDataPolicy } from '@/services/runs/dataPolicy'
 
@@ -34,9 +40,6 @@ export type AutomaticChatCapture = {
 }
 
 const MAX_EXCERPT_CHARS = 900
-/** Per-message cap of the capture path; the most useful excerpts are kept. */
-const MAX_USER_EXCERPTS = 6
-const MAX_ASSISTANT_EXCERPTS = 4
 /** Decision, requirement or outcome wording; assistant prose becomes a memory only with it. */
 const USEFUL_FACT =
   /\b(entscheid\w*|beschlossen|bevorzug\w*|präferenz\w*|immer|niemals|muss|soll\w*|regel\w*|ziel\w*|anforderung\w*|fehler\w*|ursache\w*|behoben|implementiert|geprüft|getestet|test\w*|ergebnis\w*|offen|blockiert|verbleib\w*|konfiguration\w*|gewählt|festgelegt|gesetzt|eingestellt|decision\w*|prefer\w*|always|never|must|require\w*|fixed|verified|result\w*|blocked|remaining|chosen|selected|set|configured)\b/iu
@@ -138,8 +141,10 @@ function usefulExcerpts(
 
 /**
  * All automatic captures remain local, unconfirmed candidates, including durable ones. At most six
- * user or four assistant excerpts per message, most useful first; every dropped span is recorded in
- * `excluded` so the capture coverage stays exact.
+ * user or four assistant excerpts per call, most useful first; every dropped span is recorded in
+ * `excluded` so the capture coverage stays exact. A message captured in several calls (commentary
+ * rounds, final answer) gets the same cap once per message: the store counts what the message
+ * already contributed and excludes the rest as `message_cap`.
  */
 export function planAutomaticChatCapture(input: AutomaticChatCapture, excluded: CaptureSpan[] = []): RememberInput[] {
   const { message } = input
@@ -153,7 +158,7 @@ export function planAutomaticChatCapture(input: AutomaticChatCapture, excluded: 
     containsSensitiveMemoryData(message.content)
   )
     return []
-  const limit = message.role === 'user' ? MAX_USER_EXCERPTS : MAX_ASSISTANT_EXCERPTS
+  const limit = MESSAGE_EXCERPT_CAP[message.role]
   const selected: ReturnType<typeof usefulExcerpts> = []
   for (const excerpt of usefulExcerpts(message.content, message.role, excluded, input.phase)) {
     // Never cut a fact to fit: an oversized sentence stays in the transcript only.

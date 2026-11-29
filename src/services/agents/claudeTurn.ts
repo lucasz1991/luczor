@@ -54,8 +54,10 @@ function unansweredResult(): RunAgentResult {
 
 /**
  * Options of the Claude-led run. Claude drives the same registered tools as the local model, under
- * the same permission mode and approvals; tool results therefore travel to the provider as part of
- * the next request. Only the starting transcript is the provider-safe projection.
+ * the same permission mode and approvals, with inferenceTarget 'external'. Results of tools that
+ * keep data on this device are withheld from Claude unless the tool declares a provider-safe
+ * external branch (externalSafe); other results travel to the provider with the next request.
+ * Only the starting transcript is the provider-safe projection.
  */
 export function claudeRunOptions(input: ClaudeTurnInput, gateway: InferenceGateway): RunAgentOptions {
   const { local } = input

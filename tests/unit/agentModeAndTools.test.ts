@@ -3676,7 +3676,13 @@ describe('agent mode and tool reliability', () => {
         rawToolCalls: [],
       })
 
-    const result = await runAgent({ projectId: 'p1', baseMessages: [], mode: 'act' })
+    // The local model receives the partial device data; an external route would get it withheld.
+    const result = await runAgent({
+      projectId: 'p1',
+      baseMessages: [],
+      mode: 'act',
+      inferenceGateway: { id: 'local', target: 'local_llama_cpp', streamChatWithTools: mocks.streamChatWithTools },
+    })
 
     const feedback = mocks.streamChatWithTools.mock.calls[1]![0].messages.find(
       (message: { role: string }) => message.role === 'tool'

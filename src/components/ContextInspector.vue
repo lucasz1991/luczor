@@ -15,6 +15,7 @@ import {
   isCandidateMemoryFragment,
   memoryFragmentRecordId,
   stalenessLabel,
+  taskTypeLabel,
   type ContextSnapshot,
 } from '@/services/contextInspector'
 import { forgottenMemoryIds } from '@/services/memory/memoryUndo'
@@ -126,7 +127,7 @@ const rawHidden = computed(
         </div>
         <div>
           <dt>Aufgabe</dt>
-          <dd>{{ snapshot.taskType }}</dd>
+          <dd :title="snapshot.taskType">{{ taskTypeLabel(snapshot.taskType) }}</dd>
         </div>
       </dl>
       <p v-if="planning" class="context-inspector__hint" aria-label="Kontextauswahl">
@@ -152,8 +153,8 @@ const rawHidden = computed(
             <template v-if="snapshot.retrieval.memoryDiagnostics.statements"
               >{{ snapshot.retrieval.memoryDiagnostics.statements }} eigene unbestätigte Vorgaben aus dem Projekt und
             </template>
-            {{ snapshot.retrieval.memoryDiagnostics.conversationExcerpts }} unbestätigte Nutzerhinweise aus anderen Chats
-            dieses Projekts gefunden.
+            {{ snapshot.retrieval.memoryDiagnostics.conversationExcerpts }} unbestätigte Nutzerhinweise aus anderen
+            Chats dieses Projekts gefunden.
           </template>
           <template v-else>Automatischer Gedächtniskontext ist ausgeschaltet.</template>
         </p>

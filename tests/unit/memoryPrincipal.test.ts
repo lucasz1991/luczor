@@ -50,11 +50,45 @@ const harness = vi.hoisted(() => {
   }
 })
 
+vi.mock('@/services/memory/memoryStateFile', async importOriginal =>
+  (await import('./support/memoryStateFileStoreBridge')).memoryStateFileStoreBridge(await importOriginal())
+)
 vi.mock('@tauri-apps/plugin-store', () => ({ Store: { load: harness.loadStore } }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: harness.invoke }))
 vi.mock('@/services/accountPrincipal', () => ({
   getVerifiedAccountSnapshot: harness.getVerifiedAccountSnapshot,
 }))
+
+/**
+ * Production caps automatic excerpts per message (6 user, 4 assistant). The cap tests hand every
+ * paragraph of one message to the store, which must still cap them per message, so they expand the
+ * first planned excerpt into one input per paragraph with exact source offsets.
+ */
+function uncappedExcerpts<T extends { content: string; provenance?: Record<string, unknown> }>(
+  template: T,
+  content: string,
+  separator: string
+): T[] {
+  const stripBullet = !template.content.startsWith('- ')
+  const result: T[] = []
+  let offset = 0
+  for (const part of content.split(separator)) {
+    const text = stripBullet ? part.replace(/^- /u, '') : part
+    const start = offset + (part.length - text.length)
+    result.push({
+      ...template,
+      content: text,
+      provenance: {
+        ...template.provenance,
+        source_start: start,
+        source_end: start + text.length,
+        source_length: content.length,
+      },
+    })
+    offset += part.length + separator.length
+  }
+  return result
+}
 
 function accountSnapshot(accountId: number, deviceKey: string) {
   return Object.freeze({
@@ -104,7 +138,7 @@ describe('desktop memory account isolation', () => {
     vi.unstubAllGlobals()
   })
 
-  it('commits eight excerpts atomically and drains all fifty requirements after a restart with exact coverage', async () => {
+  it('commits a message’s excerpts atomically up to its cap and keeps every dropped span exact across a restart', async () => {
     await setServerEnabled(false)
     const { LuczorMemoryService } = await import('@/services/memory/luczorMemory')
     const { planAutomaticChatCapture } = await import('@/services/memory/chatContext')
@@ -120,7 +154,8 @@ describe('desktop memory account isolation', () => {
       expectedPrincipalId: principalId,
       message: { id: 'm1', role: 'user' as const, content },
     }
-    const planned = planAutomaticChatCapture(input, true)
+    const planned = uncappedExcerpts(planAutomaticChatCapture(input)[0]!, content, '\n')
+    expect(planAutomaticChatCapture(input)).toHaveLength(6)
     expect(planned).toHaveLength(50)
     const coverage = {
       expectedPrincipalId: principalId,
@@ -132,23 +167,29 @@ describe('desktop memory account isolation', () => {
     }
     await memory.inspectLocal()
     harness.saved.mockClear()
-    expect(await memory.captureChatExcerpts(planned, undefined, coverage)).toBe(8)
+    // Even a caller that hands over every paragraph gets the message's cap of six user excerpts.
+    expect(await memory.captureChatExcerpts(planned, undefined, coverage)).toBe(6)
     expect(harness.saved.mock.calls.filter(([file]) => file === 'luczor.memory.json')).toHaveLength(1)
-    expect(await memory.captureStatus(principalId)).toMatchObject({ records: 8, deferred: 42 })
+    const exactCoverage = async (service: InstanceType<typeof LuczorMemoryService>) => {
+      const status = await service.captureStatus(principalId)
+      expect(status).toMatchObject({ records: 6, deferred: 0 })
+      expect(status.coverage).toHaveLength(1)
+      expect(status.coverage[0]!.spans).toHaveLength(50)
+      expect(status.coverage[0]!.spans.slice(0, 6).every(span => span.status === 'stored')).toBe(true)
+      expect(
+        status.coverage[0]!.spans.slice(6).every(span => span.status === 'excluded' && span.reason === 'message_cap')
+      ).toBe(true)
+    }
+    await exactCoverage(memory)
     const encrypted = harness.files.get('luczor.memory.json')!.get('state_v3_encrypted')
     expect(await memory.captureChatExcerpts(planned, undefined, coverage)).toBe(0)
-    expect(await memory.captureStatus(principalId)).toMatchObject({ records: 8, deferred: 42 })
     expect(harness.files.get('luczor.memory.json')!.get('state_v3_encrypted')).toBe(encrypted)
     const restarted = new LuczorMemoryService()
-    for (let i = 0; i < 6; i++) await restarted.processDeferredCapture(principalId)
-    const status = await restarted.captureStatus(principalId)
-    expect(status).toMatchObject({ records: 50, deferred: 0 })
-    expect(status.coverage).toHaveLength(1)
-    expect(status.coverage[0]!.spans).toHaveLength(50)
-    expect(status.coverage[0]!.spans.every(span => span.status === 'stored')).toBe(true)
-    const saved = harness.files.get('luczor.memory.json')!.get('state_v3_encrypted')
     expect(await restarted.processDeferredCapture(principalId)).toBe(0)
+    // A new instance rewrites the file once on its first operation (legacy account partition check).
+    const saved = harness.files.get('luczor.memory.json')!.get('state_v3_encrypted')
     expect(await restarted.captureChatExcerpts(planned, undefined, coverage)).toBe(0)
+    await exactCoverage(restarted)
     expect(harness.files.get('luczor.memory.json')!.get('state_v3_encrypted')).toBe(saved)
     expect(await restarted.pendingSyncCount()).toBe(0)
     expect(harness.fetch).not.toHaveBeenCalled()
@@ -645,25 +686,32 @@ describe('desktop memory account isolation', () => {
     await setServerEnabled(false)
     const { LuczorMemoryService } = await import('@/services/memory/luczorMemory')
     const { planAutomaticChatCapture } = await import('@/services/memory/chatContext')
-    const memory = new LuczorMemoryService()
     const principalId = harness.currentSnapshot.principalId
-    const inputs = planAutomaticChatCapture(
-      {
+    const content = Array.from(
+      { length: 4 },
+      (_, i) => `Anforderung ${i}: Die Queue muss alle Schritte abschließen.`
+    ).join('\n\n')
+    // An earlier version deferred excerpts past its per-call quota; such a queue is built here from
+    // real captured records.
+    const scratch = new LuczorMemoryService()
+    await scratch.captureChatExcerpts(
+      planAutomaticChatCapture({
         projectId: 'p1',
         conversationId: 'c1',
         expectedPrincipalId: principalId,
-        message: {
-          id: 'm1',
-          role: 'user',
-          content: Array.from(
-            { length: 12 },
-            (_, i) => `Anforderung ${i}: Die Queue muss alle Schritte abschließen.`
-          ).join('\n\n'),
-        },
-      },
-      true
+        message: { id: 'm1', role: 'user', content },
+      })
     )
-    await memory.captureChatExcerpts(inputs)
+    const captured = await (
+      scratch as unknown as { offline: { inspect(principalId: string): Promise<unknown[]> } }
+    ).offline.inspect(principalId)
+    expect(captured).toHaveLength(4)
+    harness.files.set(
+      'luczor.memory.json',
+      new Map([['state_v2', { version: 2, records: [], outbox: [], tombstones: [], captureQueue: captured }]])
+    )
+    const memory = new LuczorMemoryService()
+    expect((await memory.captureStatus(principalId)).deferred).toBe(4)
     const stored = harness.files.get('luczor.memory.json')!.get('state_v3_encrypted')
     const abort = new AbortController()
     abort.abort()
@@ -677,9 +725,11 @@ describe('desktop memory account isolation', () => {
     await expect(memory.processDeferredCapture(principalId)).rejects.toThrow('scope_changed')
     expect(harness.files.get('luczor.memory.json')!.get('state_v3_encrypted')).toBe(stored)
     expect((await memory.captureStatus(principalId)).deferred).toBe(4)
+    expect(await memory.processDeferredCapture(principalId)).toBe(4)
+    expect(await memory.captureStatus(principalId)).toMatchObject({ records: 4, deferred: 0 })
   })
 
-  it('keeps standalone and assistant captures conversation-bound even after explicit promotion', async () => {
+  it('keeps unreviewed conversation-bound captures in their chat and widens them to the project on acceptance', async () => {
     await setServerEnabled(false)
     const { LuczorMemoryService } = await import('@/services/memory/luczorMemory')
     const { planAutomaticChatCapture } = await import('@/services/memory/chatContext')
@@ -695,7 +745,8 @@ describe('desktop memory account isolation', () => {
     expect(await memory.recallSessionCandidates({ projectId: 'p1', sessionId: 'c2', query: 'Laravel' })).toEqual([])
     await memory.promote(record.id)
     expect(await memory.recallLocal({ projectId: 'p1', sessionId: 'c1', query: 'Laravel' })).toHaveLength(1)
-    expect(await memory.recallLocal({ projectId: 'p1', sessionId: 'c2', query: 'Laravel' })).toEqual([])
+    // Accepting means "remember this elsewhere": the accepted excerpt is reusable project-wide.
+    expect(await memory.recallLocal({ projectId: 'p1', sessionId: 'c2', query: 'Laravel' })).toHaveLength(1)
   })
 
   it('captures host-bound origins and merges repeated observations without inflating confidence or importance', async () => {
@@ -811,36 +862,34 @@ describe('desktop memory account isolation', () => {
     const { LuczorMemoryService } = await import('@/services/memory/luczorMemory')
     const { planAutomaticChatCapture } = await import('@/services/memory/chatContext')
     const memory = new LuczorMemoryService()
-    const inputs = (offset: number, phase: 'progress' | 'completed' = 'progress') =>
-      planAutomaticChatCapture({
+    const inputs = (offset: number, phase: 'progress' | 'completed' = 'progress') => {
+      const content = Array.from(
+        { length: 8 },
+        (_, index) => `Ergebnis ${offset + index}: Der Queue Test benötigt die passende Konfiguration.`
+      ).join('\n\n')
+      const [template] = planAutomaticChatCapture({
         projectId: 'p1',
         conversationId: 'chat-1',
         expectedPrincipalId: harness.currentSnapshot.principalId,
         phase,
-        message: {
-          id: 'assistant-1',
-          segmentId: `commentary-${offset}`,
-          role: 'assistant',
-          content: Array.from(
-            { length: 8 },
-            (_, index) => `Ergebnis ${offset + index}: Der Queue Test benötigt die passende Konfiguration.`
-          ).join('\n\n'),
-          ts: Date.now(),
-        },
+        message: { id: 'assistant-1', segmentId: `commentary-${offset}`, role: 'assistant', content, ts: Date.now() },
       })
+      return uncappedExcerpts(template!, content, '\n\n')
+    }
+    // Four assistant excerpts per message; commentary rounds take at most two of them.
     expect(
       await Promise.all([
         memory.captureChatExcerpts(inputs(0)),
         memory.captureChatExcerpts(inputs(8)),
         memory.captureChatExcerpts(inputs(16)),
       ])
-    ).toEqual([8, 8, 0])
+    ).toEqual([2, 0, 0])
     const restarted = new LuczorMemoryService()
     expect(await restarted.captureChatExcerpts(inputs(16))).toBe(0)
-    expect(await restarted.captureChatExcerpts(inputs(16, 'completed'))).toBe(8)
+    expect(await restarted.captureChatExcerpts(inputs(16, 'completed'))).toBe(2)
     expect(await restarted.captureChatExcerpts(inputs(24, 'completed'))).toBe(0)
     const inspected = await restarted.inspectLocal()
-    expect(inspected.total).toBe(24)
+    expect(inspected.total).toBe(4)
     expect(inspected.records.every(record => record.status === 'candidate')).toBe(true)
     expect(harness.fetch).not.toHaveBeenCalled()
   })
@@ -1136,6 +1185,8 @@ describe('desktop memory account isolation', () => {
       visibility: 'private',
       writeIntent: 'automatic',
       confidence: 0.35,
+      // Only records reusable beyond their own chat are planned for metadata annotation.
+      provenance: { reuse_scope: 'project' },
     })
     const user = await memory.updateMetadata(
       record.id,
@@ -1192,7 +1243,7 @@ describe('desktop memory account isolation', () => {
     expect(needsMemoryAnnotation(result)).toBe(false)
   })
 
-  it('exposes assistant candidates and existing idle notes to metadata planning without making them rewrite sources', async () => {
+  it('plans metadata for existing idle notes but not for chat-bound assistant candidates, and never as rewrite sources', async () => {
     await setServerEnabled(false)
     const { LuczorMemoryService } = await import('@/services/memory/luczorMemory')
     const { maintenanceEligible, metadataMaintenanceEligible } = await import('@/services/memory/maintenance')
@@ -1212,7 +1263,11 @@ describe('desktop memory account isolation', () => {
       tags: ['idle-optimization'],
     })
     const snapshot = await memory.maintenanceSnapshot(harness.currentSnapshot.principalId)
-    expect(snapshot.records.map(record => record.id)).toEqual(expect.arrayContaining([candidate.id, idle.id]))
+    const planned = snapshot.records.map(record => record.id)
+    expect(planned).toContain(idle.id)
+    // A candidate reusable only in its own chat feeds nothing cross-chat, so no model pass is spent on it.
+    expect(planned).not.toContain(candidate.id)
+    expect(metadataMaintenanceEligible(candidate)).toBe(false)
     for (const record of snapshot.records) {
       expect(metadataMaintenanceEligible(record)).toBe(true)
       expect(maintenanceEligible(record, Date.now(), true)).toBe(false)
@@ -1402,7 +1457,9 @@ describe('desktop memory account isolation', () => {
 
   it('commits maintenance with source CAS, restart persistence and no old-text archive', async () => {
     await setServerEnabled(false)
-    const { LuczorMemoryService, isMaintenanceWrite } = await import('@/services/memory/luczorMemory')
+    const { LuczorMemoryService } = await import('@/services/memory/luczorMemory')
+    const stateFile = await import('@/services/memory/memoryStateFile')
+    const announce = vi.spyOn(stateFile, 'emitMemoryStateSaved')
     const { memoryRevision, MAINTENANCE_POLICY } = await import('@/services/memory/maintenance')
     const memory = new LuczorMemoryService()
     const principalId = harness.currentSnapshot.principalId
@@ -1412,7 +1469,7 @@ describe('desktop memory account isolation', () => {
       visibility: 'private',
       writeIntent: 'confirmed',
     })
-    expect(isMaintenanceWrite(harness.files.get('luczor.memory.json')?.get('state_v3_encrypted'))).toBe(false)
+    expect(announce).toHaveBeenLastCalledWith({ maintenance: false })
     await memory.updateMaintenance(principalId, journal => {
       journal.consent = { automaticRewrite: true, installedModelStart: false }
       // Synthetic gate fixture. Production gates are issued only by the real-model evaluator.
@@ -1468,9 +1525,9 @@ describe('desktop memory account isolation', () => {
       (await memory.maintenanceSnapshot(principalId)).records.some(record => record.content === original.content)
     ).toBe(true)
     await memory.applyMaintenance(input)
-    expect(isMaintenanceWrite()).toBe(false)
-    // Native Store events may arrive after the save Promise; the nonce still identifies an own write.
-    expect(isMaintenanceWrite(harness.files.get('luczor.memory.json')?.get('state_v3_encrypted'))).toBe(true)
+    // The save event marks the maintenance commit, so observers do not cancel the pass they caused.
+    expect(announce).toHaveBeenLastCalledWith({ maintenance: true })
+    announce.mockRestore()
     const restarted = new LuczorMemoryService()
     const snapshot = await restarted.maintenanceSnapshot(principalId)
     expect(snapshot.journal.jobs[0]?.status).toBe('completed')

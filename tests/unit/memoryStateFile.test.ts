@@ -57,14 +57,32 @@ describe('memory state file IPC', () => {
     await expect(readMemoryStateFile()).rejects.toBe('memory_state_read_failed')
   })
 
-  it('always sends an explicit backup refresh flag', async () => {
+  it('always sends explicit backup refresh and fresh-start flags', async () => {
     native.invoke.mockResolvedValue(undefined)
     await writeMemoryStateFile(STATE)
-    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_write', { content: STATE, refreshBackup: false })
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_write', {
+      content: STATE,
+      refreshBackup: false,
+      preserveDamaged: false,
+    })
     await writeMemoryStateFile(STATE, { refreshBackup: true })
-    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_write', { content: STATE, refreshBackup: true })
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_write', {
+      content: STATE,
+      refreshBackup: true,
+      preserveDamaged: false,
+    })
+    await writeMemoryStateFile(STATE, { preserveDamaged: true })
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_write', {
+      content: STATE,
+      refreshBackup: false,
+      preserveDamaged: true,
+    })
     await writeMemoryStateFile(STATE, {})
-    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_write', { content: STATE, refreshBackup: false })
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_write', {
+      content: STATE,
+      refreshBackup: false,
+      preserveDamaged: false,
+    })
   })
 
   it('propagates native write failures', async () => {

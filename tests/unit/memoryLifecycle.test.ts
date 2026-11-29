@@ -7,6 +7,9 @@ const mocks = vi.hoisted(() => ({
   repository: vi.fn(),
   fetch: vi.fn(),
 }))
+vi.mock('@/services/memory/memoryStateFile', async importOriginal =>
+  (await import('./support/memoryStateFileStoreBridge')).memoryStateFileStoreBridge(await importOriginal())
+)
 vi.mock('@tauri-apps/plugin-store', () => ({
   Store: {
     load: async (filename: string) => {
@@ -40,6 +43,7 @@ import { LuczorMemoryService, luczorMemory, type MemoryRecord } from '@/services
 import { captureMemoryMetadata, memoryMetadataOf } from '@/services/memory/memoryMetadata'
 import { canReuseMemory } from '@/services/memory/memoryPolicy'
 import { buildLocalPromptContextDetails } from '@/services/contextController'
+import { memoryTools } from '@/services/tools/memory'
 import { state as appState } from '@/state/store'
 import type { Project } from '@/state/types'
 
@@ -60,6 +64,8 @@ type StoredState = {
     Loose<{ messageId: string; spans: Array<Loose<{ status: string; reason?: string; recordId?: string }>> }>
   >
   maintenance?: Record<string, Loose<{ artifacts: Array<Loose<{ id: string }>> }>>
+  synchronization?: Array<Loose<{ metadataConflicts: Array<Loose<{ recordId: string }>> }>>
+  captureQueue?: MemoryRecord[]
 }
 
 // The encrypted envelope of the production store, with the test key the mocked keychain returns.
@@ -93,8 +99,9 @@ async function seedState(state: Record<string, unknown>): Promise<void> {
   )
 }
 
-async function readState(): Promise<StoredState> {
-  const envelope = JSON.parse(String(mocks.files.get('luczor.memory.json')!.get('state_v3_encrypted'))) as {
+/** The decrypted state of the memory file, or of the given encrypted envelope (e.g. one write's content). */
+async function readState(encrypted = mocks.files.get('luczor.memory.json')!.get('state_v3_encrypted')): Promise<StoredState> {
+  const envelope = JSON.parse(String(encrypted)) as {
     iv: string
     ciphertext: string
   }
@@ -587,7 +594,9 @@ describe('memory lifecycle', () => {
     expect(forgotten).toEqual([[first.id], [second.id]])
   })
 
-  it('asks the next state write to refresh the file backup after an erasure', async () => {
+  it('refreshes the file backup with the state write that erases a memory', async () => {
+    const stateFile = await import('@/services/memory/memoryStateFile')
+    const write = vi.spyOn(stateFile, 'writeMemoryStateFile')
     const memory = new LuczorMemoryService()
     const pending = () =>
       (memory as unknown as { offline: { backupRefreshPending: boolean } }).offline.backupRefreshPending
@@ -598,9 +607,12 @@ describe('memory lifecycle', () => {
       visibility: 'private',
     })
     await memory.retireRecord(saved.id)
-    expect(pending()).toBe(false)
+    expect(write).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ refreshBackup: false }))
     await memory.forgetRecord(saved.id)
-    expect(pending()).toBe(true)
+    expect(write).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ refreshBackup: true }))
+    // The intent is cleared only after the write that refreshed the backup succeeded.
+    expect(pending()).toBe(false)
+    write.mockRestore()
   })
 
   it('queues the server erasure of a forgotten synchronized record in its own scope', async () => {
@@ -622,6 +634,110 @@ describe('memory lifecycle', () => {
     expect((await readState()).tombstones).toEqual([
       expect.objectContaining({ recordId: 'synced', serverId: 'server-7', scope: 'project', projectId: PROJECT }),
     ])
+  })
+
+  it('drops the pending upload of a forgotten memory, so neither the file nor its backup keeps the text', async () => {
+    const stateFile = await import('@/services/memory/memoryStateFile')
+    const write = vi.spyOn(stateFile, 'writeMemoryStateFile')
+    try {
+      // No account: nothing is ever uploaded, so a pending upload would keep its snapshot for good.
+      const forgotten = await luczorMemory.remember({
+        content: 'Der Staging-Server antwortet nur über den Port 8443.',
+        projectId: PROJECT,
+        writeIntent: 'explicit',
+        visibility: 'syncable',
+      })
+      const other = await luczorMemory.remember({
+        content: 'Der Build läuft mit Node 22.',
+        projectId: PROJECT,
+        writeIntent: 'explicit',
+        visibility: 'syncable',
+      })
+      expect((await readState()).outbox).toEqual([
+        expect.objectContaining({
+          recordId: forgotten.id,
+          operation: 'upsert',
+          writeSnapshot: expect.objectContaining({ content: forgotten.content }),
+        }),
+        expect.objectContaining({ recordId: other.id, operation: 'upsert' }),
+      ])
+      await luczorMemory.forgetRecord(forgotten.id)
+      // The write that also replaces the backup generation holds no copy of the text.
+      const [content, options] = write.mock.calls.at(-1)!
+      expect(options).toMatchObject({ refreshBackup: true })
+      const persisted = await readState((JSON.parse(content) as Record<string, unknown>).state_v3_encrypted)
+      expect(JSON.stringify(persisted)).not.toContain('Port 8443')
+      // A copy may already be on its way to the server: the erasure is queued with ids only.
+      expect(persisted.outbox.map(event => [event.recordId, event.operation])).toEqual([
+        [other.id, 'upsert'],
+        [forgotten.id, 'delete'],
+      ])
+      expect(persisted.tombstones).toEqual([expect.objectContaining({ recordId: forgotten.id })])
+    } finally {
+      write.mockRestore()
+    }
+  })
+
+  it('drops metadata versions and sync conflicts of a forgotten memory, keeping those of others', async () => {
+    const synced = (id: string, content: string) =>
+      stored({
+        id,
+        content,
+        status: 'active',
+        writeIntent: 'confirmed',
+        visibility: 'syncable',
+        synced: true,
+        serverId: `server-${id}`,
+        serverVersionId: 5,
+      })
+    const forgotten = synced('forgotten', 'Die Kundendatenbank liegt auf dem Host alpha-db.')
+    const other = synced('other', 'Die Warteschlange läuft auf dem Host beta-queue.')
+    const annotate = (record: MemoryRecord) => ({
+      id: `annotate-${record.id}`,
+      principalId: PRINCIPAL,
+      recordId: record.id,
+      operation: 'annotate',
+      annotation: record,
+      writeSnapshot: record,
+      attempts: 0,
+      nextAttemptAt: 0,
+      createdAt: 1,
+    })
+    await seedState({
+      records: [forgotten, other],
+      outbox: [annotate(forgotten), annotate(other)],
+      synchronization: [
+        {
+          identity: { expectedPrincipalId: PRINCIPAL, serverInstance: 'server-test', scope: 'project', projectId: PROJECT },
+          cursor: 'cursor-1',
+          sequence: 1,
+          capabilities: null,
+          lastError: null,
+          deletionReceipts: [],
+          metadataConflicts: [
+            {
+              recordId: 'forgotten',
+              kind: 'remote_update',
+              local: forgotten,
+              remote: { ...forgotten, content: 'Die Kundendatenbank liegt jetzt auf alpha-db-2.' },
+              serverVersionId: 6,
+              at: 1,
+            },
+            { recordId: 'other', kind: 'remote_delete', local: other, at: 1 },
+          ],
+          updatedAt: 1,
+        },
+      ],
+    })
+    await luczorMemory.forgetRecord('forgotten')
+    const state = await readState()
+    expect(JSON.stringify(state)).not.toContain('alpha-db')
+    expect(state.outbox.map(event => [event.recordId, event.operation])).toEqual([
+      ['other', 'annotate'],
+      ['forgotten', 'delete'],
+    ])
+    expect(state.synchronization?.[0]?.metadataConflicts.map(conflict => conflict.recordId)).toEqual(['other'])
+    expect(state.tombstones).toEqual([expect.objectContaining({ recordId: 'forgotten', serverId: 'server-forgotten' })])
   })
 
   it('retires a memory out of recall and restores it', async () => {
@@ -757,6 +873,91 @@ describe('memory lifecycle', () => {
     ).toEqual(['Der Testserver heißt alpha.'])
   })
 
+  const activeIds = async () =>
+    (await readState()).records.filter(record => record.status === 'active').map(record => record.id)
+
+  it('keeps one active version when an older version of a correction chain is restored, and reports the undo', async () => {
+    const original = await saveActive('Der Testserver nutzt den Port 8080.')
+    const second = await luczorMemory.correctRecord(original.id, 'Der Testserver nutzt den Port 9090.')
+    const third = await luczorMemory.correctRecord(second.id, 'Der Testserver nutzt den Port 7070.')
+    // The active head is the correction of the correction, not the original's direct successor.
+    expect(await luczorMemory.restoreRecordDetailed(original.id)).toMatchObject({
+      record: { id: original.id, status: 'active' },
+      superseded: [third.id],
+    })
+    expect(await activeIds()).toEqual([original.id])
+    expect(await luczorMemory.recallLocal({ projectId: PROJECT, query: 'Testserver Port' })).toEqual([
+      expect.objectContaining({ id: original.id }),
+    ])
+    // The reported version is the exact undo: restoring it steps the original back again.
+    expect(await luczorMemory.restoreRecordDetailed(third.id)).toMatchObject({
+      record: { id: third.id, status: 'active' },
+      superseded: [original.id],
+    })
+    expect(await activeIds()).toEqual([third.id])
+  })
+
+  it('steps the original back when a stepped-back correction is restored, also on another branch', async () => {
+    const original = await saveActive('Der Build nutzt Node 18.')
+    const first = await luczorMemory.correctRecord(original.id, 'Der Build nutzt Node 20.')
+    await luczorMemory.restoreRecord(original.id)
+    expect((await luczorMemory.restoreRecordDetailed(first.id)).superseded).toEqual([original.id])
+    expect(await activeIds()).toEqual([first.id])
+    // The original returns and is corrected differently; restoring the first correction steps that branch back.
+    await luczorMemory.restoreRecord(original.id)
+    const branch = await luczorMemory.correctRecord(original.id, 'Der Build nutzt Node 22.')
+    expect((await luczorMemory.restoreRecordDetailed(first.id)).superseded).toEqual([branch.id])
+    expect(await activeIds()).toEqual([first.id])
+    expect(await luczorMemory.recallLocal({ projectId: PROJECT, query: 'Build Node' })).toHaveLength(1)
+  })
+
+  it('reports nothing stepped back for a plain retirement', async () => {
+    const saved = await saveActive('Der Mailserver heißt gamma.')
+    await luczorMemory.retireRecord(saved.id)
+    expect(await luczorMemory.restoreRecordDetailed(saved.id)).toMatchObject({
+      record: { id: saved.id, status: 'active' },
+      superseded: [],
+    })
+  })
+
+  it('erases the old server copy when a keyed correction is undone before its upload', async () => {
+    await seedState({
+      records: [
+        stored({
+          id: 'imported',
+          content: 'Importierte Agentenregel: Tests vor jedem Commit ausführen.',
+          status: 'active',
+          writeIntent: 'confirmed',
+          visibility: 'syncable',
+          synced: true,
+          serverId: 'srv-a',
+          serverVersionId: 4,
+          featureKey: 'agent-import:rule-1',
+        }),
+      ],
+    })
+    await luczorMemory.correctRecord('imported', 'Importierte Agentenregel: Tests vor jedem Push ausführen.')
+    // A keyed correction replaces the server copy by its own upload (CAS); nothing is erased yet.
+    expect((await readState()).tombstones).toEqual([])
+    // Offline, the upload has not happened when the user undoes the correction.
+    const restored = await luczorMemory.restoreRecord('imported')
+    expect(restored.id).not.toBe('imported')
+    expect(restored).toMatchObject({ status: 'active', visibility: 'private', synced: false })
+    const erasure = async () => {
+      const state = await readState()
+      expect(state.tombstones).toEqual(
+        expect.arrayContaining([expect.objectContaining({ recordId: 'imported', serverId: 'srv-a' })])
+      )
+      expect(state.outbox).toEqual(
+        expect.arrayContaining([expect.objectContaining({ recordId: 'imported', operation: 'delete' })])
+      )
+    }
+    await erasure()
+    // Forgetting the device-local copy later leaves that erasure in place.
+    await luczorMemory.forgetRecord(restored.id)
+    await erasure()
+  })
+
   it('commits nothing when the account changes during a lifecycle operation', async () => {
     const saved = await saveActive('Kontogebundene Erinnerung.')
     const before = storedEnvelope()
@@ -886,3 +1087,152 @@ describe('accepting suggestions', () => {
     expect(await candidates()).toEqual([])
   })
 })
+
+describe('candidates for all projects', () => {
+  const preference = 'Ich bevorzuge kurze Antworten mit Beispielen.'
+  const queueRule = 'Die Queue muss nach jedem Release neu starten.'
+
+  it('lists a demoted all-projects memory in every project’s review list and accepts it there again', async () => {
+    await say(preference)
+    const accepted = await luczorMemory.acceptCandidate((await candidate(preference)).id, { target: 'user' })
+    await say(queueRule)
+    // "Zurück zu Vorschlag" keeps the record in the user scope.
+    const demoted = await luczorMemory.demoteRecord(accepted!.id)
+    expect(demoted).toMatchObject({ status: 'candidate', scope: 'user', dataset: USER_DATASET })
+
+    const page = await luczorMemory.listCandidatePage(PROJECT)
+    expect(page.records.map(record => [record.content, record.scope]).sort()).toEqual([
+      [preference, 'user'],
+      [queueRule, 'project'],
+    ])
+    expect(page).toMatchObject({ total: 2, totals: { user: 2, assistant: 0, allProjects: 1 } })
+    const allProjects = await luczorMemory.listCandidatePage(PROJECT, { scope: 'user' })
+    expect(allProjects).toMatchObject({ total: 1, totals: { user: 2, assistant: 0, allProjects: 1 } })
+    expect(allProjects.records.map(record => record.id)).toEqual([demoted.id])
+    expect((await luczorMemory.listCandidatePage(PROJECT, { scope: 'project' })).records.map(r => r.content)).toEqual([
+      queueRule,
+    ])
+    // It belongs to no single project, so every project lists it.
+    expect((await luczorMemory.listCandidatePage('other-project')).records.map(record => record.id)).toEqual([
+      demoted.id,
+    ])
+
+    // A project's list accepts with its own target; the memory returns to all projects.
+    expect(await luczorMemory.acceptCandidate(demoted.id, { target: 'project' })).toMatchObject({
+      id: demoted.id,
+      status: 'active',
+      scope: 'user',
+      dataset: USER_DATASET,
+      provenance: expect.objectContaining({ reuse_scope: 'user' }),
+    })
+    expect(await luczorMemory.recallLocal({ scope: 'user', query: 'kurze Antworten' })).toHaveLength(1)
+    expect((await luczorMemory.listCandidatePage(PROJECT)).totals).toMatchObject({ allProjects: 0 })
+  })
+
+  it('accepts all-projects candidates in a bulk action with the project target and dismisses them', async () => {
+    // An unapproved note for all projects, as memory_remember stores it without the user's approval.
+    const note = await luczorMemory.remember({
+      content: 'Der Nutzer arbeitet am liebsten mit TypeScript.',
+      scope: 'user',
+      source: 'assistant',
+      writeIntent: 'inferred',
+      retention: 'durable',
+    })
+    const dismissed = await luczorMemory.remember({
+      content: 'Der Nutzer mag keine langen Einleitungen.',
+      scope: 'user',
+      source: 'assistant',
+      writeIntent: 'inferred',
+      retention: 'durable',
+    })
+    await say(queueRule)
+    const project = await candidate(queueRule)
+    expect((await luczorMemory.listCandidatePage(PROJECT)).totals).toEqual({ user: 1, assistant: 2, allProjects: 2 })
+
+    const accepted = await luczorMemory.acceptCandidates([note.id, project.id], { target: 'project' })
+    expect(accepted.map(record => [record.id, record.scope, record.status]).sort()).toEqual(
+      [
+        [note.id, 'user', 'active'],
+        [project.id, 'project', 'active'],
+      ].sort()
+    )
+    expect(await luczorMemory.rejectCandidate(dismissed.id)).toBe(true)
+    expect(await luczorMemory.listCandidatePage(PROJECT)).toMatchObject({
+      total: 0,
+      totals: { user: 0, assistant: 0, allProjects: 0 },
+    })
+    expect((await luczorMemory.inspectLocal()).records.map(record => record.id)).not.toContain(dismissed.id)
+  })
+})
+
+describe('per-message capture cap', () => {
+  const capture = (content: string, phase: 'progress' | 'completed', segmentId?: string) =>
+    captureAutomaticChatMemory({
+      projectId: PROJECT,
+      conversationId: 'chat-a',
+      expectedPrincipalId: PRINCIPAL,
+      message: { id: 'answer-1', role: 'assistant', content, ts: Date.now(), segmentId },
+      phase,
+    })
+  const paragraphs = (round: string) =>
+    Array.from({ length: 5 }, (_, index) => `${round} ${index}: Der Test der Queue wurde erfolgreich geprüft.`).join(
+      '\n\n'
+    )
+
+  it('caps one assistant message across commentary rounds and the final answer, keeping room for the answer', async () => {
+    expect(await capture(paragraphs('Runde A'), 'progress', 'commentary-1')).toBe(2)
+    expect(await capture(paragraphs('Runde B'), 'progress', 'commentary-2')).toBe(0)
+    expect(await capture(paragraphs('Runde C'), 'progress', 'commentary-3')).toBe(0)
+    expect(await capture(paragraphs('Antwort'), 'completed')).toBe(2)
+    expect(await capture(paragraphs('Nachtrag'), 'completed')).toBe(0)
+    const all = await candidates()
+    expect(all).toHaveLength(4)
+    expect(all.filter(record => record.provenance?.capture_phase === 'completed')).toHaveLength(2)
+    const { coverage } = await luczorMemory.captureStatus(PRINCIPAL)
+    // Per call the planner drops the fifth paragraph; the store drops what exceeds the message's cap.
+    expect(coverage.flatMap(item => item.spans).filter(span => span.reason === 'message_cap')).toHaveLength(20)
+  })
+
+  it('drains a queue from an earlier version only up to the message’s cap', async () => {
+    const excerpt = (id: string) =>
+      stored(
+        { id, content: `Auszug ${id}: der Index wurde gesetzt.`, contentHash: `h-${id}`, source: 'assistant' },
+        { messageId: 'answer-9', conversationId: 'chat-a' }
+      )
+    await seedState({
+      records: ['s1', 's2', 's3'].map(excerpt),
+      captureQueue: ['q1', 'q2', 'q3'].map(excerpt),
+      captureCoverage: [
+        {
+          principalId: PRINCIPAL,
+          projectId: PROJECT,
+          conversationId: 'chat-a',
+          messageId: 'answer-9',
+          sourceLength: 300,
+          updatedAt: 1,
+          spans: ['q1', 'q2', 'q3'].map((recordId, index) => ({
+            start: index * 40,
+            end: index * 40 + 30,
+            status: 'deferred',
+            reason: 'foreground_quota',
+            recordId,
+          })),
+        },
+      ],
+    })
+    expect(await luczorMemory.processDeferredCapture(PRINCIPAL)).toBe(3)
+    expect((await candidates()).map(record => record.id).sort()).toEqual(['q1', 's1', 's2', 's3'])
+    const status = await luczorMemory.captureStatus(PRINCIPAL)
+    expect(status.deferred).toBe(0)
+    expect(status.coverage[0]!.spans.map(span => [span.recordId, span.status, span.reason])).toEqual([
+      ['q1', 'stored', undefined],
+      ['q2', 'excluded', 'message_cap'],
+      ['q3', 'excluded', 'message_cap'],
+    ])
+  })
+})
+
+describe('restated user statements', () => {
+  const statement = 'Ab sofort bitte alle Commit-Nachrichten auf Englisch schreiben.'
+  const recallStatements = () =>
+    luczorMemory.recallLocal({ projectId: PROJECT, query: 'Commit-Nachrichten Englisch

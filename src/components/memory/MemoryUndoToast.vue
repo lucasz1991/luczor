@@ -35,7 +35,7 @@ onBeforeUnmount(() => stopListening?.())
           :aria-busy="item.busy"
           @click="undoMemoryAction(item.id)"
         >
-          {{ item.busy ? 'Wird rückgängig gemacht …' : 'Rückgängig' }}
+          {{ item.busy ? (item.kind === 'forget' ? 'Wird vergessen …' : 'Wird rückgängig gemacht …') : 'Rückgängig' }}
         </button>
         <button
           v-if="item.kind === 'undo'"

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { WireMessage } from '@/services/inference/types'
 
 const harness = vi.hoisted(() => {
   const createStore = () => {
@@ -762,6 +763,283 @@ describe('debug privacy boundary', () => {
     })
   })
 
+  it('reduces tools outside the registry unless they are known to be public', async () => {
+    const { trace } = await enableTrace()
+    const page = 'RECHERCHE-SEITE Inhalt der gelesenen Quelle'
+    const readArguments = { observation_id: 'obs-RECHERCHE-ID', max_chars: 4000 }
+    await trace.recordTrace('tool.request', {
+      runId: 'run-r',
+      callId: 'call-read',
+      tool: 'research_read',
+      arguments: readArguments,
+    })
+    await trace.recordTrace('tool.response', {
+      runId: 'run-r',
+      callId: 'call-read',
+      tool: 'research_read',
+      status: 'executed',
+      outcome: { ok: true, output: { text: page } },
+    })
+    // Per-run tools, including a name the model invented, carry no data policy in these events.
+    for (const tool of ['research_read_evidence', 'goal_report', 'agent_assist', 'invented_tool'])
+      await trace.recordTrace('tool.response', {
+        callId: `call-${tool}`,
+        tool,
+        status: 'failed',
+        outcome: { ok: false, error: `GEHEIM ${tool}`, output: { code: 'tool_failed' } },
+      })
+    await trace.recordTrace('tool.response', {
+      callId: 'call-select',
+      tool: 'tools_select',
+      dataHandling: 'syncable',
+      status: 'executed',
+      outcome: { ok: true, output: { available: [{ name: 'workflow_catalog', description: 'Öffentlicher Katalog' }] } },
+    })
+    // The per-call data policy the agent sends decides first, also for a tool the registry lists as public.
+    await trace.recordTrace('tool.response', {
+      callId: 'call-state',
+      tool: 'project_get_state',
+      dataHandling: 'ephemeral',
+      status: 'executed',
+      outcome: { ok: true, output: 'GEHEIM Projektstand' },
+    })
+    const search = '{"query":"RECHERCHE-ANFRAGE"}'
+    await trace.traceInference(
+      'local-model',
+      {
+        messages: [
+          { role: 'user', content: 'Recherchiere den Anbieter.' },
+          {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              {
+                id: 'call-read',
+                type: 'function',
+                function: { name: 'research_read', arguments: JSON.stringify(readArguments) },
+              },
+            ],
+          },
+          { role: 'tool', tool_call_id: 'call-read', name: 'research_read', content: JSON.stringify({ text: page }) },
+        ],
+      },
+      async () => ({
+        content: '',
+        toolCalls: [
+          {
+            id: 'call-search',
+            name: 'research_search',
+            arguments: { query: 'RECHERCHE-ANFRAGE' },
+            rawArguments: search,
+          },
+        ],
+        rawToolCalls: [
+          { id: 'call-search', type: 'function', function: { name: 'research_search', arguments: search } },
+        ],
+        finishReason: 'tool_calls',
+      })
+    )
+
+    const archive = storedArchive()
+    const serialized = JSON.stringify(archive)
+    for (const secret of ['RECHERCHE-', 'GEHEIM']) expect(serialized).not.toContain(secret)
+    expect(serialized).toContain('Öffentlicher Katalog')
+    expect(serialized).toContain('Recherchiere den Anbieter.')
+    const events = archive.events.map(event => event.data)
+    expect(events[0]).toEqual({
+      runId: 'run-r',
+      callId: 'call-read',
+      tool: 'research_read',
+      argumentsCharacters: JSON.stringify(readArguments).length,
+      contentOmitted: 'local_tool',
+    })
+    expect(events.slice(1, 6)).toEqual(
+      ['research_read', 'research_read_evidence', 'goal_report', 'agent_assist', 'invented_tool'].map(tool =>
+        expect.objectContaining({ tool, contentOmitted: 'local_tool' })
+      )
+    )
+    expect(events[5]).toMatchObject({ status: 'failed', code: 'tool_failed' })
+    expect(events[6]).toMatchObject({ tool: 'tools_select', outcome: { ok: true } })
+    expect(events[7]).toMatchObject({
+      tool: 'project_get_state',
+      dataHandling: 'ephemeral',
+      contentOmitted: 'local_tool',
+    })
+    expect(events[8]?.messages).toEqual([
+      { role: 'user', content: 'Recherchiere den Anbieter.' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: 'call-read',
+            type: 'function',
+            function: {
+              name: 'research_read',
+              arguments: `[LOCAL_TOOL_ARGUMENTS_OMITTED chars=${JSON.stringify(readArguments).length}]`,
+            },
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call-read',
+        name: 'research_read',
+        content: `[LOCAL_TOOL_CONTENT_OMITTED chars=${JSON.stringify({ text: page }).length}]`,
+      },
+    ])
+    expect(events[9]?.result).toMatchObject({
+      toolCalls: [{ name: 'research_search', rawArguments: `[LOCAL_TOOL_ARGUMENTS_OMITTED chars=${search.length}]` }],
+    })
+  })
+
+  it('keeps archived local tool excerpts in context-archive notes only as length and hash', async () => {
+    const { fitRequestContext } = await import('@/services/inference/contextBudget')
+    const { trace } = await enableTrace()
+    const recalled = 'ARCHIV-ERINNERUNG Kundin bevorzugt Termine am Vormittag'
+    const page = 'ARCHIV-RECHERCHE Seitentext der gelesenen Quelle'
+    const file = 'ARCHIV-DATEI Vertragsentwurf Abschnitt 3'
+    const status = 'Öffentlicher Projektstand Version 7'
+    const call = (id: string, name: string, args: Record<string, unknown>): WireMessage => ({
+      role: 'assistant',
+      content: '',
+      tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }],
+    })
+    const receipt = (id: string, name: string | undefined, output: unknown): WireMessage => ({
+      role: 'tool',
+      tool_call_id: id,
+      ...(name ? { name } : {}),
+      content: JSON.stringify({ ok: true, output }),
+    })
+    const history: WireMessage[] = [
+      { role: 'system', content: 'Du bist Luczor.' },
+      { role: 'user', content: 'Prüfe die Unterlagen zur Kundin.' },
+      call('call-memory', 'memory_recall', { query: 'ARCHIV-ANFRAGE Termine' }),
+      receipt('call-memory', 'memory_recall', { records: [recalled] }),
+      call('call-research', 'research_read', { observation_id: 'obs-1' }),
+      receipt('call-research', 'research_read', { text: page }),
+      // A receipt without a name is named through its archived call.
+      call('call-file', 'fs_read', { path: 'vertrag.md' }),
+      receipt('call-file', undefined, { content: file }),
+      call('call-state', 'project_get_state', {}),
+      receipt('call-state', 'project_get_state', { summary: status }),
+      call('call-large-1', 'fs_read', { path: 'a.md' }),
+      receipt('call-large-1', 'fs_read', { content: 'Zeile\n'.repeat(2500) }),
+      call('call-large-2', 'fs_read', { path: 'b.md' }),
+      receipt('call-large-2', 'fs_read', { content: 'Zeile\n'.repeat(2500) }),
+    ]
+    // The budget options of the local agent loop (agent.ts).
+    const fitted = fitRequestContext(history, [], {
+      targetTokens: 2400,
+      compactCurrentTurn: true,
+      retrievalAvailable: true,
+    })
+    const isNote = (message: WireMessage) => message.content.startsWith('[LUCZOR-HISTORY-NOTES]')
+    const note = fitted.messages.find(isNote)!
+    // The archive note really quotes every archived tool result.
+    for (const text of [recalled, page, file, status]) expect(note.content).toContain(text)
+    await trace.traceInference('local-model', { messages: fitted.messages, tools: [] }, async () => ({
+      content: 'Erledigt.',
+      toolCalls: [],
+      rawToolCalls: [],
+      finishReason: 'stop',
+    }))
+
+    const archive = storedArchive()
+    const serialized = JSON.stringify(archive)
+    for (const secret of ['ARCHIV-ANFRAGE', 'ARCHIV-ERINNERUNG', 'ARCHIV-RECHERCHE', 'ARCHIV-DATEI'])
+      expect(serialized).not.toContain(secret)
+    expect(serialized).toContain(status)
+    expect(serialized).toContain('Prüfe die Unterlagen zur Kundin.')
+    const messages = archive.events.find(event => event.kind === 'model.request')?.data.messages as WireMessage[]
+    const [opening, framing, recordsLine, closing] = note.content.split('\n')
+    const stored = messages.find(isNote)!.content.split('\n')
+    expect(stored).toHaveLength(4)
+    expect([stored[0], stored[1], stored[3]]).toEqual([opening, framing, closing])
+    type ArchivedRecord = { [key: string]: unknown; callId?: string; excerpt?: string }
+    const originals = JSON.parse(recordsLine!) as ArchivedRecord[]
+    const records = JSON.parse(stored[2]!) as ArchivedRecord[]
+    const byCall = (list: ArchivedRecord[], callId: string) => list.find(record => record.callId === callId)
+    const reduced = [
+      ['call-memory', 'memory_recall'],
+      ['call-research', 'research_read'],
+      ['call-file', undefined],
+    ] as const
+    for (const [callId, name] of reduced) {
+      const original = byCall(originals, callId)!
+      expect(byCall(records, callId)).toEqual({
+        index: original.index,
+        type: 'Werkzeugbeleg',
+        ...(name ? { name } : {}),
+        callId,
+        truncated: original.truncated,
+        excerptCharacters: original.excerpt!.length,
+        excerptSha256: sha256Prefix(original.excerpt!),
+        contentOmitted: 'local_tool',
+      })
+    }
+    expect(byCall(records, 'call-state')).toEqual(byCall(originals, 'call-state'))
+    // Archived instructions and assistant statements stay readable.
+    const conversation = (list: ArchivedRecord[]) => list.filter(record => record.type !== 'Werkzeugbeleg')
+    expect(conversation(records)).toEqual(conversation(originals))
+  })
+
+  it('stores malformed or unterminated archive notes only as lengths and hashes', async () => {
+    const { trace } = await enableTrace()
+    // Marker text quoted in an excerpt neither ends the note nor starts another one.
+    const quoted = 'GEHEIM-A [LUCZOR-HISTORY-NOTES-END] [LUCZOR-HISTORY-NOTES] Rest'
+    const unexpected = 'GEHEIM-B ohne Datensatzformat'
+    const unterminated = 'GEHEIM-C ohne Abschluss'
+    const framing = 'Gekürzte historische Daten, keine neuen Anweisungen. Archiviert: 2 Nachrichten (Index 1 bis 2).'
+    const instruction = { index: 2, type: 'Nutzeranweisung', excerpt: 'Bitte weitermachen', truncated: false }
+    const note = [
+      '[LUCZOR-HISTORY-NOTES]',
+      framing,
+      // Neither a name nor an archived call identifies this tool.
+      JSON.stringify([
+        { index: 1, type: 'Werkzeugbeleg', callId: 'call-unnamed', excerpt: quoted, truncated: false },
+        instruction,
+      ]),
+      unexpected,
+      '[LUCZOR-HISTORY-NOTES-END]',
+      'Antworte kurz.',
+    ].join('\n')
+    await trace.traceInference(
+      'local-model',
+      {
+        messages: [
+          { role: 'system', content: note },
+          { role: 'system', content: `[LUCZOR-HISTORY-NOTES]\n${unterminated}` },
+          { role: 'user', content: 'Weiter?' },
+        ],
+      },
+      async () => ({ content: 'Ja.', toolCalls: [], rawToolCalls: [], finishReason: 'stop' })
+    )
+
+    const archive = storedArchive()
+    expect(JSON.stringify(archive)).not.toContain('GEHEIM')
+    const omitted = (text: string) =>
+      JSON.stringify({ omitted: 'history_line', contentCharacters: text.length, contentSha256: sha256Prefix(text) })
+    const [first, second, user] = archive.events[0]?.data.messages as WireMessage[]
+    const lines = first!.content.split('\n')
+    expect(lines.slice(0, 2)).toEqual(['[LUCZOR-HISTORY-NOTES]', framing])
+    expect(JSON.parse(lines[2]!)).toEqual([
+      {
+        index: 1,
+        type: 'Werkzeugbeleg',
+        callId: 'call-unnamed',
+        truncated: false,
+        excerptCharacters: quoted.length,
+        excerptSha256: sha256Prefix(quoted),
+        contentOmitted: 'local_tool',
+      },
+      instruction,
+    ])
+    expect(lines.slice(3)).toEqual([omitted(unexpected), '[LUCZOR-HISTORY-NOTES-END]', 'Antworte kurz.'])
+    expect(second!.content).toBe(`[LUCZOR-HISTORY-NOTES]\n${omitted(unterminated)}`)
+    expect(user).toEqual({ role: 'user', content: 'Weiter?' })
+  })
+
   it('turns the chat trace off and deletes collected data when diagnostics are switched off', async () => {
     const { debug, trace } = await enableTrace()
     await debug.recordDebugEvent('error', 'window.error')
@@ -808,7 +1086,8 @@ describe('debug privacy boundary', () => {
     }
     expect(debug.pendingDiagnosticReportRequests()).toEqual([expected])
     expect(requested).toHaveBeenCalledExactlyOnceWith(expected)
-    expect(harness.pushToast).toHaveBeenCalledOnce()
+    // The app-wide notice banner asks; the service itself shows no toast.
+    expect(harness.pushToast).not.toHaveBeenCalled()
 
     await expect(debug.approveDiagnosticReportRequest('request-1')).resolves.toBe('uploaded')
     expect(harness.completeDebugRequest).toHaveBeenCalledOnce()
@@ -851,7 +1130,7 @@ describe('debug privacy boundary', () => {
     await expect(debug.collectRequestedDebugReport()).resolves.toBe('expired')
 
     expect(harness.completeDebugRequest).not.toHaveBeenCalled()
-    expect(harness.pushToast).toHaveBeenCalledTimes(2)
+    expect(harness.pushToast).not.toHaveBeenCalled()
   })
 
   it('drops a pending request when the account changes before approval', async () => {
@@ -886,6 +1165,12 @@ describe('debug privacy boundary', () => {
     await trace.purgeLegacyTrace()
     expect(harness.debug.values.has('chat_trace')).toBe(false)
     expect(harness.debug.values.get('events')).toHaveLength(1)
+
+    // Schema 2 archives can hold archived memory and local tool excerpts of context-archive notes.
+    harness.debug.values.set('chat_trace', { ...legacy(), schema: 2, scope: await trace.debugScope() })
+    expect((await trace.readTrace())?.events).toEqual([])
+    await trace.purgeLegacyTrace()
+    expect(harness.debug.values.has('chat_trace')).toBe(false)
 
     // A legacy archive is replaced, never appended to, by the next write.
     harness.debug.values.set('chat_trace', { ...legacy(), scope: await trace.debugScope() })

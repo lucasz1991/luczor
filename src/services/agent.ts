@@ -82,7 +82,13 @@ import { unexpectedInferenceInterruption } from '@/services/inference/interrupti
 import type { InferenceGateway, InferenceTarget, LuczorMode, ToolChoice, WireMessage } from '@/services/inference/types'
 import { getTool, toOpenAITools, type ToolCategory } from '@/services/tools/registry'
 import type { ToolDataHandling, ToolDef } from '@/services/tools/types'
-import { LOCAL_RESULT_WITHHELD_MESSAGE, withholdsResultFromExternalModel } from '@/services/tools/externalEgress'
+import {
+  isWithheldResult,
+  withheldResult,
+  withholdsResultFromExternalModel,
+  withoutQuotedObservations,
+} from '@/services/tools/externalEgress'
+import { toolApprovalNotice } from '@/services/tools/approvalNotice'
 import { awaitApproval } from '@/services/approvals'
 import { canAutoExecuteTool, loadExecutionPolicy } from '@/services/executionPolicy'
 import { mutations } from '@/state/store'
@@ -119,6 +125,8 @@ export type AgentToolSession = {
     status: ToolCallStatus
     /** Gateway of the proposing run; a target other than local llama.cpp receives the tool results. */
     inferenceTarget?: InferenceTarget
+    /** Data notice for this call's approval card, from the resolved tool and this run's model. */
+    notice?: string
   }) => void
   update: (id: string, status: ToolCallStatus) => void
   approve: (id: string, signal?: AbortSignal) => Promise<boolean>
@@ -536,6 +544,11 @@ function normalizeToolOutcome(output: unknown): Outcome {
 function fallbackToolResult(records: ToolOutcomeRecord[]): string {
   const last = records[records.length - 1]
   if (!last) return 'Ich habe keine verwertbare Modellantwort erhalten.'
+  // A withheld device-local outcome keeps only its status here, as it does for the external model.
+  if (isWithheldResult(last.outcome))
+    return last.outcome.ok
+      ? `Tool ${last.name} wurde erfolgreich ausgeführt. Das Ergebnis bleibt auf diesem Gerät.`
+      : `Tool ${last.name} fehlgeschlagen. Die Fehlerdetails bleiben auf diesem Gerät.`
   if (!last.outcome.ok) return `Tool ${last.name} fehlgeschlagen: ${last.outcome.error ?? 'Unbekannter Fehler.'}`
   const output = last.outcome.output
   const detail = typeof output === 'string' ? output : JSON.stringify(output)
@@ -584,11 +597,6 @@ function outcomeMessage(toolCallId: string, toolName: string, outcome: Outcome):
     // the current tool evidence or discard fields before the next model call.
     content: JSON.stringify(completeOutcome),
   }
-}
-
-/** What an external model receives instead of a device-local tool result. */
-function withheldOutcome(): Outcome {
-  return { ok: false, error: LOCAL_RESULT_WITHHELD_MESSAGE, output: { code: 'local_result_withheld' } }
 }
 
 function redactedOutcome(outcome: Outcome): Outcome {
@@ -732,6 +740,9 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
     .then(enabled => (enabled ? debugScope() : undefined))
     .catch(() => undefined)
   const toolUsage = await openToolUsage(opts.principalScopeId ?? (await debugScope().catch(() => undefined)))
+  // Retention of each traced call's resolved tool. Per-run tools (research_*, goal reports, local
+  // assistance) are outside the registry, so trace events carry their data classification.
+  const tracedRetention = new Map<string, ToolDef['retentionPolicy']>()
   const recordOutcome: typeof recordPersistentOutcome = (...args) => {
     if (debugOwner)
       void recordTrace(
@@ -744,6 +755,8 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
           tool: args[2],
           status: args[3],
           outcome: args[4],
+          dataHandling: args[5],
+          retentionPolicy: tracedRetention.get(args[1]),
           requestId: args[6],
           durationMs: args[7],
         },
@@ -1045,7 +1058,10 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
   const externalModel = inferenceGateway.target !== 'local_llama_cpp'
   /** The part of a tool's own outcome the model of this run may see; a local model sees all of it. */
   const modelOutcome = (tool: ToolDef, outcome: Outcome): Outcome =>
-    externalModel && withholdsResultFromExternalModel(tool) ? withheldOutcome() : outcome
+    externalModel && withholdsResultFromExternalModel(tool) ? withheldResult(outcome) : outcome
+  /** A host recovery answer may quote earlier observations of a withheld tool; Claude keeps its guidance. */
+  const modelRecovery = (tool: ToolDef, outcome: Outcome): Outcome =>
+    externalModel && withholdsResultFromExternalModel(tool) ? withoutQuotedObservations(outcome) : outcome
   if (focused) messages.splice(0, messages.length, ...cleanLocalHistory(messages))
   if (opts.workspaceScope && inferenceGateway.target !== 'local_llama_cpp') {
     throw new Error('Der Workspace-Modus verwendet ausschließlich das lokale Modell.')
@@ -2006,29 +2022,6 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
     // Handle each tool call. Every call MUST get a matching tool message,
     // otherwise the next request is malformed.
     for (const call of res.toolCalls) {
-      if (debugOwner)
-        void recordTrace(
-          'tool.request',
-          {
-            projectId,
-            conversationId: opts.conversationId,
-            runId: opts.runId,
-            requestId: res.requestId,
-            callId: call.id,
-            tool: call.name,
-            arguments: call.arguments,
-          },
-          debugOwner
-        )
-      if (signal.aborted) {
-        if (internallyInterrupted())
-          return partialResultAfterInferenceFailure(new Error('Agentenknoten intern beendet.'), round + 1, {
-            code: 'team_node_interrupted',
-            message: 'Der Agentenknoten wurde durch das Team-Zeitbudget beendet.',
-            round: round + 1,
-          })
-        throw new DOMException('Aborted', 'AbortError')
-      }
       const selectedTool =
         ['tools_select', 'context_read_history'].includes(call.name) &&
         focused &&
@@ -2051,6 +2044,33 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
       const requiresApproval = !!tool?.requiresApproval
       const dataHandling =
         tool?.retentionPolicy && tool.retentionPolicy !== 'syncable' ? 'ephemeral' : (tool?.dataHandling ?? 'syncable')
+      if (debugOwner) {
+        tracedRetention.set(call.id, tool?.retentionPolicy)
+        void recordTrace(
+          'tool.request',
+          {
+            projectId,
+            conversationId: opts.conversationId,
+            runId: opts.runId,
+            requestId: res.requestId,
+            callId: call.id,
+            tool: call.name,
+            arguments: call.arguments,
+            dataHandling,
+            retentionPolicy: tool?.retentionPolicy,
+          },
+          debugOwner
+        )
+      }
+      if (signal.aborted) {
+        if (internallyInterrupted())
+          return partialResultAfterInferenceFailure(new Error('Agentenknoten intern beendet.'), round + 1, {
+            code: 'team_node_interrupted',
+            message: 'Der Agentenknoten wurde durch das Team-Zeitbudget beendet.',
+            round: round + 1,
+          })
+        throw new DOMException('Aborted', 'AbortError')
+      }
       const initialStatus =
         requiresApproval && currentMode() === 'unrestricted' ? ('approved' as const) : ('proposed' as const)
 
@@ -2067,7 +2087,9 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
         // Lets the approval card name the model that receives the result (a Claude-led turn).
         inferenceTarget: inferenceGateway.target,
       }
-      if (opts.toolSession) opts.toolSession.queue(queuedCall)
+      // A session's own approval card gets the same data notice as the main window's card.
+      if (opts.toolSession)
+        opts.toolSession.queue({ ...queuedCall, notice: toolApprovalNotice(tool, { externalModel }) })
       else mutations.queueToolCall(projectId, queuedCall)
 
       if (disabledTools.has(call.name)) {
@@ -2127,9 +2149,11 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
       } catch (error) {
         toolFailures++
         const outcome: Outcome = toolRecovery.record(call.name, call.arguments, toolArgumentFailure(error))
-        toolOutcomes.push({ name: call.name, outcome })
+        // The recovery guard can merge an earlier observation into this answer as well.
+        const visibleOutcome = modelRecovery(tool, outcome)
+        toolOutcomes.push({ name: call.name, outcome: visibleOutcome })
         recordOutcome(projectId, call.id, call.name, 'failed', outcome, dataHandling, res.requestId)
-        messages.push(outcomeMessage(call.id, call.name, outcome))
+        messages.push(outcomeMessage(call.id, call.name, visibleOutcome))
         await emitCheckpoint(safeProgressCheckpoint())
         continue
       }
@@ -2137,10 +2161,12 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
       let executionArguments = call.arguments
       const recoveryRequired = toolRecovery.blocked(call.name, executionArguments)
       if (recoveryRequired) {
+        // A repeated read is answered with the stored earlier result, behind the same egress guard.
+        const visibleOutcome = modelRecovery(tool, recoveryRequired)
         toolFailures++
-        toolOutcomes.push({ name: call.name, outcome: recoveryRequired })
+        toolOutcomes.push({ name: call.name, outcome: visibleOutcome })
         recordOutcome(projectId, call.id, call.name, 'failed', recoveryRequired, dataHandling, res.requestId)
-        messages.push(outcomeMessage(call.id, call.name, recoveryRequired))
+        messages.push(outcomeMessage(call.id, call.name, visibleOutcome))
         await emitCheckpoint(safeProgressCheckpoint())
         continue
       }
