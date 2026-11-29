@@ -1,5 +1,5 @@
 import { getProjectWorkspace, resolveWorkspacePrincipalId } from '@/services/projectWorkspace'
-import { getRepositoryExternalPolicy } from '@/services/repositoryGraph'
+import { canShareRepositoryContext, getRepositoryExternalPolicy } from '@/services/repositoryGraph'
 import { asString } from './shared'
 import type { ToolContext, ToolDef } from './types'
 import { executionGate, invokeGuarded } from '@/services/executionGate'
@@ -108,10 +108,18 @@ async function invokeProjectFs<T>(
   return result
 }
 
-async function enforceRepositoryReadEgress(projectId: string, target?: ToolContext['inferenceTarget']): Promise<void> {
-  if (target === 'local') return
-  const workspace = await getProjectWorkspace(projectId)
-  if (workspace?.isGitRepository && (await getRepositoryExternalPolicy()) === 'deny') {
+/**
+ * Repository content leaves the device only like repository_* evidence does: always under
+ * 'allow_selected', under 'ask' only after a person approved exactly this call (auto execution
+ * and Vollzugriff do not count), never under 'deny'.
+ */
+async function enforceRepositoryReadEgress(ctx: ToolContext): Promise<void> {
+  if (ctx.inferenceTarget === 'local') return
+  const workspace = await getProjectWorkspace(ctx.projectId)
+  if (
+    workspace?.isGitRepository &&
+    !canShareRepositoryContext(await getRepositoryExternalPolicy(), ctx.humanApproved === true)
+  ) {
     throw new Error(
       'Lokaler Repository-Inhalt darf laut aktueller Datenschutzrichtlinie nicht an das externe Modell übergeben werden.'
     )
@@ -181,7 +189,7 @@ export const filesystemTools: EphemeralToolDef[] = [
       required: [],
     },
     async execute(args, ctx) {
-      await enforceRepositoryReadEgress(ctx.projectId, ctx.inferenceTarget)
+      await enforceRepositoryReadEgress(ctx)
       return invokeProjectFs('project_fs_list', ctx, {
         path: workspaceRelativePath(args.path, '.'),
         maxDepth: boundedInteger(args.max_depth, 1, 1, 6),
@@ -211,7 +219,7 @@ export const filesystemTools: EphemeralToolDef[] = [
       required: ['path'],
     },
     async execute(args, ctx) {
-      await enforceRepositoryReadEgress(ctx.projectId, ctx.inferenceTarget)
+      await enforceRepositoryReadEgress(ctx)
       return invokeProjectFs('project_fs_stat', ctx, { path: workspaceRelativePath(args.path) })
     },
   },
@@ -260,7 +268,7 @@ export const filesystemTools: EphemeralToolDef[] = [
       required: [],
     },
     async execute(args, ctx) {
-      await enforceRepositoryReadEgress(ctx.projectId, ctx.inferenceTarget)
+      await enforceRepositoryReadEgress(ctx)
       const startLine = args.start_line == null ? null : boundedInteger(args.start_line, 1, 1, 1_000_000)
       const endLine = args.end_line == null ? null : boundedInteger(args.end_line, 1, 1, 1_000_000)
       if (startLine !== null && endLine !== null && endLine < startLine) {
@@ -301,7 +309,7 @@ export const filesystemTools: EphemeralToolDef[] = [
       required: ['query'],
     },
     async execute(args, ctx) {
-      await enforceRepositoryReadEgress(ctx.projectId, ctx.inferenceTarget)
+      await enforceRepositoryReadEgress(ctx)
       const query = asString(args.query).trim()
       if (!query || query.length > MAX_QUERY_CHARS) throw new Error('query must contain 1 to 512 characters')
       const glob = asString(args.glob).trim()

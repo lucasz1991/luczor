@@ -230,8 +230,8 @@ fn set_aside_store_entry(
     };
     let mut copy = serde_json::Map::new();
     copy.insert(key.to_string(), serde_json::Value::String(value));
-    let bytes = serde_json::to_vec_pretty(&copy)
-        .map_err(|_| "memory_key_store_copy_failed".to_string())?;
+    let bytes =
+        serde_json::to_vec_pretty(&copy).map_err(|_| "memory_key_store_copy_failed".to_string())?;
     let name = memory_store::write_aside_copy(
         directory,
         file,
@@ -467,11 +467,13 @@ mod tests {
         let expected = format!("luczor.account-principal.json.key-lost-{NOW_SECONDS}");
         assert_eq!(name.as_deref(), Some(expected.as_str()));
         // The copy is a store file of its own that holds exactly the old entry.
-        let copy: serde_json::Value = serde_json::from_slice(
-            &fs::read(directory.0.join(&expected)).expect("read copy"),
-        )
-        .expect("copy is JSON");
-        assert_eq!(copy, serde_json::json!({ "bindings_v1_encrypted": envelope }));
+        let copy: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.0.join(&expected)).expect("read copy"))
+                .expect("copy is JSON");
+        assert_eq!(
+            copy,
+            serde_json::json!({ "bindings_v1_encrypted": envelope })
+        );
         assert!(!store.entries.borrow().contains_key("bindings_v1_encrypted"));
         assert!(store.entries.borrow().contains_key("other"));
     }
@@ -523,7 +525,9 @@ mod tests {
         assert!(store.entries.borrow().contains_key("entries"));
         assert!(directory
             .0
-            .join(format!("luczor.pending-task-create.json.key-lost-{NOW_SECONDS}"))
+            .join(format!(
+                "luczor.pending-task-create.json.key-lost-{NOW_SECONDS}"
+            ))
             .is_file());
     }
 

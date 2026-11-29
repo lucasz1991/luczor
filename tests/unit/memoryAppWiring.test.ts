@@ -45,7 +45,7 @@ describe('memory changes waiting in the undo window when Luczor quits', () => {
     vi.useRealTimers()
   })
 
-  it('are carried out before the final save and the commit, while saving still starts at once', async () => {
+  it('are carried out after the final save and before the commit, while saving still starts at once', async () => {
     const order: string[] = []
     const settling = deferred()
     const quit = createGracefulQuit({
@@ -72,8 +72,32 @@ describe('memory changes waiting in the undo window when Luczor quits', () => {
     expect(order).not.toContain('commit')
     settling.resolve()
     await result
-    expect(order.indexOf('settled')).toBeLessThan(order.lastIndexOf('save'))
+    // The state after cancellation is saved first; waiting memory actions run before the commit.
+    expect(order.lastIndexOf('save')).toBeLessThan(order.indexOf('settled'))
     expect(order.at(-1)).toBe('commit')
+  })
+
+  it('never let slow memory actions hold up the commit beyond their short budget', async () => {
+    vi.useFakeTimers()
+    try {
+      const commit = vi.fn(async () => undefined)
+      const quit = createGracefulQuit({
+        begin: vi.fn(),
+        save: async () => undefined,
+        drain: async () => undefined,
+        // e.g. an account check against a hanging server
+        settle: () => new Promise<void>(() => undefined),
+        commit,
+      })
+      const result = quit({ requestId })
+      await vi.advanceTimersByTimeAsync(3_900)
+      expect(commit).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(200)
+      await result
+      expect(commit).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('never block quitting when carrying them out fails', async () => {
@@ -132,6 +156,9 @@ describe('App memory wiring', () => {
       contextPreview: { value: { kind: 'preview' } as unknown },
       contextPreviewBusy: { value: true },
       contextPreviewError: { value: 'Fehler' },
+      showContext: { value: false },
+      setTimeout: vi.fn(() => 9),
+      refreshContextPreview: vi.fn(),
     }
     const reset = runInNewContext(
       `${statementAt('const resetContextSnapshots = () => {')}\nresetContextSnapshots`,
@@ -145,6 +172,18 @@ describe('App memory wiring', () => {
     // A preview still being assembled for the previous account is discarded when it arrives.
     expect(context.contextPreviewGeneration).toBe(5)
     expect(context.clearTimeout).toHaveBeenCalledWith(7)
+    // A hidden context panel needs no preview.
+    expect(context.setTimeout).not.toHaveBeenCalled()
+
+    // With the panel open, a change that never completes (no 'changed' event) still gets a fresh
+    // preview after a grace period instead of an empty panel.
+    context.showContext.value = true
+    reset()
+    expect(context.setTimeout).toHaveBeenCalledWith(expect.any(Function), 3_000)
+    expect(context.contextPreviewTimer).toBe(9)
+    const [[rebuild]] = context.setTimeout.mock.calls as unknown as [[() => void]]
+    rebuild()
+    expect(context.refreshContextPreview).toHaveBeenCalledOnce()
   })
 
   it.each([

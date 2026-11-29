@@ -160,13 +160,16 @@ export function createRunArchive(options: { store?: RunArchiveStore; key?: () =>
     return JSON.stringify({ version: 1, iv: toBase64(iv), data: toBase64(new Uint8Array(data)) })
   }
   async function decrypt(scope: RunArchiveScope, id: string, value: string) {
+    // A key that cannot be loaded (missing, locked or invalid) is not an unreadable archive:
+    // its error propagates, so callers never mistake it for runs sealed with an earlier key.
+    const cryptoKey = await getKey()
     try {
       const envelope = JSON.parse(value) as { version: number; iv: string; data: string }
       if (envelope.version !== 1) throw new Error()
       return decoder.decode(
         await crypto.subtle.decrypt(
           { name: 'AES-GCM', iv: fromBase64(envelope.iv), additionalData: aad(scope, id) },
-          await getKey(),
+          cryptoKey,
           fromBase64(envelope.data)
         )
       )
@@ -450,7 +453,16 @@ export function createRunArchive(options: { store?: RunArchiveStore; key?: () =>
         for (const head of page) {
           if (head.principalId !== principalId) throw new Error('archive_scope_mismatch')
           if (filter && (head.projectId !== filter.projectId || head.conversationId !== filter.conversationId)) continue
-          result.push(summary(head, await manifest(head)))
+          let value: Manifest
+          try {
+            value = await manifest(head)
+          } catch (error) {
+            // A run sealed with an earlier device key (e.g. before a key-loss start-over) cannot be
+            // read any more; it must not block every newer run from being listed and resumed.
+            if (error instanceof Error && error.message === 'archive_decryption_failed') continue
+            throw error
+          }
+          result.push(summary(head, value))
         }
         if (page.length < 200) return result
         const next = page.at(-1)!.runId

@@ -103,6 +103,10 @@ function recoveryEncryptionKey(): Promise<CryptoKey> {
     const raw = Uint8Array.from(seed.match(/.{2}/gu) ?? [], pair => Number.parseInt(pair, 16))
     return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
   })
+  encryptionKey.catch(() => {
+    // A missing or recreated OS key must not stick for the whole session.
+    encryptionKey = undefined
+  })
   return encryptionKey
 }
 

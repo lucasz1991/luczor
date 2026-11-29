@@ -39,8 +39,11 @@ const canStartFresh = computed(() => {
   const kind = visibleProblem.value?.kind
   return kind === 'corrupt' || kind === 'undecryptable' || kind === 'key_missing'
 })
-/** A damaged file has no other way out than starting over, so its notice stays. */
-const canDismiss = computed(() => !!visibleProblem.value && visibleProblem.value.kind !== 'corrupt')
+/**
+ * Memory that cannot be read has no other way out than starting over, and this notice is the only
+ * place offering it, so it stays until the problem is resolved (no "Verstanden" that would hide it).
+ */
+const canDismiss = computed(() => !!visibleProblem.value && !canStartFresh.value)
 
 const problemText = computed(() => {
   const current = visibleProblem.value
@@ -178,12 +181,7 @@ onBeforeUnmount(() => {
           <button type="button" class="system-notice__primary" :disabled="memoryBusy" @click="startFresh">
             {{ memoryBusy ? 'Beginnt neu …' : 'Ja, neu beginnen' }}
           </button>
-          <button
-            type="button"
-            class="system-notice__plain"
-            :disabled="memoryBusy"
-            @click="confirmFreshStart = false"
-          >
+          <button type="button" class="system-notice__plain" :disabled="memoryBusy" @click="confirmFreshStart = false">
             Abbrechen
           </button>
         </template>

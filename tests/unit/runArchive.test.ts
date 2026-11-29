@@ -41,6 +41,32 @@ describe('encrypted segmented run archive and coordinator', () => {
     expect(listed).toHaveLength(1)
     expect(listed[0]!.scope).toEqual(scope)
   })
+  it('skips runs sealed with an earlier device key instead of failing the whole list', async () => {
+    const store = createMemoryRunArchiveStore()
+    const before = createRunArchive({ store, key: async () => 'cd'.repeat(32) })
+    await before.capture({
+      ...scope,
+      runId: 'old-run',
+      messageId: 'answer',
+      checkpoint: checkpoint(),
+      state: 'completed',
+    })
+    const after = createRunArchive({ store, key })
+    await after.capture({ ...scope, messageId: 'answer', checkpoint: checkpoint(), state: 'completed' })
+    const listed = await after.list(scope.principalId, scope)
+    expect(listed.map(run => run.scope.runId)).toEqual(['run'])
+  })
+  it('fails the list when the key cannot be loaded instead of reporting no runs', async () => {
+    const store = createMemoryRunArchiveStore()
+    await createRunArchive({ store, key }).capture({
+      ...scope,
+      messageId: 'answer',
+      checkpoint: checkpoint(),
+      state: 'completed',
+    })
+    const locked = createRunArchive({ store, key: async () => Promise.reject(new Error('memory_key_missing')) })
+    await expect(locked.list(scope.principalId, scope)).rejects.toThrow('memory_key_missing')
+  })
   it('retains local evidence but excludes credentials and private reasoning from decrypted archives', async () => {
     const store = createMemoryRunArchiveStore()
     const value = checkpoint()

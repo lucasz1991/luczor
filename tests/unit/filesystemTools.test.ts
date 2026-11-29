@@ -13,7 +13,10 @@ vi.mock('@/services/projectWorkspace', () => ({
   resolveWorkspacePrincipalId: mocks.resolveWorkspacePrincipalId,
   getProjectWorkspace: mocks.getProjectWorkspace,
 }))
-vi.mock('@/services/repositoryGraph', () => ({
+vi.mock('@/services/repositoryGraph', async importOriginal => ({
+  // The real policy rule, shared with repository_* tools; only the stored policy is faked.
+  canShareRepositoryContext: (await importOriginal<typeof import('@/services/repositoryGraph')>())
+    .canShareRepositoryContext,
   getRepositoryExternalPolicy: mocks.getRepositoryExternalPolicy,
 }))
 vi.mock('@/services/executionGate', () => {
@@ -242,6 +245,23 @@ describe('project-bound filesystem tools', () => {
 
     await expect(tool('fs_read').execute({ path: 'README.md' }, CONTEXT)).rejects.toThrow('nicht an das externe Modell')
     expect(mocks.invoke).not.toHaveBeenCalled()
+  })
+
+  it("shares repository files with an external model under 'ask' only after a person approved the call", async () => {
+    mocks.getRepositoryExternalPolicy.mockResolvedValue('ask')
+    const external = { ...CONTEXT, inferenceTarget: 'external' as const }
+
+    // auto execution or Vollzugriff: no person approved this exact call
+    await expect(tool('fs_read').execute({ path: 'README.md' }, external)).rejects.toThrow(
+      'nicht an das externe Modell'
+    )
+    await expect(tool('fs_read').execute({ path: 'README.md' }, { ...external, humanApproved: false })).rejects.toThrow(
+      'nicht an das externe Modell'
+    )
+    expect(mocks.invoke).not.toHaveBeenCalled()
+
+    await tool('fs_read').execute({ path: 'README.md' }, { ...external, humanApproved: true })
+    expect(mocks.invoke).toHaveBeenCalledWith('project_fs_read', expect.anything())
   })
 
   it('routes bounded mutations and rejects attempts to mutate the workspace root', async () => {

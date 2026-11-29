@@ -214,7 +214,10 @@ describe('memory storage problems', () => {
 
     // Confirming again works; only that one write may move the damaged file aside.
     const preserved = aside('luczor.memory.json', 'corrupt')
-    await expect(memory.luczorMemory.startFreshAfterDamage()).resolves.toEqual({ kind: 'corrupt', preserved: [preserved] })
+    await expect(memory.luczorMemory.startFreshAfterDamage()).resolves.toEqual({
+      kind: 'corrupt',
+      preserved: [preserved],
+    })
     expect(native.files.aside.get(preserved)).toBe('torn')
     expect(memory.currentMemoryStorageProblem()).toBeNull()
     await remember(memory, 'Nach dem Neubeginn.')
@@ -239,7 +242,8 @@ describe('memory storage problems', () => {
     const staleBackup = native.files.backup
     native.control.backupStuck = true
     const announced = saved.length
-    await expect(memory.luczorMemory.forgetRecord(forgotten.id)).resolves.toBeUndefined()
+    // The forget succeeds (resolves true) although the stale backup could not be renewed yet.
+    await expect(memory.luczorMemory.forgetRecord(forgotten.id)).resolves.toBe(true)
     expect(native.writes.at(-1)).toEqual({ refreshBackup: true, preserveDamaged: false })
     expect(saved).toHaveLength(announced + 1)
     expect(native.files.backup).toBe(staleBackup)

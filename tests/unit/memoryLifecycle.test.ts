@@ -117,6 +117,46 @@ async function readState(
 
 const storedEnvelope = () => mocks.files.get('luczor.memory.json')?.get('state_v3_encrypted')
 
+describe('capture coverage', () => {
+  it('drops coverage of old messages unless excerpts of them still wait in the queue', async () => {
+    const day = 24 * 60 * 60_000
+    const coverage = (messageId: string, updatedAt: number, queuedRecordId?: string) => ({
+      principalId: PRINCIPAL,
+      projectId: PROJECT,
+      conversationId: 'c1',
+      messageId,
+      sourceLength: 10,
+      spans: queuedRecordId
+        ? [{ start: 0, end: 10, status: 'deferred' as const, reason: 'foreground_quota', recordId: queuedRecordId }]
+        : [],
+      updatedAt,
+    })
+    await seedState({
+      captureCoverage: [
+        coverage('old', Date.now() - 40 * day),
+        coverage('old-queued', Date.now() - 40 * day, 'queued-1'),
+        coverage('old-drained', Date.now() - 40 * day, 'already-drained'),
+        coverage('recent', Date.now() - day),
+      ],
+      captureQueue: [
+        stored(
+          { id: 'queued-1', content: 'Wartender Auszug.', status: 'candidate' },
+          { messageId: 'old-queued', conversationId: 'c1' }
+        ),
+      ],
+    })
+    await new LuczorMemoryService().remember({
+      content: 'Eine neue Erinnerung schreibt den Zustand.',
+      projectId: PROJECT,
+      writeIntent: 'explicit',
+      visibility: 'private',
+    })
+    const state = (await readState()) as { captureCoverage?: Array<{ messageId: string }> }
+    const kept = (state.captureCoverage ?? []).map(item => item.messageId).sort()
+    expect(kept).toEqual(['old-queued', 'recent'])
+  })
+})
+
 async function hashOf(text: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text.replace(/\s+/gu, ' ')))
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('')
@@ -449,7 +489,8 @@ describe('one-time migrations', () => {
           conversationId: 'chat-b',
           messageId: 'm-2',
           sourceLength: 40,
-          updatedAt: 1,
+          // recent: coverage of settled messages is dropped after 30 days
+          updatedAt: now - DAY,
           spans: [{ start: 0, end: 36, status: 'stored', recordId: 'copy-1' }],
         },
       ],

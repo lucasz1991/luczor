@@ -228,6 +228,7 @@ export async function buildLocalPromptContextDetails(
           source: record.source,
           confidence: record.confidence,
           writeIntent: record.writeIntent,
+          status: record.status,
         },
       })),
     ],

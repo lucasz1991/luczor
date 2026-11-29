@@ -71,7 +71,9 @@ export function progressExcerptCap(author: 'user' | 'assistant'): number {
 }
 
 export function memoryCanPrepareProjectContext(record: MemoryRecord): boolean {
-  return memoryReuse(record) !== 'conversation' && canReuseMemory(record, { allowProjectHints: true })
+  // A memory the user turned back into a suggestion feeds no prepared context until accepted again.
+  const demotedByUser = record.status === 'candidate' && record.provenance?.demoted_by === 'user'
+  return !demotedByUser && memoryReuse(record) !== 'conversation' && canReuseMemory(record, { allowProjectHints: true })
 }
 
 export type CaptureSpan = {

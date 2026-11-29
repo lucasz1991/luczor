@@ -382,7 +382,14 @@ struct Preserved {
 /// Rename a damaged main file aside, or copy it when the rename is refused.
 /// It is never deleted and never overwrites an earlier preserved file.
 fn preserve_damaged(files: &MemoryStateFiles, now_seconds: u64) -> Result<Preserved, String> {
-    let free_name = || free_aside_name(&files.directory, MEMORY_STATE_FILE, CORRUPT_LABEL, now_seconds);
+    let free_name = || {
+        free_aside_name(
+            &files.directory,
+            MEMORY_STATE_FILE,
+            CORRUPT_LABEL,
+            now_seconds,
+        )
+    };
     // A rename that keeps being refused (another program holds the file open)
     // must not cost every read the retry wait and another full copy: once a
     // copy with the same bytes exists, the rename is tried once without waiting.
@@ -489,8 +496,9 @@ fn set_aside_unreadable(
         FileState::Valid(content) => Some(content),
         FileState::Missing | FileState::EmptyObject | FileState::Damaged => read_backup(files)?,
     };
-    let unchanged = current
-        .is_some_and(|content| sha256_hex(content.as_bytes()).eq_ignore_ascii_case(expected_sha256.trim()));
+    let unchanged = current.is_some_and(|content| {
+        sha256_hex(content.as_bytes()).eq_ignore_ascii_case(expected_sha256.trim())
+    });
     if !unchanged {
         return Err(MEMORY_STATE_CHANGED.into());
     }
@@ -1086,7 +1094,10 @@ mod tests {
         fs::write(&files.main, &large).expect("seed large main");
         let result = read_state(&files, NOW_SECONDS).expect("read");
         assert_eq!(result.status, MemoryStateStatus::Ok);
-        assert_eq!(result.content.map(|content| content.len()), Some(large.len()));
+        assert_eq!(
+            result.content.map(|content| content.len()),
+            Some(large.len())
+        );
     }
 
     #[test]
@@ -1178,8 +1189,7 @@ mod tests {
         fs::create_dir(&files.backup_temp).expect("block backup temp");
 
         let later = SystemTime::now() + BACKUP_MAX_AGE + Duration::from_secs(60);
-        let routine =
-            write_state(&files, NEWER_STATE, false, false, later).expect("routine write");
+        let routine = write_state(&files, NEWER_STATE, false, false, later).expect("routine write");
         assert!(!routine.backup_stale);
         assert_eq!(read(&files.main), NEWER_STATE);
         assert_eq!(
@@ -1188,8 +1198,8 @@ mod tests {
             "routine failure keeps the generation"
         );
 
-        let deletion =
-            write_state(&files, NEWER_STATE, true, false, SystemTime::now()).expect("deletion write");
+        let deletion = write_state(&files, NEWER_STATE, true, false, SystemTime::now())
+            .expect("deletion write");
         assert!(!deletion.backup_stale);
         assert_eq!(read(&files.main), NEWER_STATE);
         assert!(
@@ -1208,8 +1218,8 @@ mod tests {
         fs::create_dir(&files.backup).expect("undeletable backup");
         fs::create_dir(&files.backup_temp).expect("block backup temp");
 
-        let deletion =
-            write_state(&files, NEWER_STATE, true, false, SystemTime::now()).expect("deletion write");
+        let deletion = write_state(&files, NEWER_STATE, true, false, SystemTime::now())
+            .expect("deletion write");
         assert_eq!(
             deletion,
             MemoryStateWrite {
@@ -1304,11 +1314,17 @@ mod tests {
         let files = temp.files();
         fs::write(&files.main, STATE).expect("seed main");
         fs::write(&files.backup, NEWER_STATE).expect("seed backup");
-        let unreadable = |suffix: &str| format!("{MEMORY_STATE_FILE}{suffix}.unreadable-{NOW_SECONDS}");
+        let unreadable =
+            |suffix: &str| format!("{MEMORY_STATE_FILE}{suffix}.unreadable-{NOW_SECONDS}");
 
         // The backup is not what a read returns while the main file is intact.
         assert_eq!(
-            set_aside_unreadable(&files, &sha256_hex(NEWER_STATE.as_bytes()), true, NOW_SECONDS),
+            set_aside_unreadable(
+                &files,
+                &sha256_hex(NEWER_STATE.as_bytes()),
+                true,
+                NOW_SECONDS
+            ),
             Err(MEMORY_STATE_CHANGED.into())
         );
         assert_eq!(read(&files.main), STATE);
@@ -1325,7 +1341,12 @@ mod tests {
 
         // Starting over sets the backup aside as well; nothing is deleted.
         assert_eq!(
-            set_aside_unreadable(&files, &sha256_hex(NEWER_STATE.as_bytes()), true, NOW_SECONDS),
+            set_aside_unreadable(
+                &files,
+                &sha256_hex(NEWER_STATE.as_bytes()),
+                true,
+                NOW_SECONDS
+            ),
             Ok(vec![unreadable(".bak")])
         );
         assert_eq!(read(&temp.0.join(unreadable(".bak"))), NEWER_STATE);
@@ -1364,7 +1385,13 @@ mod tests {
         let name = |suffix: &str| format!("luczor.example.json.key-lost-{NOW_SECONDS}{suffix}");
         fs::write(temp.0.join(name("")), "earlier").expect("seed earlier copy");
         assert_eq!(
-            write_aside_copy(&temp.0, "luczor.example.json", KEY_LOST_LABEL, NOW_SECONDS, b"copy"),
+            write_aside_copy(
+                &temp.0,
+                "luczor.example.json",
+                KEY_LOST_LABEL,
+                NOW_SECONDS,
+                b"copy"
+            ),
             Ok(name("-1"))
         );
         assert_eq!(read(&temp.0.join(name(""))), "earlier");

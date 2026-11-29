@@ -24,10 +24,11 @@ const CONTEXT = { projectId: 'project-1' }
 // The real write planner, loaded once outside every test's own time budget: transforming the real
 // luczorMemory graph takes seconds while the complete suite transforms many dependencies concurrently.
 let planMemoryWrite: (typeof import('@/services/memory/luczorMemory'))['planMemoryWrite']
+let containsSensitiveMemoryData: (typeof import('@/services/memory/luczorMemory'))['containsSensitiveMemoryData']
 beforeAll(async () => {
-  ;({ planMemoryWrite } = await vi.importActual<typeof import('@/services/memory/luczorMemory')>(
-    '@/services/memory/luczorMemory'
-  ))
+  ;({ planMemoryWrite, containsSensitiveMemoryData } = await vi.importActual<
+    typeof import('@/services/memory/luczorMemory')
+  >('@/services/memory/luczorMemory'))
 }, 30_000)
 
 function memory(overrides: Partial<MemoryRecord> = {}): MemoryRecord {
@@ -375,7 +376,7 @@ describe('provider-safe explicit memory recall tool', () => {
         confidence: 0.35,
         visibility: 'private',
         retention: 'durable',
-        provenance: expect.objectContaining({ storage_authorization: 'awaiting_review' }),
+        provenance: expect.objectContaining({ storage_basis: 'awaiting_review' }),
       })
     )
     expect(result).toMatchObject({ status: 'candidate', message: REMEMBER_CANDIDATE_NOTE })
@@ -413,7 +414,7 @@ describe('provider-safe explicit memory recall tool', () => {
         source: 'assistant',
         sessionId: 'chat-1',
         sourceRef: 'run-1',
-        provenance: { generated_locally: true, storage_authorization: 'user_approval' },
+        provenance: { generated_locally: true, storage_basis: 'user_approval' },
         origin: { role: 'assistant', conversationId: 'chat-1', runId: 'run-1', messageId: 'user-message-1' },
       })
     )
@@ -474,5 +475,10 @@ describe('provider-safe explicit memory recall tool', () => {
     const [unapproved, approved] = mocks.remember.mock.calls.map(([input]) => planMemoryWrite(input))
     expect(unapproved).toMatchObject({ status: 'candidate', visibility: 'private', retention: 'durable' })
     expect(approved).toMatchObject({ status: 'active', visibility: 'private', retention: 'durable', localOnly: true })
+    // The store scans provenance keys for secret terms; a key like "storage_authorization" made every
+    // memory_remember write secret and session-only, so the note was never kept.
+    for (const [input] of mocks.remember.mock.calls) {
+      expect(containsSensitiveMemoryData({ content: input.content, provenance: input.provenance })).toBe(false)
+    }
   })
 })

@@ -116,7 +116,8 @@ export function createNativeMemoryStore(options: { seed?: string; now?: number }
   }
 
   function setAside(args: Record<string, unknown>) {
-    const current = inspect(files.main) === 'valid' ? files.main : inspect(files.backup) === 'valid' ? files.backup : undefined
+    const current =
+      inspect(files.main) === 'valid' ? files.main : inspect(files.backup) === 'valid' ? files.backup : undefined
     const digest = current === undefined ? '' : createHash('sha256').update(current, 'utf8').digest('hex')
     if (!digest || digest !== String(args.expectedSha256).toLowerCase()) throw 'memory_state_changed'
     const names: string[] = []

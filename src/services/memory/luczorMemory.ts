@@ -96,6 +96,9 @@ const CHAT_CAPTURE_POLICY = 'chat-excerpts-v1'
 /** An unreviewed assistant excerpt expires; accepting it clears the expiry. */
 const ASSISTANT_CANDIDATE_TTL_MS = 14 * DAY_MS
 const MAX_REJECTED_CAPTURES = 1_000
+/** Coverage only matters while a message can still be captured or has queued excerpts. */
+const CAPTURE_COVERAGE_TTL_MS = 30 * DAY_MS
+const MAX_CAPTURE_COVERAGE = 2_000
 const REJECTED_CAPTURE_TTL_MS = 365 * DAY_MS
 const MAX_EVIDENCE_SOURCES = 32
 const MIGRATION_CAPTURE_CLEANUP = 'capture-cleanup-v1'
@@ -976,7 +979,11 @@ class OfflineMemoryStore {
     throw new Error('memory_state_undecryptable')
   }
 
-  private async save(state: MemoryState, maintenance = false, preserveDamaged = false): Promise<MemoryStateWriteResult> {
+  private async save(
+    state: MemoryState,
+    maintenance = false,
+    preserveDamaged = false
+  ): Promise<MemoryStateWriteResult> {
     const refreshBackup = this.backupRefreshPending
     const result = await this.write(normalizeState(state), { maintenance, refreshBackup, preserveDamaged })
     // The erasure intent ends only with a write that actually replaced or removed the backup.
@@ -1047,7 +1054,12 @@ class OfflineMemoryStore {
       const file = await readMemoryStateFile()
       const envelope = file.content ? encryptedStateEnvelope(file.content) : undefined
       const key = await this.key()
-      const decrypts = envelope ? await decryptMemoryState(envelope, key).then(() => true, () => false) : false
+      const decrypts = envelope
+        ? await decryptMemoryState(envelope, key).then(
+            () => true,
+            () => false
+          )
+        : false
       if (!file.content || !envelope || decrypts) {
         await this.load().catch(() => undefined)
         throw new Error('memory_state_changed')
@@ -3683,7 +3695,8 @@ export class LuczorMemoryService {
   }
 
   /** Erases one record in its own scope, whatever its status (active, candidate or superseded). */
-  async forgetRecord(recordId: string): Promise<void> {
+  /** Resolves false when nothing was found to erase (already gone, or another account). */
+  async forgetRecord(recordId: string): Promise<boolean> {
     const forgotten = await trackMemoryActivity('write', async () => {
       const snapshot = await this.operationSnapshot()
       const principalId = snapshot.principalId
@@ -3699,6 +3712,7 @@ export class LuczorMemoryService {
       return removed
     })
     if (forgotten) this.announceUserErasure([recordId])
+    return forgotten
   }
 
   /**
@@ -4322,10 +4336,24 @@ function normalizeState(state: MemoryState): MemoryState {
     .sort((left, right) => left.at - right.at)
     .slice(-MAX_REJECTED_CAPTURES)
 
+  // Coverage guards against capturing a message twice and remaps queued spans. Entries of old
+  // messages without queued excerpts are dead weight that grew the encrypted file without bound.
+  // Deferred spans point at their queued excerpt by id; draining updates them the same way.
+  const queuedIds = new Set((state.captureQueue ?? []).map(record => record.id))
+  const captureCoverage = (state.captureCoverage ?? [])
+    .filter(
+      item =>
+        !!item &&
+        ((Number.isFinite(item.updatedAt) && item.updatedAt > now - CAPTURE_COVERAGE_TTL_MS) ||
+          (Array.isArray(item.spans) && item.spans.some(span => !!span?.recordId && queuedIds.has(span.recordId))))
+    )
+    .sort((left, right) => (left.updatedAt || 0) - (right.updatedAt || 0))
+    .slice(-MAX_CAPTURE_COVERAGE)
+
   const normalized: MemoryState = {
     version: 2,
     maintenance: state.maintenance ?? {},
-    captureCoverage: state.captureCoverage ?? [],
+    captureCoverage,
     captureQueue: state.captureQueue ?? [],
     synchronization: state.synchronization ?? [],
     rejectedCaptures,

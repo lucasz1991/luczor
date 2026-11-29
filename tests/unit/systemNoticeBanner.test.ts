@@ -158,8 +158,8 @@ describe('SystemNoticeBanner', () => {
   it.each([
     [{ kind: 'restored', preserved: 'luczor.memory.json.corrupt-1' }, 'aus der letzten Sicherung', ['Verstanden']],
     [{ kind: 'corrupt' }, 'keine lesbare Sicherung', ['Neu beginnen']],
-    [{ kind: 'undecryptable' }, 'nicht entschlüsseln, auch nicht aus der Sicherung', ['Neu beginnen', 'Verstanden']],
-    [{ kind: 'key_missing' }, 'luczor_memory_encryption_key_v1', ['Neu beginnen', 'Verstanden']],
+    [{ kind: 'undecryptable' }, 'nicht entschlüsseln, auch nicht aus der Sicherung', ['Neu beginnen']],
+    [{ kind: 'key_missing' }, 'luczor_memory_encryption_key_v1', ['Neu beginnen']],
     [{ kind: 'too_large' }, 'offene Vorschläge verwirfst', ['Verstanden']],
     [{ kind: 'too_large', unreadable: true }, 'zu groß, um sie zu laden', ['Verstanden']],
   ] as const)('explains %j and offers %#', (problem, phrase, actions) => {
@@ -211,7 +211,8 @@ describe('SystemNoticeBanner', () => {
     await click(root, 'Neu beginnen')
     expect(text(root)).toContain('Die Datei und ihre Sicherung werden umbenannt')
     await click(root, 'Abbrechen')
-    expect(labels(root)).toEqual(['Neu beginnen', 'Verstanden'])
+    // the only way out stays visible: no "Verstanden" that would hide it
+    expect(labels(root)).toEqual(['Neu beginnen'])
     expect(services.startFreshAfterDamage).not.toHaveBeenCalled()
 
     services.startFreshAfterDamage.mockResolvedValue({
@@ -258,11 +259,13 @@ describe('SystemNoticeBanner', () => {
   })
 
   it('hides a dismissed notice and follows problem changes', async () => {
-    const root = mount({ kind: 'undecryptable' })
+    const root = mount({ kind: 'restored', preserved: 'luczor.memory.json.corrupt-1' })
     await click(root, 'Verstanden')
-    expect(section(root, 'undecryptable')).toBeUndefined()
+    expect(section(root, 'restored')).toBeUndefined()
     await announce({ kind: 'key_missing' })
     expect(section(root, 'key_missing')).toBeDefined()
+    // memory that cannot be read cannot be dismissed: "Neu beginnen" must stay reachable
+    expect(labels(root)).not.toContain('Verstanden')
     await announce(null)
     expect(section(root, 'key_missing')).toBeUndefined()
   })

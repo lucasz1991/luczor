@@ -332,19 +332,21 @@ export async function runWorkflowAgentFlow(
       }
       exportRequired = true
     } else {
-      const calls = new Map<string, { name: string; args: Record<string, unknown> }>()
+      const calls = new Map<string, { name: string; args: Record<string, unknown>; notice?: string }>()
       const toolSession: AgentToolSession = {
         queue: call => {
           assert()
-          calls.set(call.id, { name: call.name, args: call.args })
+          calls.set(call.id, { name: call.name, args: call.args, notice: call.notice })
         },
         update: () => assert(),
         approve: async id => {
           await current()
           const call = calls.get(id)
           if (!call) return false
+          // The same data notice as the chat cards: who receives the result, or that it is stored.
+          const notice = call.notice ? `${call.notice}\n\n` : ''
           const decision = await deps.confirm(
-            `Workflow-Agent: ${call.name}\n\n${JSON.stringify(call.args, null, 2)}\n\nDiese Aktion einmal ausführen?`,
+            `Workflow-Agent: ${call.name}\n\n${JSON.stringify(call.args, null, 2)}\n\n${notice}Diese Aktion einmal ausführen?`,
             'Luczor – Workflow-Agent'
           )
           await current()

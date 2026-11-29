@@ -131,7 +131,10 @@ describe('memory state file IPC', () => {
     })
     native.invoke.mockResolvedValueOnce([])
     await setMemoryStateAside(STATE, { includeBackup: false })
-    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_set_aside', expect.objectContaining({ includeBackup: false }))
+    expect(native.invoke).toHaveBeenLastCalledWith(
+      'memory_state_set_aside',
+      expect.objectContaining({ includeBackup: false })
+    )
     native.invoke.mockRejectedValueOnce('memory_state_changed')
     await expect(setMemoryStateAside(STATE, { includeBackup: true })).rejects.toBe('memory_state_changed')
     native.invoke.mockResolvedValueOnce([42])

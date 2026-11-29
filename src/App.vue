@@ -2494,6 +2494,9 @@ const resetContextSnapshots = () => {
   contextPreview.value = null
   contextPreviewBusy.value = false
   contextPreviewError.value = ''
+  // A failed account change never announces 'changed'; rebuild the preview after a grace period.
+  // A successful change replaces this timer through refreshContextAfterIdentity.
+  if (showContext.value) contextPreviewTimer = setTimeout(() => void refreshContextPreview(), 3_000)
 }
 const refreshContextAfterIdentity = () => {
   clearTimeout(contextPreviewTimer)
@@ -2855,11 +2858,11 @@ async function executeChatTurn(
   // Set once the success path stored the run's own final classification; a later error keeps it.
   let turnSettled = false
 
-  const retainMemoryCheckpoint = (content: string, final = false, segmentId?: string) => {
-    if (!checkpointMemoryPrincipal || !content.trim()) return
+  const retainMemoryCheckpoint = (content: string, final = false, segmentId?: string): Promise<unknown> => {
+    if (!checkpointMemoryPrincipal || !content.trim()) return Promise.resolve()
     // Only source-safe public prose reaches this callback. Local/private tool
     // evidence can contain transient data; paraphrasing must not remove that protection.
-    void captureAutomaticChatMemory(
+    return captureAutomaticChatMemory(
       {
         projectId: pid,
         conversationId,
@@ -3293,7 +3296,7 @@ async function executeChatTurn(
         if (!entry) return
         latestPublicCheckpoint = round.serverSpeechAllowed ? entry.content : ''
         latestPublicCheckpointSegment = round.serverSpeechAllowed ? entry.id : undefined
-        if (round.serverSpeechAllowed) retainMemoryCheckpoint(entry.content, false, entry.id)
+        if (round.serverSpeechAllowed) void retainMemoryCheckpoint(entry.content, false, entry.id)
         const current = mutations.getProjectMessages(pid).find(message => message.id === assistant.id)
         const previous = current?.meta.commentary ?? []
         if (previous.some(item => item.id === entry.id)) return
@@ -3534,7 +3537,10 @@ async function executeChatTurn(
     })
     throw e
   } finally {
-    retainMemoryCheckpoint(latestPublicCheckpoint, true, latestPublicCheckpointSegment)
+    const finalCapture = retainMemoryCheckpoint(latestPublicCheckpoint, true, latestPublicCheckpointSegment)
+    // A stopped or failed turn ends without the exchange capture; suggestions from its commentary
+    // rounds must still reach the review list and its count.
+    if (!turnSettled) void finalCapture.then(() => refreshMemoryCandidates())
     if (isVisible()) stopSfx('loading')
     const next = { ...thinkingBudgets.value }
     delete next[assistant.id]

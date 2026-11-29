@@ -187,7 +187,11 @@ async function bindingCrypto(): Promise<BindingCrypto> {
       globalThis.crypto.subtle.importKey('raw', credentialMaterial, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
     ])
     return { encryptionKey, credentialKey }
-  })()
+  })().catch((error: unknown) => {
+    // A missing or recreated OS key must not stick for the whole session.
+    bindingCryptoPromise = null
+    throw error
+  })
   return bindingCryptoPromise
 }
 

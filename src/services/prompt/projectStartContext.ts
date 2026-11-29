@@ -64,6 +64,7 @@ function memoryFragment(record: MemoryRecord, index: number): PromptFragment {
       source: record.source,
       confidence: record.confidence,
       writeIntent: record.writeIntent,
+      status: record.status,
     },
   }
 }

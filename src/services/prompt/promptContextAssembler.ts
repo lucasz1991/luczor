@@ -21,6 +21,8 @@ export type PromptFragmentProvenance = {
   source?: string
   confidence?: number
   writeIntent?: string
+  /** Local inspector only: never copied by sanitizeProvenance, so it never reaches provider text. */
+  status?: string
 }
 
 export type PromptFragment = {
