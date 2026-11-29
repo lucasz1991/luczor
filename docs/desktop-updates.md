@@ -6,7 +6,7 @@ only uploaded is a **draft** and invisible to every client.
 
 ```
 GitHub Actions "Desktop release (draft)"
-  └─ builds and signs Windows NSIS, Linux DEB, macOS universal app
+  └─ builds and signs Windows NSIS, Linux DEB, macOS app for Apple Silicon
   └─ uploads them as a draft (API key with ability desktop.releases.write)
 Admin area → Desktop-Versionen
   └─ "Freigeben" with mode "Anbieten" or "Automatisch"   ← only this makes it visible
@@ -87,6 +87,8 @@ the version (the app only accepts higher versions). Ship a fix as a new version.
 
 ## Known limits
 
+- macOS is built for Apple Silicon only. Intel Macs are never offered an update
+  until an `x86_64-apple-darwin` job (platform `darwin-x86_64-app`) is added.
 - macOS builds are not signed with an Apple Developer ID and not notarized.
   First installs need the usual Gatekeeper confirmation; in-place updates were
   not yet tested on a Mac.

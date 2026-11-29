@@ -178,7 +178,8 @@ with older distributions. Fedora development is supported by the setup script;
 RPM/AppImage distribution is not included in this workflow.
 
 On macOS 13.3 or later, open the DMG and move Luczor to Applications. The workflow
-builds a universal app for Intel and Apple Silicon. macOS supplies the WebView;
+builds an Apple Silicon app (a universal build is not possible because the app
+bundles the build host's Node runtime). macOS supplies the WebView;
 microphone, screen recording and accessibility permissions must be granted by
 the user in macOS when using those features. These permissions cannot be bundled.
 

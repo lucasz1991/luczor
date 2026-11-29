@@ -36,7 +36,8 @@ env:
 jobs:
   build:
     strategy:
-      fail-fast: true
+      # Report every platform's result; the draft is uploaded only when all succeed.
+      fail-fast: false
       matrix:
         include:
           # Whisper's pinned CMake 3.31 knows Visual Studio 2019/2022 only;
@@ -51,9 +52,12 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bundle: deb
             pattern: bundle/deb/*.deb
+          # Per architecture: the app ships the build host's Node runtime (repository LSP),
+          # so a universal bundle cannot be built. Intel Macs get no update until an
+          # x86_64 job is added; they are never offered an Apple Silicon bundle.
           - os: macos-latest
-            platform: darwin-universal-app
-            target: universal-apple-darwin
+            platform: darwin-aarch64-app
+            target: aarch64-apple-darwin
             bundle: app
             pattern: bundle/macos/*.app.tar.gz
     runs-on: ${{ matrix.os }}
@@ -89,9 +93,9 @@ jobs:
             cmake clang libclang-dev libgbm-dev libxdo-dev libwayland-dev libegl1-mesa-dev libxcb1-dev \
             gstreamer1.0-tools
       - uses: dtolnay/rust-toolchain@stable
-      - name: Apple Silicon and Intel targets
+      - name: Apple Silicon target
         if: runner.os == 'macOS'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target

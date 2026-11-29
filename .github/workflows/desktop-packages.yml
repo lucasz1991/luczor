@@ -15,8 +15,9 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundle: deb
+          # Per architecture: the bundled repository LSP uses the host's Node runtime.
           - os: macos-latest
-            target: universal-apple-darwin
+            target: aarch64-apple-darwin
             bundle: app,dmg
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -43,9 +44,9 @@ jobs:
             cmake clang libclang-dev libgbm-dev libxdo-dev libwayland-dev libegl1-mesa-dev libxcb1-dev \
             gstreamer1.0-tools
       - uses: dtolnay/rust-toolchain@stable
-      - name: Apple Silicon and Intel targets
+      - name: Apple Silicon target
         if: runner.os == 'macOS'
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target

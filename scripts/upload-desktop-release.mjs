@@ -16,7 +16,7 @@ import { open, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const PLATFORMS = ['windows-x86_64-nsis', 'linux-x86_64-deb', 'darwin-universal-app']
+export const PLATFORMS = ['windows-x86_64-nsis', 'linux-x86_64-deb', 'darwin-aarch64-app', 'darwin-x86_64-app']
 export const CHUNK_BYTES = 4 * 1024 * 1024
 const DEFAULT_API = 'https://luczor.follow-flow.de'
 
