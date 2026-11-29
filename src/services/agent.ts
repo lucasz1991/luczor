@@ -79,9 +79,10 @@ import type { HybridRoutingSettings } from '@/services/inference/hybridRouter'
 import type { InferenceCapability } from '@/services/inference/capabilities'
 import { LocalInferenceError } from '@/services/inference/localModelManager'
 import { unexpectedInferenceInterruption } from '@/services/inference/interruption'
-import type { InferenceGateway, LuczorMode, ToolChoice, WireMessage } from '@/services/inference/types'
+import type { InferenceGateway, InferenceTarget, LuczorMode, ToolChoice, WireMessage } from '@/services/inference/types'
 import { getTool, toOpenAITools, type ToolCategory } from '@/services/tools/registry'
 import type { ToolDataHandling, ToolDef } from '@/services/tools/types'
+import { LOCAL_RESULT_WITHHELD_MESSAGE, withholdsResultFromExternalModel } from '@/services/tools/externalEgress'
 import { awaitApproval } from '@/services/approvals'
 import { canAutoExecuteTool, loadExecutionPolicy } from '@/services/executionPolicy'
 import { mutations } from '@/state/store'
@@ -116,9 +117,13 @@ export type AgentToolSession = {
     args: Record<string, unknown>
     requiresApproval: boolean
     status: ToolCallStatus
+    /** Gateway of the proposing run; a target other than local llama.cpp receives the tool results. */
+    inferenceTarget?: InferenceTarget
   }) => void
   update: (id: string, status: ToolCallStatus) => void
   approve: (id: string, signal?: AbortSignal) => Promise<boolean>
+  /** True only when `approve` asks a person for each call. Automatic approvers leave it unset. */
+  humanApproval?: boolean
 }
 
 /** Truncate a value for the server event payload (avoid huge uploads). */
@@ -155,6 +160,8 @@ export type RunAgentOptions = {
   execution?: ExecutionTicket
   conversationId?: string
   runId?: string
+  /** The user message that started this run: host-owned provenance for tools, never model input. */
+  triggerMessageId?: string
   thinkingTier?: import('./inference/thinking').ThinkingTier
   thinkingConfig?: import('./inference/thinking').ThinkingConfig
   onBudget?: (progress: import('./inference/thinking').ThinkingBudgetProgress | null) => void
@@ -577,6 +584,11 @@ function outcomeMessage(toolCallId: string, toolName: string, outcome: Outcome):
     // the current tool evidence or discard fields before the next model call.
     content: JSON.stringify(completeOutcome),
   }
+}
+
+/** What an external model receives instead of a device-local tool result. */
+function withheldOutcome(): Outcome {
+  return { ok: false, error: LOCAL_RESULT_WITHHELD_MESSAGE, output: { code: 'local_result_withheld' } }
 }
 
 function redactedOutcome(outcome: Outcome): Outcome {
@@ -1028,6 +1040,12 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
   }
   let nextToolChoice: ToolChoice = resolvedRoute.externalOneShot ? 'none' : (requestedToolChoice ?? 'auto')
   const inferenceGateway = resolvedRoute.gateway
+  // The gateway is fixed for this run. Tools see the model that receives their results, so their own
+  // egress guards apply in a Claude-led turn; only the local llama.cpp gateway is local.
+  const externalModel = inferenceGateway.target !== 'local_llama_cpp'
+  /** The part of a tool's own outcome the model of this run may see; a local model sees all of it. */
+  const modelOutcome = (tool: ToolDef, outcome: Outcome): Outcome =>
+    externalModel && withholdsResultFromExternalModel(tool) ? withheldOutcome() : outcome
   if (focused) messages.splice(0, messages.length, ...cleanLocalHistory(messages))
   if (opts.workspaceScope && inferenceGateway.target !== 'local_llama_cpp') {
     throw new Error('Der Workspace-Modus verwendet ausschließlich das lokale Modell.')
@@ -2046,6 +2064,8 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
         requiresApproval,
         dataHandling,
         status: initialStatus,
+        // Lets the approval card name the model that receives the result (a Claude-led turn).
+        inferenceTarget: inferenceGateway.target,
       }
       if (opts.toolSession) opts.toolSession.queue(queuedCall)
       else mutations.queueToolCall(projectId, queuedCall)
@@ -2480,10 +2500,12 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
           ok: true,
           output: { alreadyCompleted: true, previousResult: previousMutation.output },
         }
+        // The replay carries the earlier tool output and stays behind the same egress guard.
+        const visibleOutcome = modelOutcome(tool, outcome)
         toolSuccesses++
-        toolOutcomes.push({ name: call.name, outcome })
+        toolOutcomes.push({ name: call.name, outcome: visibleOutcome })
         recordOutcome(projectId, call.id, call.name, 'executed', outcome, dataHandling, res.requestId)
-        messages.push(outcomeMessage(call.id, call.name, outcome))
+        messages.push(outcomeMessage(call.id, call.name, visibleOutcome))
         await emitCheckpoint(safeProgressCheckpoint())
         continue
       }
@@ -2498,9 +2520,13 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
         risk: tool.risk,
         scope: tool.scope,
         effects: tool.effects,
+        autoExecute: tool.autoExecute,
       })
       const researchGranted =
         additionalTools.get(call.name) === tool && opts.toolApprovalGrant?.(tool, call.arguments, execution) === true
+      // Only a person deciding on exactly this call counts; auto execution, full access and a
+      // research grant do not, and neither does a tool session that approves automatically.
+      let humanApproved = false
       if (requiresApproval && approvalMode !== 'unrestricted' && !autoExecute && !researchGranted) {
         updateToolStatus(call.id, 'proposed')
         await opts.onRunWaiting?.('approval')
@@ -2532,6 +2558,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
           await emitCheckpoint(safeProgressCheckpoint())
           continue
         }
+        humanApproved = !opts.toolSession || opts.toolSession.humanApproval === true
       }
 
       // A switch back to observe while an approval dialog was open must stop
@@ -2662,11 +2689,14 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
               projectId,
               signal,
               execution,
-              inferenceTarget: 'local',
+              inferenceTarget: externalModel ? 'external' : 'local',
               workspaceScope: opts.workspaceScope,
               workflowScope: opts.workflowScope,
               researchScope: opts.researchScope,
               toolSessionId: opts.runId,
+              conversationId: execution.scope?.conversationId ?? opts.conversationId,
+              triggerMessageId: opts.triggerMessageId,
+              humanApproved,
             })
             await toolUsage.record(call.id, call.name, normalizeToolOutcome(result).ok, performance.now() - invokedAt)
             await receipt?.finish(normalizeToolOutcome(result).ok)
@@ -2873,7 +2903,9 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
         if (outcome.ok && reusableMutation) completedMutations.set(completionKey, outcome)
         if (outcome.ok) toolSuccesses++
         else toolFailures++
-        toolOutcomes.push({ name: call.name, outcome })
+        // The local record keeps the full outcome; the model (and a fallback answer) see what may leave.
+        const visibleOutcome = modelOutcome(tool, outcome)
+        toolOutcomes.push({ name: call.name, outcome: visibleOutcome })
         recordOutcome(
           projectId,
           call.id,
@@ -2884,7 +2916,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
           res.requestId,
           performance.now() - toolStarted
         )
-        messages.push(outcomeMessage(call.id, call.name, outcome))
+        messages.push(outcomeMessage(call.id, call.name, visibleOutcome))
       } catch (e: any) {
         if (e instanceof ChatEffectJournalError || e instanceof ToolExecutionAuthorityError) throw e
         if (execution.signal.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -2892,8 +2924,10 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
           ? browserFailureOutcome(e)
           : { ok: false, error: e?.message ?? String(e) }
         const outcome = toolRecovery.record(call.name, executionArguments, failure)
+        // A tool's own error text can quote device-local data as well.
+        const visibleOutcome = modelOutcome(tool, outcome)
         toolFailures++
-        toolOutcomes.push({ name: call.name, outcome })
+        toolOutcomes.push({ name: call.name, outcome: visibleOutcome })
         recordOutcome(
           projectId,
           call.id,
@@ -2904,7 +2938,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
           res.requestId,
           performance.now() - toolStarted
         )
-        messages.push(outcomeMessage(call.id, call.name, outcome))
+        messages.push(outcomeMessage(call.id, call.name, visibleOutcome))
       }
       await emitCheckpoint(safeProgressCheckpoint())
       if (signal.aborted) {

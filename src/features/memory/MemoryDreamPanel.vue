@@ -145,6 +145,9 @@ const FAILURES: Record<string, string> = {
     'Das lokale Modell meldete während der Antwort zu lange keinen weiteren Fortschritt. Runtime-Diagnose prüfen.',
   runtime_total_timeout:
     'Der lokale Modellschritt hat sein Gesamtzeitlimit erreicht. Es wurde kein Ergebnis übernommen.',
+  // `idle_scope_mismatch` is a wait and keeps its label from IDLE_WAIT_LABELS above.
+  runtime_start_failed:
+    'Lokales Modell konnte für die Pflege nicht übernommen werden (nicht geladen, belegt oder nicht mehr bereit). Modellstatus prüfen.',
 }
 function failureLabel(code: string | undefined): string {
   if (code?.startsWith('runtime_stream_failed:')) {

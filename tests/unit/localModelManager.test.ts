@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  IDLE_SCOPE_MISMATCH_NATIVE_ERROR,
   LocalInferenceError,
   LocalModelManager,
   type LocalReadinessEvidence,
@@ -209,6 +210,50 @@ describe('LocalModelManager runtime safety', () => {
     const manager = new LocalModelManager(transport, () => new Date('2026-08-30T12:30:00Z'))
     const idle = manager.gateway(model, readiness(model), catalogBinding, 'b'.repeat(64), true)
     await expect(idle.streamChatWithTools({ messages: [] })).rejects.toMatchObject({ code: 'runtime_stream_failed' })
+    expect(manager.getHealth(model)).toMatchObject({ state: 'degraded', consecutiveFailures: 1 })
+  })
+  it.each([
+    ['the exact native refusal', IDLE_SCOPE_MISMATCH_NATIVE_ERROR],
+    ['a recognized native code', new LocalInferenceError('Scope wait', 'idle_scope_mismatch', true, false)],
+  ])('treats an idle scope mismatch from %s as a wait without touching model health', async (_label, failure) => {
+    const model = await release()
+    const transport: LocalRuntimeTransport = {
+      stream: vi.fn().mockRejectedValue(failure),
+      cancel: vi.fn(),
+      stop: vi.fn(),
+    }
+    const manager = new LocalModelManager(transport, () => new Date('2026-08-30T12:30:00Z'))
+    const idle = manager.gateway(model, readiness(model), catalogBinding, 'b'.repeat(64), true)
+    for (let attempt = 0; attempt <= model.healthPolicy.maxConsecutiveFailures; attempt++) {
+      await expect(idle.streamChatWithTools({ messages: [] })).rejects.toMatchObject({
+        code: 'idle_scope_mismatch',
+        retryable: true,
+        partialOutput: false,
+      })
+    }
+    expect(manager.getHealth(model)).toMatchObject({ state: 'stopped', consecutiveFailures: 0 })
+    expect(manager.hasActiveWork()).toBe(false)
+    expect(transport.stop).not.toHaveBeenCalled()
+  })
+  it('never counts a refused idle claim against the chat model, but still counts a foreground start failure', async () => {
+    const model = await release()
+    const stream = vi
+      .fn()
+      .mockRejectedValue(new LocalInferenceError('Start failed', 'runtime_start_failed', false, false))
+    const transport: LocalRuntimeTransport = { stream, cancel: vi.fn(), stop: vi.fn() }
+    const manager = new LocalModelManager(transport, () => new Date('2026-08-30T12:30:00Z'))
+    const foreground = manager.gateway(model, readiness(model), catalogBinding, 'b'.repeat(64))
+    await expect(foreground.streamChatWithTools({ messages: [] })).rejects.toMatchObject({
+      code: 'runtime_start_failed',
+    })
+    expect(manager.getHealth(model)).toMatchObject({ state: 'degraded', consecutiveFailures: 1 })
+    const idle = manager.gateway(model, readiness(model), catalogBinding, 'b'.repeat(64), true)
+    for (let attempt = 0; attempt <= model.healthPolicy.maxConsecutiveFailures; attempt++) {
+      await expect(idle.streamChatWithTools({ messages: [] })).rejects.toMatchObject({ code: 'runtime_start_failed' })
+    }
+    stream.mockRejectedValue(IDLE_SCOPE_MISMATCH_NATIVE_ERROR)
+    await expect(idle.streamChatWithTools({ messages: [] })).rejects.toMatchObject({ code: 'idle_scope_mismatch' })
+    // The earlier foreground evidence stays as it was: idle work never pushes the model into cooldown.
     expect(manager.getHealth(model)).toMatchObject({ state: 'degraded', consecutiveFailures: 1 })
   })
   it('rejects a readiness renewal from a different resource configuration', async () => {

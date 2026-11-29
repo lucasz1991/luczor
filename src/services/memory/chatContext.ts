@@ -34,9 +34,12 @@ export type AutomaticChatCapture = {
 }
 
 const MAX_EXCERPT_CHARS = 900
-const MAX_EXCERPTS = 8
+/** Per-message cap of the capture path; the most useful excerpts are kept. */
+const MAX_USER_EXCERPTS = 6
+const MAX_ASSISTANT_EXCERPTS = 4
+/** Decision, requirement or outcome wording; assistant prose becomes a memory only with it. */
 const USEFUL_FACT =
-  /\b(entscheid\w*|beschlossen|bevorzug\w*|präferenz\w*|immer|niemals|muss|soll\w*|regel\w*|ziel\w*|anforderung\w*|fehler\w*|ursache\w*|behoben|implementiert|geprüft|getestet|test\w*|ergebnis\w*|offen|blockiert|verbleib\w*|konfiguration\w*|decision\w*|prefer\w*|always|never|must|require\w*|fixed|verified|result\w*|blocked|remaining)\b/iu
+  /\b(entscheid\w*|beschlossen|bevorzug\w*|präferenz\w*|immer|niemals|muss|soll\w*|regel\w*|ziel\w*|anforderung\w*|fehler\w*|ursache\w*|behoben|implementiert|geprüft|getestet|test\w*|ergebnis\w*|offen|blockiert|verbleib\w*|konfiguration\w*|gewählt|festgelegt|gesetzt|eingestellt|decision\w*|prefer\w*|always|never|must|require\w*|fixed|verified|result\w*|blocked|remaining|chosen|selected|set|configured)\b/iu
 const FILLER_WORDS = new Set('ja nein okay ok danke bitte gerne weiter weiterarbeiten fortsetzen fertig'.split(' '))
 const isFiller = (text: string) =>
   text
@@ -68,7 +71,12 @@ function paragraphs(prose: string): Array<{ text: string; start: number }> {
 }
 
 /** Verbatim excerpts retain source offsets; this is extraction, not a model-authored summary. */
-function usefulExcerpts(content: string, role: 'user' | 'assistant', excluded: CaptureSpan[] = []) {
+function usefulExcerpts(
+  content: string,
+  role: 'user' | 'assistant',
+  excluded: CaptureSpan[] = [],
+  phase: AutomaticChatCapture['phase'] = 'completed'
+) {
   const excerpts: Array<{ content: string; start: number; end: number; priority: number }> = []
   // Do not turn code blocks or tool dumps into durable conversational facts.
   const prose = content.replace(/```[^]*?(?:```|$)/gu, (block, offset: number) => {
@@ -88,8 +96,9 @@ function usefulExcerpts(content: string, role: 'user' | 'assistant', excluded: C
       continue
     }
     const priority = USEFUL_FACT.test(text) ? 2 : role === 'user' ? 1 : 0
-    // Assistant narration without a decision word or a concrete value is not a memory, however long.
-    if (priority === 0 && !structured) {
+    // Assistant prose without a decision or outcome word is not a memory, however long; a number
+    // or inline code alone is not enough. Commentary rounds keep only such paragraphs.
+    if (priority === 0 || (phase === 'progress' && priority < 2)) {
       excluded.push({
         start: paragraph.start,
         end: paragraph.start + paragraph.text.length,
@@ -107,12 +116,14 @@ function usefulExcerpts(content: string, role: 'user' | 'assistant', excluded: C
       const start = content.indexOf(excerpt, offset)
       offset = start < 0 ? offset + piece.length : start + excerpt.length
       if (start < 0) continue
-      if (excerpt.length < 24 && !structured) {
+      // A sentence split from a long assistant paragraph needs its own decision or outcome word.
+      if (
+        (excerpt.length < 24 && !structured) ||
+        (role === 'assistant' && pieces.length > 1 && !USEFUL_FACT.test(excerpt))
+      ) {
         excluded.push({ start, end: start + excerpt.length, status: 'excluded', reason: 'not_useful' })
         continue
       }
-      // An oversized atomic fact remains available in memory as deferred material;
-      // the context planner can fetch its exact source instead of silently cutting it.
       excerpts.push({ content: excerpt, start, end: start + excerpt.length, priority })
     }
   }
@@ -125,12 +136,12 @@ function usefulExcerpts(content: string, role: 'user' | 'assistant', excluded: C
   return [...unique.values()].sort((left, right) => right.priority - left.priority || left.start - right.start)
 }
 
-/** All automatic captures remain local, unconfirmed candidates, including durable ones. */
-export function planAutomaticChatCapture(
-  input: AutomaticChatCapture,
-  all = false,
-  excluded: CaptureSpan[] = []
-): RememberInput[] {
+/**
+ * All automatic captures remain local, unconfirmed candidates, including durable ones. At most six
+ * user or four assistant excerpts per message, most useful first; every dropped span is recorded in
+ * `excluded` so the capture coverage stays exact.
+ */
+export function planAutomaticChatCapture(input: AutomaticChatCapture, excluded: CaptureSpan[] = []): RememberInput[] {
   const { message } = input
   if (
     !input.projectId.trim() ||
@@ -142,15 +153,17 @@ export function planAutomaticChatCapture(
     containsSensitiveMemoryData(message.content)
   )
     return []
-  const excerpts = usefulExcerpts(message.content, message.role, excluded)
-  return (
-    all
-      ? excerpts
-      : excerpts
-          .filter(item => item.content.length <= MAX_EXCERPT_CHARS)
-          .slice(0, MAX_EXCERPTS)
-          .sort((left, right) => left.start - right.start)
-  ).map(excerpt => ({
+  const limit = message.role === 'user' ? MAX_USER_EXCERPTS : MAX_ASSISTANT_EXCERPTS
+  const selected: ReturnType<typeof usefulExcerpts> = []
+  for (const excerpt of usefulExcerpts(message.content, message.role, excluded, input.phase)) {
+    // Never cut a fact to fit: an oversized sentence stays in the transcript only.
+    if (excerpt.content.length > MAX_EXCERPT_CHARS)
+      excluded.push({ start: excerpt.start, end: excerpt.end, status: 'excluded', reason: 'too_long' })
+    else if (selected.length >= limit)
+      excluded.push({ start: excerpt.start, end: excerpt.end, status: 'excluded', reason: 'message_cap' })
+    else selected.push(excerpt)
+  }
+  return selected.map(excerpt => ({
     content: excerpt.content,
     scope: 'project',
     projectId: input.projectId,
@@ -198,7 +211,7 @@ export async function captureAutomaticChatMemory(
   if (input.message.ephemeral || (input.message.dataPolicy !== undefined && !canPersistData(input.message.dataPolicy)))
     return 0
   const excluded: CaptureSpan[] = []
-  const inputs = planAutomaticChatCapture(input, true, excluded)
+  const inputs = planAutomaticChatCapture(input, excluded)
   if (containsSensitiveMemoryData(input.message.content))
     excluded.push({ start: 0, end: input.message.content.length, status: 'excluded', reason: 'sensitive' })
   const descriptor: CaptureDescriptor = {

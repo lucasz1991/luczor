@@ -50,6 +50,47 @@ export const CONTEXT_TRUST_LABELS = {
   untrusted_data: 'Daten',
 } as const
 
+/** Age classes of recalled memories (`projectStartContext`, server context). */
+const CONTEXT_STALENESS_LABELS = new Map([
+  ['current', 'aktuell'],
+  ['aging', 'älter'],
+  ['stale', 'veraltet'],
+  ['unknown', 'Alter unbekannt'],
+])
+
+export function stalenessLabel(staleness: string): string {
+  return CONTEXT_STALENESS_LABELS.get(staleness) ?? staleness
+}
+
+const CONFIRMED_WRITE_INTENTS = new Set(['explicit', 'confirmed'])
+const CANDIDATE_WRITE_INTENTS = new Set(['automatic', 'inferred'])
+
+/** Id of the stored memory behind a fragment (recalled memory or unconfirmed chat hint). */
+export function memoryFragmentRecordId(fragment: PromptFragment): string | undefined {
+  const recordId = fragment.provenance?.recordId
+  if (!recordId) return undefined
+  return fragment.source === 'memory' || fragment.id.startsWith('session-memory-candidate:') ? recordId : undefined
+}
+
+/** A suggestion the user has not confirmed yet; recall marks it by its write intent. */
+export function isCandidateMemoryFragment(fragment: PromptFragment): boolean {
+  return (
+    !!memoryFragmentRecordId(fragment) &&
+    (fragment.id.startsWith('session-memory-candidate:') ||
+      CANDIDATE_WRITE_INTENTS.has(fragment.provenance?.writeIntent ?? ''))
+  )
+}
+
+/**
+ * Trust column of the inspector. Every memory reaches the model framed as data; a memory the user
+ * wrote or confirmed is still shown as such ("bestätigt") instead of the generic "Daten".
+ */
+export function fragmentTrustLabel(fragment: PromptFragment): string {
+  if (memoryFragmentRecordId(fragment) && CONFIRMED_WRITE_INTENTS.has(fragment.provenance?.writeIntent ?? ''))
+    return 'bestätigt'
+  return CONTEXT_TRUST_LABELS[fragment.trust]
+}
+
 export const CONTEXT_OMISSION_LABELS: Record<string, string> = {
   scope_mismatch: 'anderer Geltungsbereich',
   inactive: 'nicht mehr aktiv',
@@ -77,7 +118,9 @@ export function fragmentTitle(fragment: PromptFragment): string {
     'local-workspace-path': 'Lokaler Projektpfad',
   }
   if (known[fragment.id]) return known[fragment.id]!
-  if (fragment.id.startsWith('session-memory-candidate:')) return 'Unbestätigter Auszug dieses Chats'
+  // Excerpts of the current chat are already in its history; only the user's hints from the
+  // project's other chats are added.
+  if (fragment.id.startsWith('session-memory-candidate:')) return 'Unbestätigter Hinweis aus einem anderen Chat'
   // Locally an automatic capture is always still a candidate: the user's own unconfirmed statement.
   const unconfirmed = fragment.provenance?.writeIntent === 'automatic'
   if (fragment.id.startsWith('query-memory-'))

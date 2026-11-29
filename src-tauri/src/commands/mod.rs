@@ -27,6 +27,7 @@ pub mod install_state;
 pub mod lan_peer;
 pub mod local_model;
 pub mod local_tasks;
+pub mod memory_store;
 pub mod mini_chat;
 pub mod notifications;
 pub mod project_mirror;
@@ -233,6 +234,8 @@ mod tests {
             "codex_job_status",
             "codex_job_cancel",
             "memory_key_get_or_create",
+            "memory_state_read",
+            "memory_state_write",
             "local_graph_bind",
             "local_graph_index",
             "local_graph_status",

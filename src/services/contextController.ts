@@ -158,6 +158,8 @@ export async function buildLocalPromptContextDetails(
           .catch(() => []),
       ])
     : Promise.resolve([[], [], []] as [MemoryRecord[], MemoryRecord[], MemoryRecord[]])
+  // Unconfirmed excerpts of this conversation are already in its history; only the user's
+  // project hints from the project's other chats are added.
   const candidatesPromise =
     includeMemory && options.conversationId
       ? luczorMemory
@@ -168,6 +170,7 @@ export async function buildLocalPromptContextDetails(
             limit: 2,
             origin,
             expectedPrincipalId: memoryPrincipalId,
+            excludeCurrentConversation: true,
           })
           .catch(() => [])
       : Promise.resolve([])

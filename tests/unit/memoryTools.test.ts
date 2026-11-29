@@ -2,9 +2,20 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MemoryRecord } from '@/services/memory/luczorMemory'
 
 const mocks = vi.hoisted(() => ({ recall: vi.fn(), recallLocal: vi.fn(), analyze: vi.fn(), remember: vi.fn() }))
-vi.mock('@/services/memory/luczorMemory', () => ({ luczorMemory: mocks }))
+const prefs = vi.hoisted(() => ({ getMemoryPrefs: vi.fn(), memoryUseServer: vi.fn() }))
+vi.mock('@/services/memory/luczorMemory', () => ({
+  luczorMemory: mocks,
+  getMemoryPrefs: prefs.getMemoryPrefs,
+  memoryUseServer: prefs.memoryUseServer,
+}))
 
-import { memoryTools } from '@/services/tools/memory'
+import {
+  memoryTools,
+  RECALL_INJECT_OFF_NOTE,
+  RECALL_SERVER_OFF_NOTE,
+  REMEMBER_CANDIDATE_NOTE,
+  REMEMBER_SWITCHED_OFF_NOTE,
+} from '@/services/tools/memory'
 import { validateToolArguments } from '@/services/tools/validateArguments'
 
 const tool = memoryTools[0]!
@@ -60,7 +71,7 @@ describe('provider-safe explicit memory recall tool', () => {
       { ...CONTEXT, toolSessionId: 'run-a' }
     )
     expect(mocks.remember).toHaveBeenCalledWith(
-      expect.objectContaining({ classification, sourceRef: 'run-a', source: 'assistant', writeIntent: 'system' })
+      expect.objectContaining({ classification, sourceRef: 'run-a', source: 'assistant', writeIntent: 'inferred' })
     )
     for (const forbidden of [
       { evidence: { status: 'source_backed' } },
@@ -79,6 +90,8 @@ describe('provider-safe explicit memory recall tool', () => {
     mocks.recallLocal.mockResolvedValue([
       memory({ source: 'assistant', writeIntent: 'system', confidence: 0.35, visibility: 'private' }),
     ])
+    prefs.getMemoryPrefs.mockResolvedValue({ inject: true, injectCount: 5, autoRemember: true })
+    prefs.memoryUseServer.mockResolvedValue(true)
   })
 
   it('exposes one read-only ephemeral search without model-selected project or account identifiers', () => {
@@ -89,6 +102,8 @@ describe('provider-safe explicit memory recall tool', () => {
       requiresApproval: false,
       dataHandling: 'ephemeral',
       effects: ['read'],
+      // Its external branch reads only provider-safe shared memory.
+      externalSafe: true,
     })
     expect(tool.parameters).toMatchObject({ additionalProperties: false, required: ['query'] })
     expect(JSON.stringify(tool.parameters)).not.toMatch(/project_id|projectId|principal|dataset|user_id/u)
@@ -100,7 +115,7 @@ describe('provider-safe explicit memory recall tool', () => {
       query: 'Antwortlänge',
       scope: 'project',
       projectId: 'project-1',
-      limit: 6,
+      limit: 7,
     })
     expect(result).toEqual({
       scope: 'project',
@@ -125,7 +140,7 @@ describe('provider-safe explicit memory recall tool', () => {
 
   it('retrieves user preferences without leaking or attaching the current project partition', async () => {
     await tool.execute({ query: 'Sprache', scope: 'user', limit: 20 }, CONTEXT)
-    expect(mocks.recall).toHaveBeenCalledExactlyOnceWith({ query: 'Sprache', scope: 'user', limit: 20 })
+    expect(mocks.recall).toHaveBeenCalledExactlyOnceWith({ query: 'Sprache', scope: 'user', limit: 21 })
   })
 
   it('retrieves private AI notes only for a host-selected local target and never forwards its query', async () => {
@@ -134,7 +149,7 @@ describe('provider-safe explicit memory recall tool', () => {
       query: 'Antwort',
       scope: 'project',
       projectId: 'project-1',
-      limit: 6,
+      limit: 7,
     })
     expect(mocks.recall).not.toHaveBeenCalled()
     expect(result).toMatchObject({
@@ -146,6 +161,80 @@ describe('provider-safe explicit memory recall tool', () => {
     expect(mocks.recall).toHaveBeenCalledOnce()
   })
 
+  it('passes the run conversation as session only to device-local recall', async () => {
+    await tool.execute(
+      { query: 'Antwort' },
+      { ...CONTEXT, inferenceTarget: 'local', conversationId: 'chat-1', toolSessionId: 'run-1' }
+    )
+    expect(mocks.recallLocal).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ query: 'Antwort', projectId: 'project-1', sessionId: 'chat-1' })
+    )
+    // A run that only carries its execution ticket still recalls its own chat.
+    mocks.recallLocal.mockClear()
+    const execution = {
+      sessionId: 'gate',
+      generation: 1,
+      signal: new AbortController().signal,
+      scope: { projectId: 'project-1', conversationId: 'chat-2', runId: 'run-2' },
+    }
+    await tool.execute({ query: 'Antwort' }, { ...CONTEXT, inferenceTarget: 'local', execution })
+    expect(mocks.recallLocal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'chat-2' }))
+    // Shared recall keeps its unscoped partition: a session would also change its tombstone matching.
+    await tool.execute({ query: 'Antwort' }, { ...CONTEXT, inferenceTarget: 'external', conversationId: 'chat-1' })
+    expect(mocks.recall).toHaveBeenCalledExactlyOnceWith({
+      query: 'Antwort',
+      scope: 'project',
+      projectId: 'project-1',
+      limit: 7,
+    })
+  })
+
+  it.each(['local', 'external'] as const)(
+    'returns no memories while memory injection is switched off: %s',
+    async inferenceTarget => {
+      prefs.getMemoryPrefs.mockResolvedValue({ inject: false, injectCount: 5, autoRemember: true })
+      await expect(tool.execute({ query: 'Antwort' }, { ...CONTEXT, inferenceTarget })).resolves.toEqual({
+        scope: 'project',
+        memories: [],
+        truncated: false,
+        note: RECALL_INJECT_OFF_NOTE,
+      })
+      expect(mocks.recall).not.toHaveBeenCalled()
+      expect(mocks.recallLocal).not.toHaveBeenCalled()
+    }
+  )
+
+  it('keeps memories away from an external model while server memory is switched off', async () => {
+    prefs.memoryUseServer.mockResolvedValue(false)
+    await expect(
+      tool.execute({ query: 'Antwort', scope: 'user' }, { ...CONTEXT, inferenceTarget: 'external' })
+    ).resolves.toEqual({ scope: 'user', memories: [], truncated: false, note: RECALL_SERVER_OFF_NOTE })
+    expect(mocks.recall).not.toHaveBeenCalled()
+    // Device-local recall does not depend on the server switch.
+    await tool.execute({ query: 'Antwort' }, { ...CONTEXT, inferenceTarget: 'local' })
+    expect(mocks.recallLocal).toHaveBeenCalledOnce()
+  })
+
+  it('requests one record more than the limit to report further matches', async () => {
+    mocks.recall.mockResolvedValueOnce([
+      memory({ id: 'a', content: 'Erste Regel.' }),
+      memory({ id: 'b', content: 'Zweite Regel.' }),
+      memory({ id: 'c', content: 'Dritte Regel.' }),
+    ])
+    const more = (await tool.execute({ query: 'Regel', limit: 2 }, CONTEXT)) as {
+      memories: Array<{ id: string }>
+      truncated: boolean
+    }
+    expect(mocks.recall).toHaveBeenCalledWith(expect.objectContaining({ limit: 3 }))
+    expect(more.memories.map(item => item.id)).toEqual(['a', 'b'])
+    expect(more.truncated).toBe(true)
+    mocks.recall.mockResolvedValueOnce([
+      memory({ id: 'a', content: 'Erste Regel.' }),
+      memory({ id: 'b', content: 'Zweite Regel.' }),
+    ])
+    await expect(tool.execute({ query: 'Regel', limit: 2 }, CONTEXT)).resolves.toMatchObject({ truncated: false })
+  })
+
   it('accepts the grammar-compatible search boundary in both schema and execution', async () => {
     const args = { query: 'a'.repeat(1999) }
     expect(tool.parameters).toMatchObject({ properties: { query: { minLength: 1, maxLength: 1999 } } })
@@ -155,7 +244,7 @@ describe('provider-safe explicit memory recall tool', () => {
       ...args,
       scope: 'project',
       projectId: 'project-1',
-      limit: 6,
+      limit: 7,
     })
   })
 
@@ -187,9 +276,11 @@ describe('provider-safe explicit memory recall tool', () => {
     { query: 'Text', project_id: 'other-project' },
     { query: 'Text', principalId: 'other-account' },
     { query: 'Text', include_private: true },
+    { query: 'Text', sessionId: 'model-chosen-chat' },
   ])('rejects invalid arguments before any memory or network I/O: %j', async args => {
     await expect(tool.execute(args, CONTEXT)).rejects.toThrow()
     expect(mocks.recall).not.toHaveBeenCalled()
+    expect(prefs.getMemoryPrefs).not.toHaveBeenCalled()
   })
 
   it('requires an active project for project scope', async () => {
@@ -250,26 +341,132 @@ describe('provider-safe explicit memory recall tool', () => {
     await analyze.execute({ scope: 'user' }, CONTEXT)
     expect(mocks.analyze).toHaveBeenCalledExactlyOnceWith('user', {})
     await expect(analyze.execute({ scope: 'user', user_id: 2 }, CONTEXT)).rejects.toThrow()
+    // No external branch: the agent loop keeps its result away from an external model.
+    expect(analyze.externalSafe).toBeUndefined()
   })
 
-  it('uses execution-policy approval for a durable private note without inventing user confirmation', async () => {
+  it('stores an unapproved note as a candidate without inventing user confirmation', async () => {
     const remember = memoryTools.find(item => item.name === 'memory_remember')!
-    expect(remember).toMatchObject({ mutating: true, requiresApproval: true, dataHandling: 'ephemeral' })
-    mocks.remember.mockResolvedValue(memory())
-    await remember.execute({ content: 'Antworten kurz halten.', priority: 'high' }, CONTEXT)
+    expect(remember).toMatchObject({
+      mutating: true,
+      requiresApproval: true,
+      dataHandling: 'ephemeral',
+      autoExecute: false,
+      externalSafe: true,
+    })
+    mocks.remember.mockResolvedValue(memory({ status: 'candidate', writeIntent: 'inferred', visibility: 'private' }))
+    const result = await remember.execute({ content: 'Antworten kurz halten.', priority: 'high' }, CONTEXT)
     expect(mocks.remember).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         projectId: 'project-1',
         scope: 'project',
         priority: 'high',
-        writeIntent: 'system',
+        writeIntent: 'inferred',
         source: 'assistant',
         confidence: 0.35,
         visibility: 'private',
+        retention: 'durable',
+        provenance: expect.objectContaining({ storage_authorization: 'awaiting_review' }),
       })
     )
+    expect(result).toMatchObject({ status: 'candidate', message: REMEMBER_CANDIDATE_NOTE })
     await expect(
       remember.execute({ content: 'Andere Daten', priority: 'critical', projectId: 'p2' }, CONTEXT)
     ).rejects.toThrow()
+  })
+
+  it('keeps an approved note an active private record with host-supplied chat provenance', async () => {
+    const remember = memoryTools.find(item => item.name === 'memory_remember')!
+    mocks.remember.mockResolvedValue(memory({ status: 'active', writeIntent: 'system', visibility: 'private' }))
+    const execution = {
+      sessionId: 'gate',
+      generation: 1,
+      signal: new AbortController().signal,
+      scope: { projectId: 'project-1', conversationId: 'chat-1', runId: 'run-1' },
+    }
+    const result = await remember.execute(
+      { content: 'Antworten kurz halten.', priority: 'normal' },
+      {
+        ...CONTEXT,
+        inferenceTarget: 'local',
+        execution,
+        conversationId: 'chat-1',
+        triggerMessageId: 'user-message-1',
+        toolSessionId: 'run-1',
+        humanApproved: true,
+      }
+    )
+    expect(mocks.remember).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        writeIntent: 'system',
+        visibility: 'private',
+        retention: 'durable',
+        source: 'assistant',
+        sessionId: 'chat-1',
+        sourceRef: 'run-1',
+        provenance: { generated_locally: true, storage_authorization: 'user_approval' },
+        origin: { role: 'assistant', conversationId: 'chat-1', runId: 'run-1', messageId: 'user-message-1' },
+      })
+    )
+    expect(result).toMatchObject({ id: 'remembered-rule', status: 'active', saved_locally: true })
+    expect(result).not.toHaveProperty('message')
+  })
+
+  it('never takes provenance or approval from model arguments', async () => {
+    const remember = memoryTools.find(item => item.name === 'memory_remember')!
+    for (const extra of [{ messageId: 'forged' }, { conversation_id: 'other-chat' }, { approved: true }]) {
+      await expect(remember.execute({ content: 'Regel', priority: 'normal', ...extra }, CONTEXT)).rejects.toThrow()
+    }
+    expect(mocks.remember).not.toHaveBeenCalled()
+  })
+
+  it('skips an unapproved note entirely while automatic remembering is switched off', async () => {
+    const remember = memoryTools.find(item => item.name === 'memory_remember')!
+    prefs.getMemoryPrefs.mockResolvedValue({ inject: true, injectCount: 5, autoRemember: false })
+    await expect(remember.execute({ content: 'Regel', priority: 'normal' }, CONTEXT)).resolves.toEqual({
+      status: 'skipped',
+      saved_locally: false,
+      message: REMEMBER_SWITCHED_OFF_NOTE,
+    })
+    expect(mocks.remember).not.toHaveBeenCalled()
+    // The person's own approval of this exact call is not automatic remembering.
+    mocks.remember.mockResolvedValue(memory({ status: 'active', writeIntent: 'system', visibility: 'private' }))
+    await remember.execute({ content: 'Regel', priority: 'normal' }, { ...CONTEXT, humanApproved: true })
+    expect(mocks.remember).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ writeIntent: 'system' }))
+  })
+
+  it('gives an external model the status receipt without the local record id', async () => {
+    const remember = memoryTools.find(item => item.name === 'memory_remember')!
+    mocks.remember.mockResolvedValue(memory({ status: 'active', writeIntent: 'system', visibility: 'private' }))
+    const result = await remember.execute(
+      { content: 'Regel', priority: 'normal' },
+      { ...CONTEXT, inferenceTarget: 'external', humanApproved: true }
+    )
+    expect(result).toEqual({
+      priority: 'normal',
+      priority_label: expect.any(String),
+      status: 'active',
+      saved_locally: true,
+      server_sync: 'local_only',
+    })
+    expect(mocks.remember).toHaveBeenCalledWith(
+      expect.objectContaining({ provenance: expect.objectContaining({ generated_locally: false }) })
+    )
+  })
+
+  it('chooses write intents that the real write planner turns into candidate and active records', async () => {
+    const { planMemoryWrite } = await vi.importActual<typeof import('@/services/memory/luczorMemory')>(
+      '@/services/memory/luczorMemory'
+    )
+    const remember = memoryTools.find(item => item.name === 'memory_remember')!
+    mocks.remember.mockResolvedValue(memory())
+    await remember.execute({ content: 'Die Migration bleibt reversibel.', priority: 'normal' }, CONTEXT)
+    await remember.execute(
+      { content: 'Die Migration bleibt reversibel.', priority: 'normal' },
+      { ...CONTEXT, humanApproved: true }
+    )
+    const [unapproved, approved] = mocks.remember.mock.calls.map(([input]) => planMemoryWrite(input))
+    expect(unapproved).toMatchObject({ status: 'candidate', visibility: 'private', retention: 'durable' })
+    expect(approved).toMatchObject({ status: 'active', visibility: 'private', retention: 'durable', localOnly: true })
   })
 })

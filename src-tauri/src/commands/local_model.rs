@@ -89,6 +89,11 @@ const RESIDENT_RENEWAL_UNAVAILABLE: &str =
 const IDLE_CONTEXT_USE_CASE: &str = "context.optimize";
 const IDLE_RESIDENT_UNAVAILABLE: &str =
     "Background local optimization requires an already resident model in the same scope.";
+/// A live resident of the requested release that another project scope owns: idle work waits for
+/// that scope (the renderer matches this exact text) instead of reporting a failed start.
+const IDLE_SCOPE_MISMATCH: &str =
+    "Background local optimization waits for the resident project scope (idle_scope_mismatch).";
+const IDLE_SCOPE_MISMATCH_CODE: &str = "idle_scope_mismatch";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -340,6 +345,16 @@ impl ManagedRuntime {
             .map_err(|error| error.to_string())?
             .is_none()
             && self.scope.claim(scope))
+    }
+
+    /// A live process of this release that a different scope digest already owns.
+    fn bound_to_other_scope(&mut self, model_id: &str, scope: &str) -> bool {
+        self.model_id == model_id
+            && matches!(&self.scope, RuntimeScope::Bound(current) if current != scope)
+            && self
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
 
     fn stop(&mut self) {
@@ -3151,8 +3166,8 @@ fn infer_blocking(
     // Catalog/session/hash validation, model/readiness lookup and ownership
     // claim are one native critical section. A pre-reload request therefore
     // cannot carry an old model snapshot across a session rotation.
-    let (model, cancel) = claim_inference_operation(&request).inspect_err(|_| {
-        send_preparation_failure(&request.request_id, &on_event);
+    let (model, cancel) = claim_inference_operation(&request).inspect_err(|error| {
+        send_claim_failure(&request.request_id, error, &on_event);
     })?;
     let prepared = if request.use_case == IDLE_CONTEXT_USE_CASE {
         // claim_inference_operation already checked the resident runtime under
@@ -3261,6 +3276,21 @@ fn send_preparation_failure(request_id: &str, on_event: &Channel<LocalInferenceE
     });
 }
 
+/// A scope mismatch is a retryable idle wait without a start diagnostic: nothing was started
+/// and the resident stays healthy. Every other refused claim still reports a failed start.
+fn send_claim_failure(request_id: &str, error: &str, on_event: &Channel<LocalInferenceEvent>) {
+    if error != IDLE_SCOPE_MISMATCH {
+        send_preparation_failure(request_id, on_event);
+        return;
+    }
+    let _ = on_event.send(LocalInferenceEvent::Error {
+        request_id: request_id.into(),
+        code: IDLE_SCOPE_MISMATCH_CODE.into(),
+        retryable: true,
+        diagnostic: None,
+    });
+}
+
 fn claim_inference_operation(
     request: &LocalInferenceRequest,
 ) -> Result<(ModelRelease, Arc<AtomicBool>), String> {
@@ -3342,9 +3372,17 @@ fn require_idle_resident(
     let runtime = guard.runtime.as_mut().ok_or(IDLE_RESIDENT_UNAVAILABLE)?;
     if runtime.resource_revision != resource_revision
         || runtime.prepared_manifest_hash.as_deref() != Some(manifest_hash)
-        || !runtime.reuse(&model.id, Some(scope))?
     {
         return Err(IDLE_RESIDENT_UNAVAILABLE.into());
+    }
+    if !runtime.reuse(&model.id, Some(scope))? {
+        // Idle work never rebinds or restarts a resident that another project scope owns.
+        let error = if runtime.bound_to_other_scope(&model.id, scope) {
+            IDLE_SCOPE_MISMATCH
+        } else {
+            IDLE_RESIDENT_UNAVAILABLE
+        };
+        return Err(error.into());
     }
     verified_runtime_endpoint(runtime)?;
     Ok(())
@@ -5999,6 +6037,10 @@ mod tests {
         assert!(!resident.reuse("model-a", Some("project-b")).unwrap());
         assert!(!resident.reuse("model-b", Some("project-a")).unwrap());
         assert_eq!(resident.scope, RuntimeScope::Bound("project-a".into()));
+        // Another project's idle claim is a scope wait, never a rebinding or a failed start.
+        assert!(resident.bound_to_other_scope("model-a", "project-b"));
+        assert!(!resident.bound_to_other_scope("model-a", "project-a"));
+        assert!(!resident.bound_to_other_scope("model-b", "project-b"));
         assert_eq!(resident.child.as_ref().unwrap().id(), pid);
         assert!(resident
             .child
@@ -6015,6 +6057,27 @@ mod tests {
             cancel: Some(cancel.clone()),
             ..Default::default()
         };
+        let envelope: SignedEnvelope = serde_json::from_str(GOLDEN_ENVELOPE).unwrap();
+        let mut release = parse_manifest_payload(&envelope.payload)
+            .unwrap()
+            .models
+            .remove(0);
+        release.id = "model-a".into();
+        let manifest = "a".repeat(64);
+        assert_eq!(
+            super::require_idle_resident(&mut manager, &release, "project-b", 0, &manifest)
+                .unwrap_err(),
+            super::IDLE_SCOPE_MISMATCH
+        );
+        assert_eq!(
+            super::require_idle_resident(&mut manager, &release, "project-b", 1, &manifest)
+                .unwrap_err(),
+            super::IDLE_RESIDENT_UNAVAILABLE
+        );
+        assert_eq!(
+            manager.runtime.as_ref().unwrap().scope,
+            RuntimeScope::Bound("project-a".into())
+        );
         assert!(super::cancel_active_operation(&mut manager, "old-request").is_none());
         assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
         assert!(super::cancel_active_operation(&mut manager, "idle-request").is_none());
@@ -6142,6 +6205,32 @@ mod tests {
         );
         assert!(manager.runtime.is_none());
         assert!(manager.active_request_id.is_none());
+    }
+
+    #[test]
+    fn idle_scope_mismatch_is_a_retryable_wait_and_other_refusals_stay_start_failures() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = events.clone();
+        let channel = tauri::ipc::Channel::new(move |event| {
+            if let tauri::ipc::InvokeResponseBody::Json(event) = event {
+                sink.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&event).unwrap());
+            }
+            Ok(())
+        });
+        super::send_claim_failure("idle-request", super::IDLE_SCOPE_MISMATCH, &channel);
+        super::send_claim_failure("idle-request", super::IDLE_RESIDENT_UNAVAILABLE, &channel);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["requestId"], "idle-request");
+        assert_eq!(events[0]["code"], super::IDLE_SCOPE_MISMATCH_CODE);
+        assert_eq!(events[0]["retryable"], true);
+        assert!(events[0].get("diagnostic").is_none());
+        assert_eq!(events[1]["code"], "runtime_start_failed");
+        assert_eq!(events[1]["retryable"], false);
+        assert_eq!(events[1]["diagnostic"]["stage"], "preparation");
     }
 
     #[cfg(windows)]

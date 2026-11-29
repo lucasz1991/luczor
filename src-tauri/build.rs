@@ -155,6 +155,8 @@ const APP_COMMANDS: &[&str] = &[
     "device_key_set",
     "device_key_delete",
     "memory_key_get_or_create",
+    "memory_state_read",
+    "memory_state_write",
     "local_graph_bind",
     "local_graph_index",
     "local_graph_cancel_index",

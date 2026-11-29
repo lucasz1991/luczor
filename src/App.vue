@@ -124,7 +124,9 @@ import {
 } from '@/services/runs/dataPolicy'
 import { getVerifiedAccountSnapshot } from '@/services/accountPrincipal'
 import ContextCards from './components/ai/ContextCards.vue'
-import RecommendationCard from './components/ai/RecommendationCard.vue'
+import MemoryCandidateInbox from './components/memory/MemoryCandidateInbox.vue'
+import MemoryUndoToast from './components/memory/MemoryUndoToast.vue'
+import { createMemoryCandidateInbox } from '@/features/memory/candidateInbox'
 import SelectionActions from './components/ai/SelectionActions.vue'
 import AiIcon from './components/ai/AiIcon.vue'
 import MiniChatSurface from './components/mini/MiniChatSurface.vue'
@@ -191,9 +193,8 @@ import { readAlongState } from '@/services/voice/readAlong'
 import ReadAloudText from '@/components/ai/ReadAloudText.vue'
 import { loadLocalSpeechConsent } from '@/services/voice/speechConsent'
 import { createVoiceInputSession, idleVoiceInput } from '@/services/voice/voiceInputSession'
-import { luczorMemory, getMemoryPrefs, type MemoryRecord } from '@/services/memory/luczorMemory'
+import { luczorMemory, getMemoryPrefs } from '@/services/memory/luczorMemory'
 import { buildMemoryContextQuery, captureAutomaticChatMemory } from '@/services/memory/chatContext'
-import { MEMORY_PRIORITIES, memoryPriority } from '@/services/memory/memoryPriority'
 import { buildLocalPromptContextDetails, inferTaskType, type PromptContextDetails } from '@/services/contextController'
 import { LuczorApi, getApiConfigSnapshot } from '@/services/api/luczorApi'
 import {
@@ -210,6 +211,7 @@ import { recordDebugEvent } from '@/services/debug'
 import { getSafeRecordValue } from '@/services/safeRecord'
 import { buildRecentToolOutcomeContext, toolOutcomePreview } from '@/services/toolOutcomeContext'
 import { getTool } from '@/services/tools/registry'
+import { toolApprovalNotice } from '@/services/tools/approvalNotice'
 import { bindPlanPrincipal, buildPlanContext, getPlan } from '@/services/plan'
 import { type PromptFragment } from '@/services/prompt/promptContextAssembler'
 import {
@@ -1684,10 +1686,15 @@ function rejectTool(id: string) {
   resolveApproval(id, false)
 }
 
-function approvalDataNotice(toolName: string): string {
-  const tool = getTool(toolName)
-  if (tool?.dataHandling !== 'ephemeral') return ''
-  return 'Das lokale Ergebnis wird nur für diese laufende Modellrunde verwendet, danach redigiert und weder synchronisiert noch als Memory gespeichert.'
+/**
+ * Data notice of an approval card. The agent loop stamps each queued call with its run's gateway; a
+ * call from a Claude-led run (any target other than local llama.cpp) names Claude as the receiver.
+ */
+function approvalDataNotice(call: { name: string; inferenceTarget?: unknown }): string {
+  const target = call.inferenceTarget
+  return toolApprovalNotice(getTool(call.name), {
+    externalModel: typeof target === 'string' && target !== 'local_llama_cpp',
+  })
 }
 
 /**
@@ -1823,8 +1830,12 @@ const localGraphStatus = ref<RepositoryGraphStatus>({
 const localGraphBusy = ref(false)
 const localGraphMessage = ref('')
 const repositoryExternalPolicy = ref<RepositoryExternalPolicy>('deny')
-const memoryCandidates = ref<MemoryRecord[]>([])
-const memoryCandidateBusyId = ref('')
+// Review inbox of the active project: true totals, author filter, paging, per-card and bulk actions.
+const memoryInbox = createMemoryCandidateInbox({
+  projectId: () => activeProjectId.value,
+  standalone: () => standaloneChat.value,
+  changed: () => void refreshStatus(),
+})
 const memoryAnalysisBusy = ref(false)
 const memoryAnalysisMessage = ref('')
 watch(activeProjectId, () => {
@@ -1866,37 +1877,9 @@ async function refreshActiveWorkspace() {
   await workspaceRefresh.refresh()
 }
 
+/** Reloads the review inbox (keeps the pages already loaded); errors show inside the panel. */
 async function refreshMemoryCandidates() {
-  try {
-    memoryCandidates.value = await luczorMemory.listCandidates(activeProjectId.value)
-  } catch (error) {
-    console.warn('[memory] candidate list unavailable:', error)
-    memoryCandidates.value = []
-  }
-}
-
-async function acceptMemoryCandidate(record: MemoryRecord) {
-  if (memoryCandidateBusyId.value) return
-  memoryCandidateBusyId.value = record.id
-  try {
-    await luczorMemory.promote(record.id)
-    await refreshMemoryCandidates()
-    void refreshStatus()
-  } finally {
-    memoryCandidateBusyId.value = ''
-  }
-}
-
-async function rejectMemoryCandidate(record: MemoryRecord) {
-  if (memoryCandidateBusyId.value) return
-  memoryCandidateBusyId.value = record.id
-  try {
-    await luczorMemory.forget('project', record.id, { projectId: activeProjectId.value })
-    await refreshMemoryCandidates()
-    void refreshStatus()
-  } finally {
-    memoryCandidateBusyId.value = ''
-  }
+  await memoryInbox.refresh()
 }
 
 async function refreshLocalGraphStatus() {
@@ -4416,7 +4399,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
           :title="call.name"
           :description="`Luczor möchte dieses Tool ausführen${call.category ? ' · ' + call.category : ''}.`"
           :detail="previewToolArguments(call.args, 12000)"
-          :notice="approvalDataNotice(call.name)"
+          :notice="approvalDataNotice(call)"
           @approve="approveTool(call.id)"
           @reject="rejectTool(call.id)"
         />
@@ -4731,7 +4714,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
           <div class="info-block memory-candidates-block">
             <div class="info-head">
               <span class="tac-label">Memory-Kandidaten</span>
-              <span class="info-stat">{{ memoryCandidates.length }} offen</span>
+              <span class="info-stat">{{ memoryInbox.openCount }} offen</span>
               <button
                 type="button"
                 class="lz-btn lz-btn--ghost"
@@ -4744,22 +4727,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
             <p v-if="memoryAnalysisMessage" class="memory-candidates-help" role="status">
               {{ memoryAnalysisMessage }}
             </p>
-            <p class="memory-candidates-help">
-              Automatisch erkannte Inhalte bleiben lokal und werden erst nach deiner Bestätigung dauerhaft übernommen.
-            </p>
-            <div v-if="memoryCandidates.length" class="memory-candidate-list">
-              <RecommendationCard
-                v-for="candidate in memoryCandidates"
-                :key="candidate.id"
-                title="Als Erinnerung behalten?"
-                :description="candidate.content"
-                :evidence="`${MEMORY_PRIORITIES[memoryPriority(candidate.importance)].label} · ${candidate.source === 'assistant' ? 'Assistent' : 'Du'} · ${formatChatTime(candidate.updatedAt)}`"
-                :busy="!!memoryCandidateBusyId"
-                @accept="acceptMemoryCandidate(candidate)"
-                @dismiss="rejectMemoryCandidate(candidate)"
-              />
-            </div>
-            <div v-else class="empty">Keine ungeprüften Erinnerungen.</div>
+            <MemoryCandidateInbox :inbox="memoryInbox" :standalone="standaloneChat" />
           </div>
         </div>
       </div>
@@ -4776,6 +4744,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
       @open-memory="openMemoryExplorer"
     />
     <ToastHost />
+    <MemoryUndoToast />
   </div>
 </template>
 

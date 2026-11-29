@@ -23,6 +23,7 @@ import {
   type MemoryDeletionReceipt,
 } from './memorySyncState'
 import { redactAbsoluteFilesystemPaths } from '@/services/prompt/promptContextAssembler'
+import { state as appState } from '@/state/store'
 import {
   applyMemoryAnnotation,
   captureMemoryMetadata,
@@ -32,6 +33,7 @@ import {
   mergeMemoryMetadata,
   parseMemoryClassification,
   type MemoryClassification,
+  type MemoryEvidenceSource,
   type MemoryOriginContext,
 } from './memoryMetadata'
 
@@ -39,6 +41,12 @@ import {
 function notifyMemoryChanged(origin: 'chat' | 'user', ids: string[], kind: 'written' | 'updated' | 'removed') {
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent('luczor:memory-changed', { detail: { origin, ids, kind } }))
+}
+
+/** Forget paths announce the erased ids so caches holding memory text can drop it; ids only. */
+function notifyMemoryForgotten(ids: string[]) {
+  if (typeof window === 'undefined' || !ids.length) return
+  window.dispatchEvent(new CustomEvent('luczor:memory-forgotten', { detail: { ids } }))
 }
 import {
   emptyMaintenanceJournal,
@@ -65,6 +73,17 @@ const PLAINTEXT_STATE_KEY = 'state_v2'
 const LEGACY_KEY = 'records_v1'
 const MAX_RECORDS = 5_000
 const MAX_MEMORY_RESPONSE_BYTES = 1024 * 1024
+const DAY_MS = 24 * 60 * 60_000
+const CHAT_CAPTURE_POLICY = 'chat-excerpts-v1'
+/** An unreviewed assistant excerpt expires; accepting it clears the expiry. */
+const ASSISTANT_CANDIDATE_TTL_MS = 14 * DAY_MS
+const MAX_REJECTED_CAPTURES = 1_000
+const REJECTED_CAPTURE_TTL_MS = 365 * DAY_MS
+const MAX_EVIDENCE_SOURCES = 32
+const MIGRATION_CAPTURE_CLEANUP = 'capture-cleanup-v1'
+const MIGRATION_ACCEPTED_REUSE = 'accepted-reuse-v1'
+/** Lineage tags of derived records; a user's correction is not derived. */
+const INTERNAL_LINEAGE_TAGS: readonly string[] = ['checkpoint', 'maintenance-derived', 'idle-optimization']
 let maintenanceWrites = 0
 const maintenanceNonces = new Set<string>()
 export function isMaintenanceWrite(value?: unknown): boolean {
@@ -172,6 +191,32 @@ export type SessionCandidateQuery = RecallQuery & {
   projectId: string
   sessionId: string
   expectedPrincipalId?: string
+  /** Leave out excerpts observed in this conversation: its own history already carries them. */
+  excludeCurrentConversation?: boolean
+}
+
+/** Review list page of one project's candidates, most often observed first. */
+export type CandidatePageOptions = {
+  offset?: number
+  /** 1 to 50, default 20. */
+  limit?: number
+  /** `user`: written by the user; `assistant`: every other source. */
+  source?: 'user' | 'assistant'
+}
+
+export type CandidatePage = {
+  records: MemoryRecord[]
+  /** Candidates matching `source` (all when omitted), for paging. */
+  total: number
+  /** All candidates of the project by author, independent of `source`. */
+  totals: { user: number; assistant: number }
+}
+
+export type AcceptCandidateOptions = {
+  /** Replaces the text before accepting; it must pass the privacy policy. */
+  content?: string
+  /** `project`: reusable in every chat of the project; `user`: in all projects (private, user scope). */
+  target?: 'project' | 'user'
 }
 
 type MemoryContext = {
@@ -211,6 +256,14 @@ type MemoryTombstone = {
   serverSequence?: number
 }
 
+/** A chat excerpt the user dismissed; automatic capture does not suggest that text again. */
+type RejectedCapture = {
+  principalId: string
+  dataset: string
+  contentHash: string
+  at: number
+}
+
 type MemoryState = {
   version: 2
   records: MemoryRecord[]
@@ -220,6 +273,10 @@ type MemoryState = {
   captureCoverage?: CaptureCoverage[]
   captureQueue?: MemoryRecord[]
   synchronization?: MemorySyncState[]
+  /** Bounded to the newest 1000 entries of the last 365 days. */
+  rejectedCaptures?: RejectedCapture[]
+  /** Ids of the one-time data migrations already applied to this state. */
+  migrations?: string[]
 }
 
 type WritePlan = {
@@ -776,16 +833,29 @@ class OfflineMemoryStore {
     return this.encryptionKey
   }
 
+  /**
+   * Refresh intent for the file backup generation. User erasure (forget, reject) sets it before the
+   * state write that removes the text; the write path must then also replace the backup, so the
+   * erased text does not survive in it, and reset this flag only after that write succeeded.
+   */
+  private backupRefreshPending = false
+
   private mutate<T>(
     operation: (state: MemoryState) => T | Promise<T>,
     maintenance = false,
-    skipUnchanged = false
+    skipUnchanged = false,
+    refreshBackup = false
   ): Promise<T> {
     const next = this.writes.then(async () => {
       const state = await this.load()
-      const before = skipUnchanged ? JSON.stringify(state) : undefined
+      // A one-time migration applied while loading is persisted by the next write.
+      const migrated = migratedStates.has(state)
+      const before = skipUnchanged && !migrated ? JSON.stringify(state) : undefined
       const result = await operation(state)
-      if (!skipUnchanged || JSON.stringify(state) !== before) await this.save(state, maintenance)
+      if (migrated || !skipUnchanged || JSON.stringify(state) !== before) {
+        if (refreshBackup) this.backupRefreshPending = true
+        await this.save(state, maintenance)
+      }
       return result
     })
     this.writes = next.then(
@@ -1092,7 +1162,12 @@ class OfflineMemoryStore {
   }
 
   /** Unconfirmed observations can only reconstruct their own conversation on this device. */
-  async sessionCandidates(context: MemoryContext, query: string, limit: number): Promise<MemoryRecord[]> {
+  async sessionCandidates(
+    context: MemoryContext,
+    query: string,
+    limit: number,
+    excludeCurrentConversation = false
+  ): Promise<MemoryRecord[]> {
     await this.writes
     const state = await this.load()
     const now = Date.now()
@@ -1109,31 +1184,13 @@ class OfflineMemoryStore {
           !state.tombstones.some(tombstone => tombstone.recordId === record.id) &&
           !containsSensitiveMemoryData(memoryRecordDlpPayload(record)) &&
           canReuseMemory(record, { conversationId: context.sessionId, allowProjectHints: true }) &&
+          !(excludeCurrentConversation && observedInConversation(record, context.sessionId)) &&
           matchesRecallQuery(record, query, terms)
       )
       .map(record => ({ record, rank: memoryRank(record, terms) }))
       .sort(compareRankedMemories)
       .slice(0, limit)
       .map(item => ({ ...item.record, retrievalScore: item.rank }))
-  }
-
-  async capturedChatContents(context: MemoryContext, messageId: string, role: string): Promise<Set<string>> {
-    await this.writes
-    const state = await this.load()
-    return new Set(
-      state.records
-        .filter(
-          record =>
-            record.principalId === context.principalId &&
-            record.dataset === context.dataset &&
-            record.source === role &&
-            record.provenance?.capture_policy === 'chat-excerpts-v1' &&
-            memoryMetadataOf(record)?.evidence.sources.some(
-              source => source.kind === 'chat' && source.id === messageId && source.conversationId === context.sessionId
-            )
-        )
-        .map(record => record.content.replace(/\s+/gu, ' ').trim())
-    )
   }
 
   async captureBatch(
@@ -1169,9 +1226,22 @@ class OfflineMemoryStore {
             record.provenance?.conversation_id === descriptor.conversationId
         ).length
         let captured = 0
+        const now = Date.now()
         for (const record of records) {
           const start = Number(record.provenance?.source_start ?? 0)
           const end = Number(record.provenance?.source_end ?? record.content.length)
+          if (isRejectedCapture(state, record)) {
+            coverage.spans.push({ start, end, status: 'excluded', reason: 'rejected_by_user' })
+            continue
+          }
+          // A repeat of a stored excerpt or memory, from any message, counts as one more
+          // observation of that record instead of becoming a copy.
+          const repeated = findCaptureDuplicate(state, record, now)
+          if (repeated) {
+            recordCaptureObservation(state, repeated, record)
+            coverage.spans.push({ start, end, status: 'stored', recordId: repeated.id })
+            continue
+          }
           const same = (item: MemoryRecord) =>
             item.principalId === record.principalId &&
             item.dataset === record.dataset &&
@@ -1179,6 +1249,7 @@ class OfflineMemoryStore {
             item.source === record.source &&
             item.provenance?.source_ref === descriptor.messageId &&
             item.provenance?.conversation_id === descriptor.conversationId
+          // The same message captured again (e.g. after the user retired its excerpt) is not new.
           const previous = state.records.find(same)
           const queued: MemoryRecord | undefined = state.captureQueue.find(same)
           if (previous) {
@@ -1237,16 +1308,27 @@ class OfflineMemoryStore {
         await assertCurrent?.()
         const selected = (state.captureQueue ?? []).filter(record => record.principalId === principalId).slice(0, limit)
         for (const record of selected) {
+          const rejected = isRejectedCapture(state, record)
           const allowed =
+            !rejected &&
             !containsSensitiveMemoryData(memoryRecordDlpPayload(record)) &&
             !state.tombstones.some(item => item.recordId === record.id)
-          if (allowed) state.records.push(record)
+          let storedId = record.id
+          if (allowed) {
+            const repeated = findCaptureDuplicate(state, record, Date.now())
+            if (repeated) {
+              recordCaptureObservation(state, repeated, record)
+              storedId = repeated.id
+            } else state.records.push(record)
+          }
           for (const coverage of state.captureCoverage ?? [])
             for (const span of coverage.spans)
               if (coverage.principalId === principalId && span.recordId === record.id) {
                 span.status = allowed ? 'stored' : 'excluded'
-                if (allowed) delete span.reason
-                else span.reason = 'erased_or_restricted'
+                if (allowed) {
+                  delete span.reason
+                  span.recordId = storedId
+                } else span.reason = rejected ? 'rejected_by_user' : 'erased_or_restricted'
                 coverage.updatedAt = Date.now()
               }
         }
@@ -1311,91 +1393,307 @@ class OfflineMemoryStore {
         item => item.id === recordId && item.principalId === principalId && item.status === 'candidate'
       )
       if (!record) return null
-      const plan = recordWritePlan(record, true)
-      if (record.featureKey) {
-        for (const item of state.records) {
-          if (
-            item.id !== record.id &&
-            item.principalId === principalId &&
-            item.dataset === record.dataset &&
-            item.featureKey === record.featureKey &&
-            item.status === 'active'
-          ) {
-            item.status = 'superseded'
-            item.updatedAt = Date.now()
-            queueRemoteDelete(state, item)
-          }
-        }
-      }
-      record.status = 'active'
-      const sensitive = plan.sensitivity === 'secret' || containsSensitiveMemoryData(memoryRecordDlpPayload(record))
-      record.sensitivity = sensitive ? 'secret' : plan.sensitivity
-      record.retention = sensitive ? 'session' : plan.retention
-      record.visibility = sensitive || plan.localOnly ? 'private' : plan.visibility
-      record.writeIntent = plan.writeIntent
-      record.confidence = plan.confidence
-      record.expiresAt = record.retention === 'session' ? Date.now() + 24 * 60 * 60_000 : undefined
-      record.updatedAt = Date.now()
-      record.provenance = { ...(record.provenance ?? {}), write_reason: plan.reason }
-      record.provenance.storage_confirmed_at = Date.now()
-      // Promotion confirms retention of the selected text; its original author
-      // and evidence classification remain intact.
-      state.outbox = state.outbox.filter(
-        event =>
-          !(event.operation === 'upsert' && event.recordId === record.id && event.principalId === record.principalId)
-      )
-      if (!plan.localOnly && !sensitive) {
-        state.outbox.push({
-          ...newOutboxEvent(record.id, 'upsert', principalId),
-          writeSnapshot: structuredClone(record),
-        })
-      }
+      promoteCandidate(state, record, principalId)
       return record
     })
   }
 
+  /**
+   * Accepts candidates in one transaction, optionally with an edited text or a wider reuse target.
+   * A keyed candidate that still needs its server version check stays a candidate (the single
+   * accept runs that check first).
+   */
+  async accept(
+    principalId: string,
+    ids: readonly string[],
+    options: AcceptCandidateOptions,
+    assertCurrent?: () => Promise<void>
+  ): Promise<MemoryRecord[]> {
+    return this.mutate(
+      async state => {
+        await assertCurrent?.()
+        const accepted: MemoryRecord[] = []
+        for (const id of new Set(ids)) {
+          const record = state.records.find(
+            item =>
+              item.id === id &&
+              item.principalId === principalId &&
+              item.status === 'candidate' &&
+              !(item.featureKey && item.requiresServerVersionRefresh) &&
+              !isTombstoned(state, item)
+          )
+          if (!record) continue
+          if (options.target === 'project' && record.scope !== 'project')
+            throw new Error('Only project memories can be accepted for the project.')
+          if (options.content !== undefined) {
+            const content = options.content.trim()
+            if (!content) throw new Error('Memory content must not be empty.')
+            if (content !== record.content) {
+              if (containsSensitiveMemoryData(memoryRecordDlpPayload({ ...record, content })))
+                throw new Error('Memory content failed the privacy policy.')
+              // The source offsets keep pointing at the original excerpt in the transcript.
+              record.content = content
+              record.contentHash = await sha256(content.replace(/\s+/g, ' '))
+              record.provenance = { ...(record.provenance ?? {}), user_edited: true }
+            }
+          }
+          if (options.target === 'user') {
+            if (record.serverId || record.serverVersionId || record.synced || record.featureKey)
+              throw new Error('This memory cannot move to all projects.')
+            record.scope = 'user'
+            record.dataset = datasetFor('user', { userId: principalId })
+            delete record.projectId
+            record.visibility = 'private'
+            record.provenance = { ...(record.provenance ?? {}), requested_visibility: 'private', reuse_scope: 'user' }
+          } else if (options.target === 'project')
+            record.provenance = { ...(record.provenance ?? {}), reuse_scope: 'project' }
+          promoteCandidate(state, record, principalId)
+          accepted.push(structuredClone(record))
+        }
+        await assertCurrent?.()
+        return accepted
+      },
+      false,
+      true
+    )
+  }
+
   async forget(context: MemoryContext, recordId: string): Promise<void> {
-    await this.mutate(state => {
-      const record = state.records.find(
-        item => item.principalId === context.principalId && item.dataset === context.dataset && item.id === recordId
-      )
-      const serverId = record?.serverId
-      state.records = state.records.filter(
-        item => !(item.principalId === context.principalId && item.dataset === context.dataset && item.id === recordId)
-      )
-      if (state.maintenance && Object.hasOwn(state.maintenance, context.principalId)) {
-        const journal = Reflect.get(state.maintenance, context.principalId) as MaintenanceJournal
-        journal.artifacts = journal.artifacts.filter(
-          artifact => !artifact.sources.some(source => source.id === recordId)
+    await this.mutate(
+      state => {
+        forgetInState(state, context, recordId)
+        pruneState(state)
+      },
+      false,
+      false,
+      true
+    )
+  }
+
+  /** Erases one record found by id in its own scope (active, candidate or superseded). */
+  async forgetById(principalId: string, recordId: string, assertCurrent?: () => Promise<void>): Promise<boolean> {
+    return this.mutate(
+      async state => {
+        await assertCurrent?.()
+        const record = state.records.find(item => item.id === recordId && item.principalId === principalId)
+        if (!record) return false
+        forgetInState(state, recordContext(record), record.id)
+        pruneState(state)
+        await assertCurrent?.()
+        return true
+      },
+      false,
+      true,
+      true
+    )
+  }
+
+  /** Erases candidates and remembers their text so automatic capture does not suggest it again. */
+  async reject(principalId: string, ids: readonly string[], assertCurrent?: () => Promise<void>): Promise<string[]> {
+    return this.mutate(
+      async state => {
+        await assertCurrent?.()
+        const rejected: string[] = []
+        for (const id of new Set(ids)) {
+          const record = state.records.find(
+            item => item.id === id && item.principalId === principalId && item.status === 'candidate'
+          )
+          if (!record) continue
+          forgetInState(state, recordContext(record), record.id)
+          state.rejectedCaptures = [
+            ...(state.rejectedCaptures ?? []).filter(item => !sameRejectedCapture(item, record)),
+            {
+              principalId: record.principalId,
+              dataset: record.dataset,
+              contentHash: record.contentHash,
+              at: Date.now(),
+            },
+          ]
+          rejected.push(record.id)
+        }
+        if (rejected.length) pruneState(state)
+        await assertCurrent?.()
+        return rejected
+      },
+      false,
+      true,
+      true
+    )
+  }
+
+  /** "No longer valid": the record stays restorable but is never recalled or synchronized again. */
+  async retire(principalId: string, recordId: string, assertCurrent?: () => Promise<void>): Promise<MemoryRecord> {
+    return this.mutate(
+      async state => {
+        await assertCurrent?.()
+        const record = activeRecord(state, principalId, recordId)
+        supersedeByUser(state, record, Date.now())
+        await assertCurrent?.()
+        return structuredClone(record)
+      },
+      false,
+      true
+    )
+  }
+
+  /**
+   * Undoes a retirement or a correction. A restored correction original replaces its correction
+   * again. A record whose server copy was erased returns under a fresh, device-local identity.
+   */
+  async restore(principalId: string, recordId: string, assertCurrent?: () => Promise<void>): Promise<MemoryRecord> {
+    return this.mutate(
+      async state => {
+        await assertCurrent?.()
+        const record = state.records.find(
+          item => item.id === recordId && item.principalId === principalId && item.status === 'superseded'
         )
+        if (!record || record.provenance?.retired_by !== 'user') throw new Error('Memory cannot be restored.')
+        const now = Date.now()
+        const replacement = state.records.find(
+          item =>
+            item.id === record.provenance?.superseded_by &&
+            item.principalId === principalId &&
+            item.status === 'active' &&
+            item.provenance?.replaces === record.id
+        )
+        if (replacement) supersedeByUser(state, replacement, now)
+        if (
+          record.featureKey &&
+          state.records.some(
+            item =>
+              item !== record &&
+              item.principalId === principalId &&
+              item.dataset === record.dataset &&
+              item.featureKey === record.featureKey &&
+              item.status === 'active'
+          )
+        )
+          throw new Error('A newer version of this memory is active.')
+        const restored =
+          isTombstoned(state, record) || record.serverId || record.serverVersionId || record.synced
+            ? replaceWithDetachedCopy(state, record)
+            : record
+        const {
+          retired_at: _retiredAt,
+          retired_by: _retiredBy,
+          superseded_by: _supersededBy,
+          ...provenance
+        } = restored.provenance ?? {}
+        restored.status = 'active'
+        restored.updatedAt = Math.max(now, restored.updatedAt + 1)
+        restored.provenance = { ...provenance, restored_at: now }
+        await assertCurrent?.()
+        return structuredClone(restored)
+      },
+      false,
+      true
+    )
+  }
+
+  /** "Back to suggestion": an active memory becomes a private candidate the user reviews again. */
+  async demote(principalId: string, recordId: string, assertCurrent?: () => Promise<void>): Promise<MemoryRecord> {
+    return this.mutate(
+      async state => {
+        await assertCurrent?.()
+        const record = activeRecord(state, principalId, recordId)
+        const now = Date.now()
+        let candidate = record
+        if (mayExistRemotely(state, record)) {
+          queueRemoteErasure(state, record)
+          candidate = replaceWithDetachedCopy(state, record)
+        }
+        candidate.status = 'candidate'
+        candidate.visibility = 'private'
+        candidate.updatedAt = Math.max(now, candidate.updatedAt + 1)
+        candidate.provenance = {
+          ...(candidate.provenance ?? {}),
+          requested_visibility: 'private',
+          demoted_at: now,
+          demoted_by: 'user',
+        }
+        await assertCurrent?.()
+        return structuredClone(candidate)
+      },
+      false,
+      true
+    )
+  }
+
+  /** The user's corrected text replaces an active memory; the old version stays restorable. */
+  async correct(
+    principalId: string,
+    recordId: string,
+    replacement: MemoryRecord,
+    assertCurrent?: () => Promise<void>
+  ): Promise<MemoryRecord> {
+    return this.mutate(async state => {
+      await assertCurrent?.()
+      const old = activeRecord(state, principalId, recordId)
+      Object.assign(replacement, {
+        scope: old.scope,
+        dataset: old.dataset,
+        projectId: old.projectId,
+        agentId: old.agentId,
+        sessionId: old.sessionId,
+      })
+      replacement.provenance = { ...(replacement.provenance ?? {}), replaces: old.id }
+      const enqueue =
+        !recordWritePlan(replacement).localOnly && !containsSensitiveMemoryData(memoryRecordDlpPayload(replacement))
+      if (!enqueue) replacement.visibility = 'private'
+      // A keyed memory is replaced on the server by its next version (CAS); otherwise the old copy
+      // is erased there, so the outdated text is not served again.
+      if (old.featureKey) {
+        replacement.featureKey = old.featureKey
+        replacement.expectedPreviousServerVersionId = old.serverVersionId ?? null
       }
-      const needsRemoteDelete = !record || record.synced || !!record.serverId || record.visibility !== 'private'
-      const hasDelete = state.outbox.some(
-        event =>
-          event.operation === 'delete' && event.recordId === recordId && event.principalId === context.principalId
-      )
-      if (
-        needsRemoteDelete &&
-        !state.tombstones.some(
-          tombstone => tombstone.recordId === recordId && tombstone.principalId === context.principalId
-        )
-      ) {
-        state.tombstones.push({
-          principalId: context.principalId,
-          recordId,
-          serverId,
-          scope: context.scope,
-          projectId: context.projectId,
-          agentId: context.agentId,
-          sessionId: context.sessionId,
-          createdAt: Date.now(),
+      supersedeByUser(state, old, Date.now(), { superseded_by: replacement.id }, !(old.featureKey && enqueue))
+      state.records.push(replacement)
+      if (enqueue)
+        state.outbox.push({
+          ...newOutboxEvent(replacement.id, 'upsert', principalId),
+          writeSnapshot: structuredClone(replacement),
         })
-      }
-      if (needsRemoteDelete && !hasDelete) {
-        state.outbox.push(newOutboxEvent(recordId, 'delete', context.principalId))
-      }
-      pruneState(state)
+      await assertCurrent?.()
+      return structuredClone(replacement)
     })
+  }
+
+  async candidatePage(context: MemoryContext, options: CandidatePageOptions): Promise<CandidatePage> {
+    await this.writes
+    const state = await this.load()
+    const now = Date.now()
+    const all = state.records.filter(
+      record =>
+        record.principalId === context.principalId &&
+        record.dataset === context.dataset &&
+        record.status === 'candidate' &&
+        (!record.expiresAt || record.expiresAt > now) &&
+        !isTombstoned(state, record) &&
+        !containsSensitiveMemoryData(memoryRecordDlpPayload(record))
+    )
+    const byUser = (record: MemoryRecord) => record.source === 'user'
+    const user = all.filter(byUser).length
+    const filtered =
+      options.source === 'user'
+        ? all.filter(byUser)
+        : options.source === 'assistant'
+          ? all.filter(record => !byUser(record))
+          : all
+    // Said more often first, then the user's own words, then the newest observation.
+    filtered.sort(
+      (left, right) =>
+        observationCount(right) - observationCount(left) ||
+        Number(byUser(right)) - Number(byUser(left)) ||
+        right.updatedAt - left.updatedAt ||
+        left.id.localeCompare(right.id)
+    )
+    const offset = Math.max(0, Math.floor(Number(options.offset ?? 0)) || 0)
+    const limit = Math.max(1, Math.min(50, Math.floor(Number(options.limit ?? 20)) || 20))
+    return {
+      records: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      totals: { user, assistant: all.length - user },
+    }
   }
 
   async dueOutbox(principalId: string, limit = 20, force = false): Promise<MemoryOutboxEvent[]> {
@@ -2258,12 +2556,14 @@ export class LuczorMemoryService {
           containsSensitiveMemoryData(rememberInputDlpPayload(input))
         )
           continue
-        records.push(
-          await this.buildRecord(
-            { ...input, writeIntent: 'automatic', visibility: 'private', retention: 'durable' },
-            snapshot
-          )
+        const record = await this.buildRecord(
+          { ...input, writeIntent: 'automatic', visibility: 'private', retention: 'durable' },
+          snapshot
         )
+        // An unreviewed assistant excerpt expires; its requested retention stays durable, so
+        // accepting it clears the expiry. The user's own statements do not expire unreviewed.
+        if (record.source === 'assistant') record.expiresAt = record.createdAt + ASSISTANT_CANDIDATE_TTL_MS
+        records.push(record)
       }
       if (((await getVerifiedAccountSnapshot())?.principalId ?? 'device-local') !== snapshot.principalId)
         throw new Error('scope_changed')
@@ -2963,7 +3263,12 @@ export class LuczorMemoryService {
           if (query.expectedPrincipalId && query.expectedPrincipalId !== snapshot.principalId) return []
           const context = this.context('project', query, snapshot.principalId)
           const limit = Number.isFinite(query.limit) ? Math.max(1, Math.min(4, Math.floor(query.limit!))) : 2
-          const records = await this.offline.sessionCandidates(context, query.query, limit)
+          const records = await this.offline.sessionCandidates(
+            context,
+            query.query,
+            limit,
+            query.excludeCurrentConversation === true
+          )
           const current = await getVerifiedAccountSnapshot()
           if ((current?.principalId ?? 'device-local') !== snapshot.principalId) {
             markFailed()
@@ -2992,28 +3297,226 @@ export class LuczorMemoryService {
 
   private async promoteOperation(recordId: string): Promise<MemoryRecord | null> {
     const snapshot = await this.operationSnapshot()
-    const candidate = await this.offline.recordForOutbox(recordId, snapshot.principalId)
-    if (candidate?.status === 'candidate' && candidate.featureKey && candidate.requiresServerVersionRefresh) {
-      const server = await this.server(snapshot)
-      if (!server) {
-        throw new Error(
-          'The current server memory version could not be verified; keeping the local memory as a candidate.'
-        )
-      }
-      const currentServerVersionId = await server.refreshFeatureVersion(
-        this.context(candidate.scope, candidate, snapshot.principalId),
-        candidate
-      )
-      if (!currentServerVersionId) {
-        throw new Error(
-          'The current server memory version could not be verified; keeping the local memory as a candidate.'
-        )
-      }
-      await this.offline.confirmServerVersion(recordId, snapshot.principalId, currentServerVersionId)
-    }
+    await this.refreshCandidateServerVersion(recordId, snapshot)
     const record = await this.offline.promote(recordId, snapshot.principalId)
     if (record && !recordWritePlan(record).localOnly) void this.flushPendingSync()
     return record
+  }
+
+  /** A conflicted keyed candidate first learns the current server version (its CAS predecessor). */
+  private async refreshCandidateServerVersion(recordId: string, snapshot: MemoryOperationSnapshot): Promise<void> {
+    const candidate = await this.offline.recordForOutbox(recordId, snapshot.principalId)
+    if (candidate?.status !== 'candidate' || !candidate.featureKey || !candidate.requiresServerVersionRefresh) return
+    const server = await this.server(snapshot)
+    if (!server) {
+      throw new Error(
+        'The current server memory version could not be verified; keeping the local memory as a candidate.'
+      )
+    }
+    const currentServerVersionId = await server.refreshFeatureVersion(
+      this.context(candidate.scope, candidate, snapshot.principalId),
+      candidate
+    )
+    if (!currentServerVersionId) {
+      throw new Error(
+        'The current server memory version could not be verified; keeping the local memory as a candidate.'
+      )
+    }
+    await this.offline.confirmServerVersion(recordId, snapshot.principalId, currentServerVersionId)
+  }
+
+  /** Guard for a commit bound to `principalId`: throws `scope_changed` once another account is active. */
+  private principalGuard(principalId: string): () => Promise<void> {
+    return async () => {
+      if (((await getVerifiedAccountSnapshot())?.principalId ?? 'device-local') !== principalId)
+        throw new Error('scope_changed')
+    }
+  }
+
+  /** User changes of existing records, for passive views and the knowledge space; ids only. */
+  private announceUserUpdate(ids: Iterable<string>) {
+    const unique = [...new Set(ids)]
+    recordMemoryLinks(unique, 'updated', 'user')
+    notifyMemoryChanged('user', unique, 'updated')
+  }
+
+  /** User erasure: views, the knowledge space and caches holding memory text drop these ids. */
+  private announceUserErasure(ids: readonly string[]) {
+    if (!ids.length) return
+    recordMemoryLinks(ids, 'removed', 'user')
+    notifyMemoryChanged('user', [...ids], 'removed')
+    notifyMemoryForgotten([...ids])
+  }
+
+  /**
+   * Accepts one candidate. `content` replaces its text first (privacy-checked, marked
+   * `provenance.user_edited`); `target` `project` makes it reusable in every chat of the project,
+   * `user` moves it to the private user scope for all projects. Without a target an accepted chat
+   * excerpt is reused project-wide. Resolves `null` when the candidate no longer exists.
+   */
+  async acceptCandidate(recordId: string, options: AcceptCandidateOptions = {}): Promise<MemoryRecord | null> {
+    const [record] = await trackMemoryActivity('write', () => this.acceptOperation([recordId], options, true))
+    if (record) this.announceUserUpdate([record.id])
+    return record ?? null
+  }
+
+  /** Accepts several candidates in one transaction; resolves the records actually accepted. */
+  async acceptCandidates(
+    ids: readonly string[],
+    options: Pick<AcceptCandidateOptions, 'target'> = {}
+  ): Promise<MemoryRecord[]> {
+    const records = await trackMemoryActivity('write', () =>
+      this.acceptOperation(ids, { target: options.target }, false)
+    )
+    if (records.length) this.announceUserUpdate(records.map(record => record.id))
+    return records
+  }
+
+  private async acceptOperation(
+    ids: readonly string[],
+    options: AcceptCandidateOptions,
+    single: boolean
+  ): Promise<MemoryRecord[]> {
+    const snapshot = await this.operationSnapshot()
+    const principalId = snapshot.principalId
+    if (single && ids[0]) await this.refreshCandidateServerVersion(ids[0], snapshot)
+    const records = await this.offline.accept(principalId, ids, options, this.principalGuard(principalId))
+    if (records.some(record => !recordWritePlan(record).localOnly)) void this.flushPendingSync()
+    return records
+  }
+
+  /** Dismisses one candidate and stops automatic capture from suggesting its text again. */
+  async rejectCandidate(recordId: string): Promise<boolean> {
+    return (await this.rejectCandidates([recordId])) > 0
+  }
+
+  /** Dismisses candidates ("nicht mehr vorschlagen"); resolves how many were dismissed. */
+  async rejectCandidates(ids: readonly string[]): Promise<number> {
+    const rejected = await trackMemoryActivity('write', async () => {
+      const snapshot = await this.operationSnapshot()
+      const removed = await this.offline.reject(snapshot.principalId, ids, this.principalGuard(snapshot.principalId))
+      if (removed.length) void this.flushPendingSync()
+      return removed
+    })
+    this.announceUserErasure(rejected)
+    return rejected.length
+  }
+
+  /** Erases one record in its own scope, whatever its status (active, candidate or superseded). */
+  async forgetRecord(recordId: string): Promise<void> {
+    const forgotten = await trackMemoryActivity('write', async () => {
+      const snapshot = await this.operationSnapshot()
+      const principalId = snapshot.principalId
+      const secretIndex = this.sessionSecrets.findIndex(
+        record => record.id === recordId && record.principalId === principalId
+      )
+      if (secretIndex >= 0) {
+        this.sessionSecrets.splice(secretIndex, 1)
+        return true
+      }
+      const removed = await this.offline.forgetById(principalId, recordId, this.principalGuard(principalId))
+      if (removed) void this.flushPendingSync()
+      return removed
+    })
+    if (forgotten) this.announceUserErasure([recordId])
+  }
+
+  /**
+   * "No longer valid": the active record becomes superseded (`provenance.retired_at`, `retired_by`
+   * `user`); recall skips it and a server copy is erased. Resolves the retired record.
+   */
+  async retireRecord(recordId: string): Promise<MemoryRecord> {
+    const record = await trackMemoryActivity('write', async () => {
+      const snapshot = await this.operationSnapshot()
+      return this.offline.retire(snapshot.principalId, recordId, this.principalGuard(snapshot.principalId))
+    })
+    this.announceUserUpdate([record.id])
+    void this.flushPendingSync()
+    return record
+  }
+
+  /**
+   * Undoes `retireRecord` or `correctRecord` (pass the superseded original's id): the record is
+   * active again and a correction replacing it steps back. A record whose server copy was erased
+   * returns under a new, device-local id, so use the id of the resolved record afterwards.
+   */
+  async restoreRecord(recordId: string): Promise<MemoryRecord> {
+    const record = await trackMemoryActivity('write', async () => {
+      const snapshot = await this.operationSnapshot()
+      return this.offline.restore(snapshot.principalId, recordId, this.principalGuard(snapshot.principalId))
+    })
+    this.announceUserUpdate([recordId, record.id])
+    void this.flushPendingSync()
+    return record
+  }
+
+  /**
+   * "Back to suggestion": the active record becomes a private candidate. A synchronized record is
+   * erased on the server and continues under a new id; use the id of the resolved candidate.
+   */
+  async demoteRecord(recordId: string): Promise<MemoryRecord> {
+    const record = await trackMemoryActivity('write', async () => {
+      const snapshot = await this.operationSnapshot()
+      return this.offline.demote(snapshot.principalId, recordId, this.principalGuard(snapshot.principalId))
+    })
+    this.announceUserUpdate([recordId, record.id])
+    void this.flushPendingSync()
+    return record
+  }
+
+  /**
+   * Replaces an active memory's text: a new active record (source `user`, write intent `explicit`,
+   * `provenance.replaces` = old id) in the same scope, dataset and project; the old one becomes
+   * superseded (`provenance.superseded_by`) and `restoreRecord(oldId)` undoes the correction.
+   * Rejects text that fails the privacy policy.
+   */
+  async correctRecord(recordId: string, content: string): Promise<MemoryRecord> {
+    const record = await trackMemoryActivity('write', async () => {
+      const snapshot = await this.operationSnapshot()
+      const principalId = snapshot.principalId
+      const old = await this.offline.recordForOutbox(recordId, principalId)
+      if (!old || old.status !== 'active') throw new Error('Memory is no longer available.')
+      const replacement = await this.buildRecord(
+        {
+          content,
+          scope: old.scope,
+          projectId: old.projectId,
+          agentId: old.agentId,
+          sessionId: old.sessionId,
+          type: old.type,
+          source: 'user',
+          writeIntent: 'explicit',
+          visibility: old.visibility,
+          retention: old.retention,
+          importance: old.importance,
+          tags: old.tags.filter(tag => !INTERNAL_LINEAGE_TAGS.includes(tag)),
+          provenance: { replaces: old.id },
+        },
+        snapshot
+      )
+      if (replacement.sensitivity === 'secret' || containsSensitiveMemoryData(memoryRecordDlpPayload(replacement)))
+        throw new Error('Memory content failed the privacy policy.')
+      return this.offline.correct(principalId, recordId, replacement, this.principalGuard(principalId))
+    })
+    this.announceUserUpdate([recordId, record.id])
+    void this.flushPendingSync()
+    return record
+  }
+
+  /**
+   * One page of a project's review list: said more often first (`provenance.observation_count`),
+   * then the user's own words, then the newest. `limit` is 1 to 50 (default 20).
+   */
+  async listCandidatePage(projectId: string, options: CandidatePageOptions = {}): Promise<CandidatePage> {
+    return trackMemoryActivity('read', async () => {
+      if (!projectId.trim()) throw new Error('A project is required for memory candidates.')
+      const snapshot = await this.operationSnapshot()
+      const principalId = snapshot.principalId
+      const page = await this.offline.candidatePage(this.context('project', { projectId }, principalId), options)
+      if (((await getVerifiedAccountSnapshot())?.principalId ?? 'device-local') !== principalId)
+        return { records: [], total: 0, totals: { user: 0, assistant: 0 } }
+      return page
+    })
   }
 
   async listCandidates(projectId: string, limit = 8): Promise<MemoryRecord[]> {
@@ -3039,8 +3542,7 @@ export class LuczorMemoryService {
     ids: { userId?: string; projectId?: string; agentId?: string; sessionId?: string } = {}
   ): Promise<void> {
     await trackMemoryActivity('write', () => this.forgetOperation(scope, id, ids))
-    recordMemoryLinks([id], 'removed', 'user')
-    notifyMemoryChanged('user', [id], 'removed')
+    this.announceUserErasure([id])
   }
 
   private async forgetOperation(
@@ -3393,6 +3895,9 @@ export class LuczorMemoryService {
             : '[Geschützter Inhalt]',
         ...(record.content.length > 4000 ? { truncated: true } : {}),
         ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}),
+        // Lifecycle hints for the explorer: repeats seen, and whether restoreRecord can undo a supersession.
+        ...(observationCount(record) > 1 ? { observationCount: observationCount(record) } : {}),
+        ...(record.status === 'superseded' && record.provenance?.retired_by === 'user' ? { restorable: true } : {}),
         ...(Array.isArray(record.provenance?.source_memory_ids)
           ? {
               sourceIds: record.provenance.source_memory_ids
@@ -3499,13 +4004,26 @@ function normalizeState(state: MemoryState): MemoryState {
     .filter(item => !pendingDeletes.has(`${item.principalId}:${item.recordId}`))
     .filter(item => item.createdAt > now - 90 * 24 * 60 * 60_000)
     .slice(-MAX_RECORDS)
+  const rejectedCaptures = (Array.isArray(state.rejectedCaptures) ? state.rejectedCaptures : [])
+    .filter(
+      item =>
+        typeof item?.principalId === 'string' &&
+        typeof item.dataset === 'string' &&
+        typeof item.contentHash === 'string' &&
+        Number.isFinite(item.at) &&
+        item.at > now - REJECTED_CAPTURE_TTL_MS
+    )
+    .sort((left, right) => left.at - right.at)
+    .slice(-MAX_REJECTED_CAPTURES)
 
-  return {
+  const normalized: MemoryState = {
     version: 2,
     maintenance: state.maintenance ?? {},
     captureCoverage: state.captureCoverage ?? [],
     captureQueue: state.captureQueue ?? [],
     synchronization: state.synchronization ?? [],
+    rejectedCaptures,
+    migrations: Array.isArray(state.migrations) ? state.migrations.filter(id => typeof id === 'string') : [],
     records: [...recentRecords, ...protectedRecords].filter(
       (record, index, all) => all.findIndex(candidate => candidate.id === record.id) === index
     ),
@@ -3519,6 +4037,9 @@ function normalizeState(state: MemoryState): MemoryState {
         ) === index
     ),
   }
+  // Loading applies one-time migrations; reads see the migrated state and the next write keeps it.
+  if (applyMemoryMigrations(normalized, now)) migratedStates.add(normalized)
+  return normalized
 }
 
 function pruneState(state: MemoryState): void {
@@ -3526,6 +4047,8 @@ function pruneState(state: MemoryState): void {
   state.records = normalized.records
   state.outbox = normalized.outbox
   state.tombstones = normalized.tombstones
+  state.rejectedCaptures = normalized.rejectedCaptures
+  state.migrations = normalized.migrations
 }
 
 function migrateLegacyRecord(record: Partial<MemoryRecord>): MemoryRecord {
@@ -3596,6 +4119,402 @@ function queueRemoteDelete(state: MemoryState, record: MemoryRecord): void {
     })
   }
   state.outbox.push(newOutboxEvent(record.id, 'delete', record.principalId))
+}
+
+function isTombstoned(state: MemoryState, record: MemoryRecord): boolean {
+  return state.tombstones.some(
+    tombstone => tombstone.recordId === record.id && tombstone.principalId === record.principalId
+  )
+}
+
+function activeRecord(state: MemoryState, principalId: string, recordId: string): MemoryRecord {
+  const record = state.records.find(
+    item => item.id === recordId && item.principalId === principalId && item.status === 'active'
+  )
+  if (!record || isTombstoned(state, record)) throw new Error('Memory is no longer available.')
+  return record
+}
+
+/** The record's own partition, for operations that address a record by id alone. */
+function recordContext(record: MemoryRecord): MemoryContext {
+  return {
+    principalId: record.principalId,
+    scope: record.scope,
+    dataset: record.dataset,
+    projectId: record.projectId,
+    agentId: record.agentId,
+    sessionId: record.sessionId,
+  }
+}
+
+/** Removes a record from its partition; a copy the server may hold gets an erasure marker and delete. */
+function forgetInState(state: MemoryState, context: MemoryContext, recordId: string): void {
+  const record = state.records.find(
+    item => item.principalId === context.principalId && item.dataset === context.dataset && item.id === recordId
+  )
+  const serverId = record?.serverId
+  state.records = state.records.filter(
+    item => !(item.principalId === context.principalId && item.dataset === context.dataset && item.id === recordId)
+  )
+  if (state.maintenance && Object.hasOwn(state.maintenance, context.principalId)) {
+    const journal = Reflect.get(state.maintenance, context.principalId) as MaintenanceJournal
+    journal.artifacts = journal.artifacts.filter(artifact => !artifact.sources.some(source => source.id === recordId))
+  }
+  const needsRemoteDelete = !record || record.synced || !!record.serverId || record.visibility !== 'private'
+  const hasDelete = state.outbox.some(
+    event => event.operation === 'delete' && event.recordId === recordId && event.principalId === context.principalId
+  )
+  if (
+    needsRemoteDelete &&
+    !state.tombstones.some(
+      tombstone => tombstone.recordId === recordId && tombstone.principalId === context.principalId
+    )
+  ) {
+    state.tombstones.push({
+      principalId: context.principalId,
+      recordId,
+      serverId,
+      scope: context.scope,
+      projectId: context.projectId,
+      agentId: context.agentId,
+      sessionId: context.sessionId,
+      createdAt: Date.now(),
+    })
+  }
+  if (needsRemoteDelete && !hasDelete) {
+    state.outbox.push(newOutboxEvent(recordId, 'delete', context.principalId))
+  }
+}
+
+function sameRejectedCapture(item: RejectedCapture, record: MemoryRecord): boolean {
+  return (
+    item.principalId === record.principalId &&
+    item.dataset === record.dataset &&
+    item.contentHash === record.contentHash
+  )
+}
+
+/** Automatic capture never suggests a dismissed text again; explicit writes are not affected. */
+function isRejectedCapture(state: MemoryState, record: MemoryRecord): boolean {
+  return (state.rejectedCaptures ?? []).some(item => sameRejectedCapture(item, record))
+}
+
+function observationCount(record: MemoryRecord): number {
+  const count = Number(record.provenance?.observation_count ?? 1)
+  return Number.isFinite(count) && count >= 1 ? Math.floor(count) : 1
+}
+
+function sameEvidence(left: MemoryEvidenceSource, right: MemoryEvidenceSource): boolean {
+  return (
+    left.kind === right.kind &&
+    left.id === right.id &&
+    left.role === right.role &&
+    left.conversationId === right.conversationId
+  )
+}
+
+/** Whether a message of this conversation is among the record's chat evidence. */
+function observedInConversation(record: MemoryRecord, conversationId: string | undefined): boolean {
+  return (
+    !!conversationId &&
+    (memoryMetadataOf(record)?.evidence.sources.some(
+      source => source.kind === 'chat' && source.conversationId === conversationId
+    ) ??
+      false)
+  )
+}
+
+/**
+ * The stored record a new chat excerpt repeats, from any message: same account and text, not
+ * expired. An unreviewed excerpt only matches an excerpt of the same author in the same dataset, so a
+ * user statement never folds into an assistant suggestion or the reverse; an active memory covers
+ * any repeat, also one the user accepted for all projects.
+ */
+function findCaptureDuplicate(state: MemoryState, record: MemoryRecord, now: number): MemoryRecord | undefined {
+  const userDataset = datasetFor('user', { userId: record.principalId })
+  const matches = state.records.filter(
+    item =>
+      item.principalId === record.principalId &&
+      item.contentHash === record.contentHash &&
+      !isTombstoned(state, item) &&
+      ((item.status === 'active' &&
+        !item.expiresAt &&
+        (item.dataset === record.dataset || item.dataset === userDataset)) ||
+        (item.status === 'candidate' &&
+          (!item.expiresAt || item.expiresAt > now) &&
+          item.dataset === record.dataset &&
+          item.source === record.source &&
+          item.provenance?.capture_policy === CHAT_CAPTURE_POLICY))
+  )
+  return (
+    matches.find(item => item.status === 'active' && item.dataset === record.dataset) ??
+    matches.find(item => item.status === 'active') ??
+    matches.sort((left, right) => left.createdAt - right.createdAt)[0]
+  )
+}
+
+/** Records the synchronization layer may hold keep their exact payload; only local ones absorb. */
+function canAbsorbObservation(state: MemoryState, record: MemoryRecord): boolean {
+  return (
+    record.visibility === 'private' &&
+    record.sensitivity === 'normal' &&
+    !record.synced &&
+    !record.serverId &&
+    !record.serverVersionId &&
+    !state.outbox.some(event => event.principalId === record.principalId && event.recordId === record.id)
+  )
+}
+
+/** Adds observations of the same text: evidence and count grow, text and authority stay. */
+function absorbObservation(target: MemoryRecord, observation: MemoryRecord, count: number): void {
+  const metadata = memoryMetadataOf(target)
+  if (metadata) {
+    const sources = [...metadata.evidence.sources]
+    for (const source of memoryMetadataOf(observation)?.evidence.sources ?? [])
+      if (!sources.some(previous => sameEvidence(previous, source))) sources.push(source)
+    // Bounded like all metadata: the first observation and the newest ones remain.
+    metadata.evidence.sources =
+      sources.length > MAX_EVIDENCE_SOURCES ? [sources[0]!, ...sources.slice(1 - MAX_EVIDENCE_SOURCES)] : sources
+    target.meta = { ...(target.meta ?? {}), memory_metadata: metadata }
+  }
+  target.provenance = { ...(target.provenance ?? {}), observation_count: observationCount(target) + count }
+  target.updatedAt = Math.max(target.updatedAt, observation.updatedAt)
+}
+
+/** One more observation of a stored excerpt or memory; the same message again changes nothing. */
+function recordCaptureObservation(state: MemoryState, existing: MemoryRecord, record: MemoryRecord): void {
+  const incoming = memoryMetadataOf(record)?.evidence.sources ?? []
+  const observed = memoryMetadataOf(existing)?.evidence.sources ?? []
+  if (!incoming.length || incoming.every(source => observed.some(previous => sameEvidence(previous, source)))) return
+  if (existing.dataset !== record.dataset || !canAbsorbObservation(state, existing)) return
+  absorbObservation(existing, record, 1)
+  // Observed again, an unreviewed assistant excerpt stays up for review a little longer.
+  if (existing.status === 'candidate' && existing.expiresAt && record.expiresAt)
+    existing.expiresAt = Math.max(existing.expiresAt, record.expiresAt)
+}
+
+/** The server may hold this record: synchronized, known there, or a syncable write in flight. */
+function mayExistRemotely(state: MemoryState, record: MemoryRecord): boolean {
+  return (
+    !!record.synced ||
+    !!record.serverId ||
+    !!record.serverVersionId ||
+    record.visibility !== 'private' ||
+    state.outbox.some(
+      event => event.principalId === record.principalId && event.recordId === record.id && event.operation !== 'delete'
+    )
+  )
+}
+
+/** Erasure marker and delete event for the record's id, like forget, while its text stays local. */
+function queueRemoteErasure(state: MemoryState, record: MemoryRecord): void {
+  if (!isTombstoned(state, record))
+    state.tombstones.push({
+      principalId: record.principalId,
+      recordId: record.id,
+      serverId: record.serverId,
+      scope: record.scope,
+      projectId: record.projectId,
+      agentId: record.agentId,
+      sessionId: record.sessionId,
+      createdAt: Date.now(),
+    })
+  if (
+    !state.outbox.some(
+      event => event.operation === 'delete' && event.recordId === record.id && event.principalId === record.principalId
+    )
+  )
+    state.outbox.push(newOutboxEvent(record.id, 'delete', record.principalId))
+}
+
+/** Continues a record whose server identity is erased under a fresh, device-local identity. */
+function replaceWithDetachedCopy(state: MemoryState, record: MemoryRecord): MemoryRecord {
+  const copy: MemoryRecord = {
+    ...structuredClone(record),
+    id: uid(),
+    serverId: undefined,
+    serverExternalId: undefined,
+    serverVersionId: undefined,
+    expectedPreviousServerVersionId: undefined,
+    requiresServerVersionRefresh: undefined,
+    synced: false,
+    syncError: undefined,
+    visibility: 'private',
+    provenance: { ...(record.provenance ?? {}), requested_visibility: 'private', detached_from: record.id },
+  }
+  state.records = state.records.filter(item => item !== record)
+  state.records.push(copy)
+  return copy
+}
+
+/** The user's own supersession (retire, correction); restorable until superseded records expire. */
+function supersedeByUser(
+  state: MemoryState,
+  record: MemoryRecord,
+  now: number,
+  patch: Record<string, unknown> = {},
+  eraseRemote = true
+): void {
+  if (eraseRemote && mayExistRemotely(state, record)) queueRemoteErasure(state, record)
+  record.status = 'superseded'
+  record.updatedAt = Math.max(now, record.updatedAt + 1)
+  record.provenance = { ...(record.provenance ?? {}), ...patch, retired_at: now, retired_by: 'user' }
+}
+
+/** Confirms one candidate inside the caller's state transaction. */
+function promoteCandidate(state: MemoryState, record: MemoryRecord, principalId: string): void {
+  const plan = recordWritePlan(record, true)
+  if (record.featureKey) {
+    for (const item of state.records) {
+      if (
+        item.id !== record.id &&
+        item.principalId === principalId &&
+        item.dataset === record.dataset &&
+        item.featureKey === record.featureKey &&
+        item.status === 'active'
+      ) {
+        item.status = 'superseded'
+        item.updatedAt = Date.now()
+        queueRemoteDelete(state, item)
+      }
+    }
+  }
+  record.status = 'active'
+  const sensitive = plan.sensitivity === 'secret' || containsSensitiveMemoryData(memoryRecordDlpPayload(record))
+  record.sensitivity = sensitive ? 'secret' : plan.sensitivity
+  record.retention = sensitive ? 'session' : plan.retention
+  record.visibility = sensitive || plan.localOnly ? 'private' : plan.visibility
+  record.writeIntent = plan.writeIntent
+  record.confidence = plan.confidence
+  record.expiresAt = record.retention === 'session' ? Date.now() + 24 * 60 * 60_000 : undefined
+  record.updatedAt = Date.now()
+  record.provenance = { ...(record.provenance ?? {}), write_reason: plan.reason }
+  record.provenance.storage_confirmed_at = Date.now()
+  // An accepted chat excerpt is reused beyond its chat: project-wide, or in all projects once it
+  // moved to the user scope. Unreviewed, it keeps its capture-time reuse.
+  if (record.provenance.capture_policy === CHAT_CAPTURE_POLICY)
+    record.provenance.reuse_scope = record.scope === 'user' ? 'user' : 'project'
+  // Promotion confirms retention of the selected text; its original author
+  // and evidence classification remain intact.
+  state.outbox = state.outbox.filter(
+    event => !(event.operation === 'upsert' && event.recordId === record.id && event.principalId === record.principalId)
+  )
+  if (!plan.localOnly && !sensitive) {
+    state.outbox.push({
+      ...newOutboxEvent(record.id, 'upsert', principalId),
+      writeSnapshot: structuredClone(record),
+    })
+  }
+}
+
+/** Loaded states that received a one-time migration; the next state write persists it. */
+const migratedStates = new WeakSet<MemoryState>()
+
+/**
+ * Applies the pending one-time migrations in place; returns whether any ran. A migration that fails
+ * on an unexpected shape is skipped (and retried on a later load) instead of making memory unreadable.
+ */
+function applyMemoryMigrations(state: MemoryState, now: number): boolean {
+  const applied = new Set(state.migrations ?? [])
+  const migrations: Array<[string, () => void]> = [
+    [MIGRATION_CAPTURE_CLEANUP, () => cleanUpCaptureBacklog(state, now)],
+    [MIGRATION_ACCEPTED_REUSE, () => widenAcceptedChatReuse(state)],
+  ]
+  let changed = false
+  for (const [id, migrate] of migrations) {
+    if (applied.has(id)) continue
+    try {
+      migrate()
+      applied.add(id)
+      changed = true
+    } catch {
+      console.warn('[memory] one-time migration skipped:', id)
+    }
+  }
+  if (changed) state.migrations = [...applied]
+  return changed
+}
+
+/**
+ * capture-cleanup-v1: exact copies of an unreviewed automatic chat excerpt (same account, dataset,
+ * author and text) collapse into the oldest one with their evidence and observation count, and
+ * unreviewed assistant excerpts get the review expiry. Only private, never synchronized candidates
+ * without pending synchronization are touched, so dropped copies need no erasure marker or delete
+ * event. Active, synchronized or sensitive records and every record's text stay unchanged.
+ */
+function cleanUpCaptureBacklog(state: MemoryState, now: number): void {
+  const eligible = (record: MemoryRecord) =>
+    record.status === 'candidate' &&
+    record.provenance?.capture_policy === CHAT_CAPTURE_POLICY &&
+    record.writeIntent === 'automatic' &&
+    record.sensitivity === 'normal' &&
+    canAbsorbObservation(state, record)
+  const kept = new Map<string, MemoryRecord>()
+  const replacedBy = new Map<string, string>()
+  const copies = state.records
+    .filter(eligible)
+    .sort((left, right) => left.createdAt - right.createdAt || left.updatedAt - right.updatedAt)
+  for (const record of copies) {
+    const key = JSON.stringify([record.principalId, record.dataset, record.contentHash, record.source])
+    const oldest = kept.get(key)
+    if (!oldest) {
+      kept.set(key, record)
+      continue
+    }
+    absorbObservation(oldest, record, observationCount(record))
+    replacedBy.set(record.id, oldest.id)
+  }
+  if (replacedBy.size) {
+    state.records = state.records.filter(record => !replacedBy.has(record.id))
+    for (const coverage of state.captureCoverage ?? [])
+      for (const span of coverage.spans ?? []) {
+        const target = span.recordId ? replacedBy.get(span.recordId) : undefined
+        if (target) span.recordId = target
+      }
+    // Prepared context built from a dropped copy is regenerated from the kept record.
+    for (const journal of Object.values(state.maintenance ?? {}))
+      if (Array.isArray(journal?.artifacts))
+        journal.artifacts = journal.artifacts.filter(
+          artifact => !artifact.sources?.some(source => replacedBy.has(source.id))
+        )
+  }
+  for (const record of state.records)
+    if (eligible(record) && record.source === 'assistant' && !record.expiresAt)
+      record.expiresAt = now + ASSISTANT_CANDIDATE_TTL_MS
+}
+
+/**
+ * accepted-reuse-v1: chat excerpts the user accepted while acceptance kept them bound to their
+ * chat become reusable project-wide. Standalone chats keep their excerpts where that is
+ * detectable: the capture planner binds a user excerpt to its chat only there, and the app state
+ * names standalone chat projects.
+ */
+function widenAcceptedChatReuse(state: MemoryState): void {
+  let standalone: Set<string>
+  try {
+    standalone = new Set(
+      (Array.isArray(appState?.projects) ? appState.projects : [])
+        .filter(project => project.kind === 'standalone-chat')
+        .flatMap(project => [project.id, project.cloud?.externalId].filter((id): id is string => !!id))
+    )
+  } catch {
+    standalone = new Set()
+  }
+  for (const record of state.records) {
+    if (
+      record.status !== 'active' ||
+      record.provenance?.capture_policy !== CHAT_CAPTURE_POLICY ||
+      record.writeIntent !== 'confirmed' ||
+      record.provenance.reuse_scope !== 'conversation' ||
+      record.synced ||
+      record.serverId ||
+      record.serverVersionId ||
+      record.source === 'user' ||
+      (record.projectId && standalone.has(record.projectId))
+    )
+      continue
+    record.provenance = { ...record.provenance, reuse_scope: 'project' }
+  }
 }
 
 /** Metadata versions have their own immutable write identities, never replay a changed original write. */

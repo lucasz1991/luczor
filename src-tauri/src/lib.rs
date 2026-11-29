@@ -179,6 +179,8 @@ pub fn run() {
             commands::device_key::device_key_set,
             commands::device_key::device_key_delete,
             commands::device_key::memory_key_get_or_create,
+            commands::memory_store::memory_state_read,
+            commands::memory_store::memory_state_write,
             commands::repository_graph::local_graph_bind,
             commands::repository_graph::local_graph_index,
             commands::repository_graph::local_graph_cancel_index,

@@ -22,10 +22,17 @@ export type ToolContext = {
   projectId: string
   signal?: AbortSignal
   execution?: import('@/services/executionGate').ExecutionTicket
+  /** Model of the run that receives the result: `local` only for the local llama.cpp gateway. */
   inferenceTarget?: 'local' | 'external'
   workspaceScope?: WorkspaceScope
   /** Shared run identity used by the main window and the mini chat. */
   toolSessionId?: string
+  /** Host-captured chat of this run; never taken from model arguments. */
+  conversationId?: string
+  /** Host-captured user message that started this run; never taken from model arguments. */
+  triggerMessageId?: string
+  /** True only when a person approved exactly this call. Auto execution and full access are not approvals. */
+  humanApproved?: boolean
 }
 
 export type ToolDef = {
@@ -56,6 +63,13 @@ export type ToolDef = {
   sessionKind?: ToolSessionKind
   /** Approval applies to one call or to the bounded session. */
   approvalMode?: ToolApprovalMode
+  /**
+   * The tool has its own `inferenceTarget: 'external'` branch that returns only provider-safe output
+   * (or refuses). Without it, the agent loop withholds a device-local result from an external model.
+   */
+  externalSafe?: boolean
+  /** `false` keeps the per-call approval even when the execution policy auto-executes mutating tools. */
+  autoExecute?: boolean
   /** Execute the tool. Return value must be JSON-serializable. */
   execute: (args: Record<string, unknown>, ctx: ToolContext) => Promise<unknown>
 }

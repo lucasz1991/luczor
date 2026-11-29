@@ -1,4 +1,4 @@
-import { luczorMemory } from '@/services/memory/luczorMemory'
+import { getMemoryPrefs, luczorMemory, memoryUseServer } from '@/services/memory/luczorMemory'
 import { memoryPriority, MEMORY_PRIORITIES } from '@/services/memory/memoryPriority'
 import { memoryMetadataOf, parseMemoryClassification } from '@/services/memory/memoryMetadata'
 import { redactAbsoluteFilesystemPaths, redactProviderSecrets } from '@/services/prompt/promptContextAssembler'
@@ -9,6 +9,14 @@ const MAX_RESULT_CHARS = 7_000
 // b10809 rejects exactly 2000 grammar repetitions; keep schema and execution aligned.
 // https://github.com/ggml-org/llama.cpp/blob/5266f24da/src/llama-grammar.cpp
 const MAX_QUERY_CHARS = 1999
+export const RECALL_INJECT_OFF_NOTE =
+  '„Erinnerungen in Prompt einblenden“ ist ausgeschaltet; es wurden keine Erinnerungen abgerufen.'
+export const RECALL_SERVER_OFF_NOTE =
+  '„Server-Memory (Cognee) nutzen“ ist ausgeschaltet; für das externe Modell wurden keine Erinnerungen abgerufen.'
+export const REMEMBER_SWITCHED_OFF_NOTE =
+  'Nicht gespeichert: „Antworten automatisch merken“ ist ausgeschaltet und dieser Aufruf wurde nicht einzeln freigegeben.'
+export const REMEMBER_CANDIDATE_NOTE =
+  'Als unbestätigter Vorschlag gespeichert, nicht als aktive Erinnerung. Aktiv wird er erst, wenn der Nutzer ihn übernimmt.'
 
 function compactText(value: string, maximum: number): string {
   const safe = redactAbsoluteFilesystemPaths(redactProviderSecrets(value)).trim()
@@ -25,6 +33,8 @@ export const memoryTools: ToolDef[] = [
     requiresApproval: false,
     dataHandling: 'ephemeral',
     retentionPolicy: 'local_only',
+    // External inference reads only provider-safe shared memory (see execute).
+    externalSafe: true,
     risk: 'low',
     scope: 'project',
     effects: ['read'],
@@ -74,16 +84,27 @@ export const memoryTools: ToolDef[] = [
       if (scope === 'project' && (typeof ctx.projectId !== 'string' || !ctx.projectId.trim())) {
         throw new Error('An active project is required for project memory recall.')
       }
+      // The switch that keeps memories out of the prompt keeps them out of tool results as well.
+      if (!(await getMemoryPrefs()).inject)
+        return { scope, memories: [], truncated: false, note: RECALL_INJECT_OFF_NOTE }
+      // Only the host's captured inference target can unlock private recall.
+      // Do not forward a query composed from private context to shared search.
+      const local = ctx.inferenceTarget === 'local'
+      // Without server memory the user's memories stay on this device, also for an external model.
+      if (!local && !(await memoryUseServer()))
+        return { scope, memories: [], truncated: false, note: RECALL_SERVER_OFF_NOTE }
       const query = {
         query: args.query.trim(),
         scope,
         ...(scope === 'project' ? { projectId: ctx.projectId } : {}),
-        limit,
+        // One more than requested shows whether further matches exist.
+        limit: limit + 1,
       } as const
-      // Only the host's captured inference target can unlock private recall.
-      // Do not forward a query composed from private context to shared search.
-      const records =
-        ctx.inferenceTarget === 'local' ? await luczorMemory.recallLocal(query) : await luczorMemory.recall(query)
+      // The run's own chat unlocks its conversation-scoped active memories, on this device only.
+      const conversationId = ctx.conversationId ?? ctx.execution?.scope?.conversationId
+      const records = local
+        ? await luczorMemory.recallLocal({ ...query, ...(conversationId ? { sessionId: conversationId } : {}) })
+        : await luczorMemory.recall(query)
       const memories: Array<{
         id: string
         content: string
@@ -188,6 +209,10 @@ export const memoryTools: ToolDef[] = [
     requiresApproval: true,
     dataHandling: 'ephemeral',
     retentionPolicy: 'local_only',
+    // An external model receives only the status receipt, without the local record id (see execute).
+    externalSafe: true,
+    // A durable memory needs the person's own decision; auto execution must not replace it.
+    autoExecute: false,
     risk: 'sensitive',
     scope: 'project',
     effects: ['write'],
@@ -241,30 +266,44 @@ export const memoryTools: ToolDef[] = [
       const priority = args.priority
       if (priority !== 'background' && priority !== 'normal' && priority !== 'high' && priority !== 'critical')
         throw new Error('Unknown memory priority.')
+      const classification =
+        args.classification === undefined ? undefined : parseMemoryClassification(args.classification)
+      // Only a person approving exactly this call makes the note active. Otherwise it is a candidate
+      // for review, and only while the user lets Luczor remember on its own.
+      const approved = ctx.humanApproved === true
+      if (!approved && !(await getMemoryPrefs()).autoRemember)
+        return { status: 'skipped', saved_locally: false, message: REMEMBER_SWITCHED_OFF_NOTE }
+      // Provenance comes from the host's run, never from model arguments.
+      const conversationId = ctx.conversationId ?? ctx.execution?.scope?.conversationId
+      const runId = ctx.execution?.scope?.runId ?? ctx.toolSessionId
       const record = await luczorMemory.remember({
         content: args.content.trim(),
         scope,
         ...(scope === 'project' ? { projectId: ctx.projectId } : {}),
         priority,
         source: 'assistant',
-        writeIntent: 'system',
+        // planMemoryWrite keeps `inferred` a candidate; `system` is the approved active private note.
+        writeIntent: approved ? 'system' : 'inferred',
         retention: 'durable',
         visibility: 'private',
         confidence: 0.35,
-        provenance: { generated_locally: true, storage_authorization: 'execution_policy' },
-        sessionId: ctx.execution?.scope?.conversationId ?? ctx.toolSessionId,
-        sourceRef: ctx.execution?.scope?.runId ?? ctx.toolSessionId,
+        provenance: {
+          generated_locally: ctx.inferenceTarget === 'local',
+          storage_authorization: approved ? 'user_approval' : 'awaiting_review',
+        },
+        sessionId: conversationId ?? ctx.toolSessionId,
+        sourceRef: runId,
+        // The triggering user message gives the evidence a chat source. The text itself stays
+        // attributed to the assistant: an approval confirms storing it, not that the user stated it.
         origin: {
           role: 'assistant',
-          conversationId: ctx.execution?.scope?.conversationId,
-          runId: ctx.execution?.scope?.runId ?? ctx.toolSessionId,
+          conversationId,
+          runId,
+          ...(ctx.triggerMessageId ? { messageId: ctx.triggerMessageId } : {}),
         },
-        ...(args.classification === undefined
-          ? {}
-          : { classification: parseMemoryClassification(args.classification) }),
+        ...(classification === undefined ? {} : { classification }),
       })
-      return {
-        id: record.id,
+      const receipt = {
         priority,
         priority_label: MEMORY_PRIORITIES[memoryPriority(record.importance)].label,
         status: record.status,
@@ -277,7 +316,10 @@ export const memoryTools: ToolDef[] = [
               : record.visibility === 'private'
                 ? 'local_only'
                 : 'queued',
+        ...(record.status === 'candidate' ? { message: REMEMBER_CANDIDATE_NOTE } : {}),
       }
+      // The local record id stays on this device; an external model gets the status alone.
+      return ctx.inferenceTarget === 'local' ? { id: record.id, ...receipt } : receipt
     },
   },
 ]

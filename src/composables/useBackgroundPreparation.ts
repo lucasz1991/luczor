@@ -6,6 +6,7 @@ import { getVerifiedAccountSnapshot } from '@/services/accountPrincipal'
 import { executionGate, onExecutionInvalidated } from '@/services/executionGate'
 import { refreshAssistantProfile } from '@/services/assistantProfile'
 import { getMemoryPrefs } from '@/services/memory/luczorMemory'
+import { onMemoryStateSaved } from '@/services/memory/memoryStateFile'
 import { buildProjectStartContext } from '@/services/prompt/projectStartContext'
 import {
   BACKGROUND_CONTEXT_PREPARATION_KEY,
@@ -312,13 +313,22 @@ export function useBackgroundPreparation(options: Options) {
       return false
     }
   }
+  function observeMemory(callback: () => void): boolean {
+    if (stopped) return false
+    try {
+      unsubscribers.push(onMemoryStateSaved(callback))
+      return true
+    } catch {
+      return false
+    }
+  }
   onMounted(async () => {
     window.addEventListener('beforeunload', stop)
     window.addEventListener('luczor:api-identity-changing', changing)
     window.addEventListener('luczor:api-identity-changed', changed)
     await loadSettings().catch(() => {})
     // Failure to observe memory disables memory caching, without disabling live settings.
-    memoryObserved = await observeStore('luczor.memory.json', () => {
+    memoryObserved = observeMemory(() => {
       memoryRevision++
       cache.invalidate()
       schedulePrefetch()

@@ -227,15 +227,12 @@ describe('the user’s own statements in device-local recall', () => {
   })
 
   it('never reuses a candidate captured before the policy existed', async () => {
-    const legacy = planAutomaticChatCapture(
-      {
-        projectId: PROJECT,
-        conversationId: 'chat-a',
-        expectedPrincipalId: 'device-local',
-        message: { id: 'legacy-message', role: 'user', content: PREFERENCE, ts: 50 },
-      },
-      true
-    ).map(input => {
+    const legacy = planAutomaticChatCapture({
+      projectId: PROJECT,
+      conversationId: 'chat-a',
+      expectedPrincipalId: 'device-local',
+      message: { id: 'legacy-message', role: 'user', content: PREFERENCE, ts: 50 },
+    }).map(input => {
       const { reuse_policy: _stamp, ...provenance } = input.provenance ?? {}
       return { ...input, provenance }
     })

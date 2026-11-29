@@ -23,6 +23,7 @@ import {
 } from '@/services/inference/coordinator'
 import { decideHybridRoute } from '@/services/inference/hybridRouter'
 import {
+  IDLE_SCOPE_MISMATCH_NATIVE_ERROR,
   LocalInferenceError,
   LocalModelManager,
   type LocalRuntimeTransport,
@@ -790,6 +791,66 @@ describe('local inference coordinator and approved external gateway', () => {
     expect(harness.requests).toHaveLength(2)
     expect(harness.requests[1]?.scopeDigest).toBe(harness.requests[0]?.scopeDigest)
     expect(harness.prepareModel).not.toHaveBeenCalled()
+  })
+
+  async function releasedResident() {
+    const verified = await manifest('promoted_preferred')
+    const harness = makeHarness(verified)
+    await harness.coordinator.initialize(bootstrap())
+    const foreground = await harness.coordinator.resolveTurn({
+      projectId: 'p1',
+      routingSettings: { preference: 'local_only' },
+    })
+    const modelId = foreground.decision!.modelReleaseId!
+    const exposed = [harness.coordinator.residentScopeProjectId(), harness.coordinator.status().residentProjectId]
+    harness.coordinator.runtimeReleased()
+    // A freshly prepared, still unbound resident of the same release.
+    harness.coordinator.reconcileNativeStatus({
+      manifestAvailable: true,
+      catalogVersion: verified.catalogVersion,
+      policyVersion: verified.policyVersion,
+      activeModelId: modelId,
+      state: 'ready',
+      readiness: [await harness.prepareModel(modelId)],
+    })
+    return { harness, modelId, exposed }
+  }
+
+  it('exposes the project that owns the resident runtime and records a completed idle claim', async () => {
+    const { harness, modelId, exposed } = await releasedResident()
+    expect(exposed).toEqual(['p1', 'p1'])
+    expect(harness.coordinator.residentScopeProjectId()).toBeUndefined()
+    const idle = await harness.coordinator.residentOptimizationGateway('p2', modelId)
+    expect(harness.coordinator.residentScopeProjectId()).toBeUndefined()
+    await idle.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p2')
+    expect(harness.coordinator.status().residentProjectId).toBe('p2')
+    // A refused claim of another project never moves the binding.
+    vi.mocked(harness.transport.stream).mockRejectedValueOnce(IDLE_SCOPE_MISMATCH_NATIVE_ERROR)
+    const other = await harness.coordinator.residentOptimizationGateway('p3', modelId)
+    await expect(other.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })).rejects.toMatchObject({
+      code: 'idle_scope_mismatch',
+    })
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p2')
+    const again = await harness.coordinator.residentOptimizationGateway('p2', modelId)
+    await again.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })
+    expect(harness.requests).toHaveLength(2)
+    expect(harness.requests[1]?.scopeDigest).toBe(harness.requests[0]?.scopeDigest)
+    harness.coordinator.runtimeReleased()
+    expect(harness.coordinator.residentScopeProjectId()).toBeUndefined()
+  })
+
+  it('never lets a finishing idle claim overwrite a newer chat binding', async () => {
+    const { harness, modelId } = await releasedResident()
+    const pending = deferred<InferenceResult>()
+    vi.mocked(harness.transport.stream).mockImplementationOnce(() => pending.promise)
+    const idle = await harness.coordinator.residentOptimizationGateway('p2', modelId)
+    const claim = idle.streamChatWithTools({ ...basicRequest, taskType: 'context.optimize' })
+    await harness.coordinator.resolveTurn({ projectId: 'p5', routingSettings: { preference: 'local_only' } })
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p5')
+    pending.resolve({ content: 'lokal', toolCalls: [], rawToolCalls: [], finishReason: 'stop' })
+    await claim
+    expect(harness.coordinator.residentScopeProjectId()).toBe('p5')
   })
 
   it('idle routing cannot prepare a cold model, refresh policy or choose a provider fallback', async () => {

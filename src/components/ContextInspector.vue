@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import AiIcon from './ai/AiIcon.vue'
+import MemoryFragmentActions from './memory/MemoryFragmentActions.vue'
 import type { ActivityStep as ToolChip } from './ai/types'
 import { statusLabels } from './ai/types'
 import { estimatePromptTokens, type PromptFragment } from '@/services/prompt/promptContextAssembler'
@@ -9,10 +10,14 @@ import {
   CONTEXT_OMISSION_LABELS,
   CONTEXT_SOURCE_LABELS,
   CONTEXT_SOURCE_ORDER,
-  CONTEXT_TRUST_LABELS,
   fragmentTitle,
+  fragmentTrustLabel,
+  isCandidateMemoryFragment,
+  memoryFragmentRecordId,
+  stalenessLabel,
   type ContextSnapshot,
 } from '@/services/contextInspector'
+import { forgottenMemoryIds } from '@/services/memory/memoryUndo'
 
 const props = withDefaults(
   defineProps<{
@@ -81,6 +86,14 @@ const repositoryStatus = computed(() => {
     ready: 'Repository durchsucht',
   }[graph.status]
 })
+/** A memory forgotten in this session keeps its place in older snapshots, but not its text. */
+function isForgotten(fragment: PromptFragment): boolean {
+  const recordId = memoryFragmentRecordId(fragment)
+  return !!recordId && forgottenMemoryIds.has(recordId)
+}
+const rawHidden = computed(
+  () => props.snapshot?.fragments.some(fragment => selectedIds.value.has(fragment.id) && isForgotten(fragment)) ?? false
+)
 </script>
 
 <template>
@@ -139,7 +152,8 @@ const repositoryStatus = computed(() => {
             <template v-if="snapshot.retrieval.memoryDiagnostics.statements"
               >{{ snapshot.retrieval.memoryDiagnostics.statements }} eigene unbestätigte Vorgaben aus dem Projekt und
             </template>
-            {{ snapshot.retrieval.memoryDiagnostics.conversationExcerpts }} unbestätigte Auszüge dieses Chats gefunden.
+            {{ snapshot.retrieval.memoryDiagnostics.conversationExcerpts }} unbestätigte Nutzerhinweise aus anderen Chats
+            dieses Projekts gefunden.
           </template>
           <template v-else>Automatischer Gedächtniskontext ist ausgeschaltet.</template>
         </p>
@@ -169,15 +183,24 @@ const repositoryStatus = computed(() => {
             <span class="context-fragment__badge" :data-tone="state(fragment).tone">{{ state(fragment).label }}</span>
           </summary>
           <div class="context-fragment__meta">
-            <span>{{ CONTEXT_TRUST_LABELS[fragment.trust] }}</span>
+            <span>{{ fragmentTrustLabel(fragment) }}</span>
             <span>{{ CONTEXT_EGRESS_LABELS[fragment.egress] }}</span>
             <span v-if="fragment.priority !== undefined">Priorität {{ fragment.priority }}</span>
-            <span v-if="fragment.provenance?.staleness">{{ fragment.provenance.staleness }}</span>
+            <span v-if="fragment.provenance?.staleness">{{ stalenessLabel(fragment.provenance.staleness) }}</span>
             <span v-if="fragment.provenance?.confidence !== undefined"
               >Konfidenz {{ Math.round((fragment.provenance.confidence ?? 0) * 100) }} %</span
             >
           </div>
-          <pre class="context-fragment__body">{{ fragment.content }}</pre>
+          <p v-if="isForgotten(fragment)" class="context-fragment__body context-fragment__forgotten">
+            Vergessen – der Inhalt wird hier nicht mehr angezeigt.
+          </p>
+          <pre v-else class="context-fragment__body">{{ fragment.content }}</pre>
+          <MemoryFragmentActions
+            v-if="memoryFragmentRecordId(fragment)"
+            :record-id="memoryFragmentRecordId(fragment) ?? ''"
+            :candidate="isCandidateMemoryFragment(fragment)"
+            :project-id="snapshot.projectId"
+          />
         </details>
       </div>
 
@@ -210,7 +233,8 @@ const repositoryStatus = computed(() => {
         @toggle="showRaw = ($event.target as HTMLDetailsElement).open"
       >
         <summary>Ausgewählter Kontextblock ({{ target === 'local' ? 'lokal' : 'extern' }})</summary>
-        <pre>{{ pkg?.text || '— leer —' }}</pre>
+        <pre v-if="rawHidden">Enthält vergessene Erinnerungen und wird deshalb nicht mehr angezeigt.</pre>
+        <pre v-else>{{ pkg?.text || '— leer —' }}</pre>
       </details>
     </template>
   </section>
@@ -379,6 +403,10 @@ const repositoryStatus = computed(() => {
   font: 11px/1.6 var(--font-mono, monospace);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.context-fragment__forgotten {
+  font-family: var(--ai-font);
+  font-style: italic;
 }
 .context-inspector__raw {
   border-top: 1px solid var(--ai-line);

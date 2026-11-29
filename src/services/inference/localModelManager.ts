@@ -97,6 +97,16 @@ function safeNativeRuntimeFailure(error: unknown): string | undefined {
   return SAFE_NATIVE_RUNTIME_FAILURES.some(pattern => pattern.test(message)) ? message : undefined
 }
 
+/** Exact native refusal of an idle claim whose resident runtime another project scope owns. */
+export const IDLE_SCOPE_MISMATCH_NATIVE_ERROR =
+  'Background local optimization waits for the resident project scope (idle_scope_mismatch).'
+
+function idleScopeMismatch(error: unknown): boolean {
+  if (error instanceof LocalInferenceError) return error.code === 'idle_scope_mismatch'
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  return message === IDLE_SCOPE_MISMATCH_NATIVE_ERROR
+}
+
 type ActiveLocalRequest = {
   controller: AbortController
   catalogBinding: LocalCatalogBinding
@@ -462,6 +472,27 @@ export class LocalModelManager {
         }
         await this.cancelActive(requestId, active).catch(() => undefined)
         throw abortError()
+      }
+
+      // A refused idle claim ran no inference: another project's scope owns the resident
+      // (a scheduling wait) or no matching resident exists. Neither is model-health
+      // evidence, so idle work can never put the chat model into cooldown.
+      if (
+        idleOptimization &&
+        (idleScopeMismatch(error) || (error instanceof LocalInferenceError && error.code === 'runtime_start_failed'))
+      ) {
+        if (operationEpoch === this.boundaryEpoch) {
+          this.health.set(release.id, { ...previous, updatedAt: nowIso(this.now) })
+        }
+        if (idleScopeMismatch(error)) {
+          throw new LocalInferenceError(
+            'Die Leerlaufpflege wartet auf das Projekt der geladenen Runtime.',
+            'idle_scope_mismatch',
+            true,
+            false
+          )
+        }
+        throw error
       }
 
       // Rejected input and an idle job's own bounded deadline are not model-

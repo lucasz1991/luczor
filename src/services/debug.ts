@@ -1,14 +1,30 @@
 import { Store } from '@tauri-apps/plugin-store'
-import { readTrace, debugScope, traceEnabled } from './debugTrace'
+import {
+  DEBUG_TRACE_ENABLED_KEY,
+  debugScope,
+  purgeLegacyTrace,
+  queueDebugStoreWrite,
+  readTrace,
+  traceEnabled,
+} from './debugTrace'
 import { state } from '@/state/store'
 import { getApiConfig, LuczorApi } from '@/services/api/luczorApi'
+import { pushToast } from '@/services/toast'
 import { voiceRuntimeStatus, type VoiceRuntimeStatus } from '@/services/voice/localVoice'
 
 const SETTINGS_STORE = 'luczor.settings.json'
 const DEBUG_STORE = 'luczor.debug.json'
 const DEBUG_EVENTS = 'events'
+const DECLINED_REQUESTS = 'declined_report_requests'
 const MAX_EVENTS = 300
+const MAX_DECLINED_REQUESTS = 50
 const POLL_INTERVAL_MS = 20_000
+/** An administrator request nobody answered is void after this time. */
+export const DIAGNOSTIC_REQUEST_TTL_MS = 24 * 60 * 60 * 1000
+/** Dispatched once per newly received administrator request; detail: DiagnosticReportRequest. */
+export const DIAGNOSTIC_REPORT_REQUESTED_EVENT = 'luczor:diagnostic-report-requested'
+/** Dispatched whenever the pending list changes; detail: { pending: number }. */
+export const DIAGNOSTIC_REPORT_REQUESTS_CHANGED_EVENT = 'luczor:diagnostic-report-requests-changed'
 const REPORTABLE_EVENTS = new Set([
   'api_config_missing',
   'api_http_error',
@@ -72,7 +88,21 @@ export type DebugReport = {
   debug_events: DebugReportEvent[]
 }
 
-export type DebugCollectionResult = 'disabled' | 'unconfigured' | 'idle' | 'uploaded' | 'failed'
+export type DebugCollectionResult =
+  'disabled' | 'unconfigured' | 'idle' | 'pending' | 'declined' | 'expired' | 'uploaded' | 'failed'
+
+/** An administrator request waiting for the user's decision. Nothing is uploaded before approval. */
+export type DiagnosticReportRequest = { id: string; requestedAt: string; expiresAt: string }
+
+type PendingReportRequest = DiagnosticReportRequest & { owner: string }
+
+const pendingRequests = new Map<string, PendingReportRequest>()
+/** Session copy of the persisted decisions: request id -> end of its answer window (ms). */
+const declinedRequests = new Map<string, number>()
+/** The server re-sends a claimed request; its answer window starts when it was first seen. */
+const firstSeenRequests = new Map<string, number>()
+const uploadingRequests = new Set<string>()
+let declinedLoaded = false
 
 const SENSITIVE_KEY =
   /(?:api[_-]?key|authorization|bearer|client[_-]?id|content|device[_-]?key|email|filename|message|name|password|path|prompt|project|reason|request[_-]?id|secret|source|text|token|url|wake[_-]?word)/i
@@ -141,25 +171,34 @@ export async function getDebugCollectionEnabled(): Promise<boolean> {
   }
 }
 
+/**
+ * Revoking consent also ends the chat trace, drops unanswered administrator requests and
+ * deletes everything collected so far (the same path as "Diagnosedaten löschen").
+ */
 export async function setDebugCollectionEnabled(enabled: boolean): Promise<void> {
   const store = await Store.load(SETTINGS_STORE)
   await store.set(DEBUG_COLLECTION_ENABLED_KEY, enabled === true)
+  // The chat trace never resumes on its own when diagnostics are enabled again.
+  if (enabled !== true) await store.set(DEBUG_TRACE_ENABLED_KEY, false)
   await store.save()
+  if (enabled === true) return
+  dropPendingRequests()
+  await clearDebugData()
 }
 
 export async function clearDebugData(): Promise<void> {
-  const store = await Store.load(DEBUG_STORE)
-  await store.clear()
-  await store.save()
+  // Queued behind pending trace writes, so none of them can bring cleared data back.
+  await queueDebugStoreWrite(async () => {
+    const store = await Store.load(DEBUG_STORE)
+    await store.clear()
+    await store.save()
+  })
 }
 
 export async function recordDebugEvent(level: DebugLevel, event: string, detail?: unknown): Promise<void> {
   if (!(await getDebugCollectionEnabled())) return
 
   try {
-    const store = await Store.load(DEBUG_STORE)
-    const stored = (await store.get<DebugEvent[]>(DEBUG_EVENTS)) ?? []
-    const events = Array.isArray(stored) ? stored : []
     const safeDetail = sanitizeLocalDetail(detail)
     const next: DebugEvent = {
       at: new Date().toISOString(),
@@ -167,11 +206,15 @@ export async function recordDebugEvent(level: DebugLevel, event: string, detail?
       event: normalizeEventName(event),
       ...(safeDetail === undefined ? {} : { detail: safeDetail as DebugEvent['detail'] }),
     }
-
-    // A concurrent opt-out must win over an event already being prepared.
-    if (!(await getDebugCollectionEnabled())) return
-    await store.set(DEBUG_EVENTS, [...events, next].slice(-MAX_EVENTS))
-    await store.save()
+    await queueDebugStoreWrite(async () => {
+      // A concurrent opt-out must win over an event already being prepared.
+      if (!(await getDebugCollectionEnabled())) return
+      const store = await Store.load(DEBUG_STORE)
+      const stored = (await store.get<DebugEvent[]>(DEBUG_EVENTS)) ?? []
+      const events = Array.isArray(stored) ? stored : []
+      await store.set(DEBUG_EVENTS, [...events, next].slice(-MAX_EVENTS))
+      await store.save()
+    })
   } catch {
     // Diagnostics must never interfere with the assistant.
   }
@@ -280,30 +323,201 @@ export function installDebugCapture(): void {
   })
 }
 
+function emitRequestsChanged(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(
+    new CustomEvent(DIAGNOSTIC_REPORT_REQUESTS_CHANGED_EVENT, { detail: { pending: pendingRequests.size } })
+  )
+}
+
+function publicRequest({ id, requestedAt, expiresAt }: PendingReportRequest): DiagnosticReportRequest {
+  return { id, requestedAt, expiresAt }
+}
+
+/** Unanswered administrator requests of this session, oldest first. */
+export function pendingDiagnosticReportRequests(): DiagnosticReportRequest[] {
+  const now = Date.now()
+  return [...pendingRequests.values()]
+    .filter(request => Date.parse(request.expiresAt) > now)
+    .sort((left, right) => left.requestedAt.localeCompare(right.requestedAt))
+    .map(publicRequest)
+}
+
+function dropPendingRequests(): void {
+  if (!pendingRequests.size) return
+  pendingRequests.clear()
+  emitRequestsChanged()
+}
+
+/** Expired requests and requests received for another account are dropped, never uploaded. */
+function prunePendingRequests(owner?: string): void {
+  const now = Date.now()
+  let changed = false
+  for (const [id, request] of pendingRequests) {
+    if (Date.parse(request.expiresAt) > now && (owner === undefined || request.owner === owner)) continue
+    pendingRequests.delete(id)
+    changed = true
+  }
+  if (changed) emitRequestsChanged()
+}
+
+async function loadDeclinedRequests(): Promise<void> {
+  if (declinedLoaded) return
+  try {
+    const stored = await (await Store.load(DEBUG_STORE)).get<unknown>(DECLINED_REQUESTS)
+    for (const entry of Array.isArray(stored) ? stored : []) {
+      const { id, expiresAt } = (entry ?? {}) as { id?: unknown; expiresAt?: unknown }
+      if (typeof id === 'string' && typeof expiresAt === 'number') declinedRequests.set(id, expiresAt)
+    }
+    declinedLoaded = true
+  } catch {
+    // Without the ledger a declined request may be offered again; it is still never sent unasked.
+  }
+}
+
+/** Persisted so a restart does not ask again within the request's answer window. */
+async function rememberDeclinedRequest(id: string, expiresAt: number): Promise<void> {
+  const now = Date.now()
+  declinedRequests.set(id, expiresAt)
+  for (const [key, until] of declinedRequests) if (until <= now) declinedRequests.delete(key)
+  try {
+    await queueDebugStoreWrite(async () => {
+      if (!(await getDebugCollectionEnabled())) return
+      const store = await Store.load(DEBUG_STORE)
+      const entries = [...declinedRequests].slice(-MAX_DECLINED_REQUESTS)
+      await store.set(
+        DECLINED_REQUESTS,
+        entries.map(([key, until]) => ({ id: key, expiresAt: until }))
+      )
+      await store.save()
+    })
+  } catch {
+    // The decision still applies for this session.
+  }
+}
+
+async function registerReportRequest(
+  request: { id: string; requested_at?: string | null },
+  owner: string
+): Promise<DebugCollectionResult> {
+  const now = Date.now()
+  await loadDeclinedRequests()
+  if ((declinedRequests.get(request.id) ?? 0) > now) return 'declined'
+  if (pendingRequests.has(request.id)) return 'pending'
+  const seen = firstSeenRequests.get(request.id) ?? now
+  firstSeenRequests.set(request.id, seen)
+  const requested = Date.parse(request.requested_at ?? '')
+  // A server timestamp from the future must not extend the answer window.
+  const requestedAtMs = Number.isFinite(requested) ? Math.min(requested, seen) : seen
+  const expiresAtMs = requestedAtMs + DIAGNOSTIC_REQUEST_TTL_MS
+  if (expiresAtMs <= now) return 'expired'
+  const entry: PendingReportRequest = {
+    id: request.id,
+    requestedAt: new Date(requestedAtMs).toISOString(),
+    expiresAt: new Date(expiresAtMs).toISOString(),
+    owner,
+  }
+  pendingRequests.set(request.id, entry)
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(DIAGNOSTIC_REPORT_REQUESTED_EVENT, { detail: publicRequest(entry) }))
+  }
+  emitRequestsChanged()
+  pushToast(
+    'Die Server-Administration bittet um einen Diagnosebericht. Unter Einstellungen → Datenschutz kannst du ihn senden oder ablehnen.',
+    'info',
+    0
+  )
+  return 'pending'
+}
+
+/**
+ * Polls for administrator requests and records them as pending. Uploading needs an explicit
+ * approveDiagnosticReportRequest() per request; this function never uploads.
+ */
 export async function collectRequestedDebugReport(): Promise<DebugCollectionResult> {
-  if (!(await getDebugCollectionEnabled())) return 'disabled'
+  if (!(await getDebugCollectionEnabled())) {
+    dropPendingRequests()
+    return 'disabled'
+  }
 
   try {
     const cfg = await getApiConfig()
     if (!cfg.deviceKey) return 'unconfigured'
     const owner = await debugScope()
+    prunePendingRequests(owner)
     const response = await LuczorApi.pollDebugRequest(cfg)
     const request = response.data
-    if (!request?.id) return 'idle'
+    // A claimed request is hidden by the server for a while; it stays pending here meanwhile.
+    if (typeof request?.id !== 'string' || !request.id || request.id.length > 200) {
+      return pendingRequests.size ? 'pending' : 'idle'
+    }
 
-    if (!(await getDebugCollectionEnabled())) return 'disabled'
-    const report = await buildDebugReport()
-    // Consent can be revoked while the report is assembled; never upload after that point.
-    if (!(await getDebugCollectionEnabled())) return 'disabled'
+    if (!(await getDebugCollectionEnabled())) {
+      dropPendingRequests()
+      return 'disabled'
+    }
     if ((await debugScope()) !== owner) return 'disabled'
-    if (report.chat_trace && !(await traceEnabled())) return 'disabled'
-    await LuczorApi.completeDebugRequest(request.id, report, cfg)
-    await recordDebugEvent('info', 'debug_report_uploaded')
-    return 'uploaded'
+    return await registerReportRequest(request, owner)
   } catch (error) {
     await recordDebugEvent('warn', 'debug_collector_failed', { message: String(error) })
     return 'failed'
   }
+}
+
+/** Builds and uploads the report for one pending request after the user confirmed it. */
+export async function approveDiagnosticReportRequest(id: string): Promise<DebugCollectionResult> {
+  const request = pendingRequests.get(id)
+  if (!request) return 'idle'
+  if (Date.parse(request.expiresAt) <= Date.now()) {
+    prunePendingRequests()
+    return 'expired'
+  }
+  if (uploadingRequests.has(id)) return 'pending'
+  uploadingRequests.add(id)
+  try {
+    if (!(await getDebugCollectionEnabled())) {
+      dropPendingRequests()
+      return 'disabled'
+    }
+    const cfg = await getApiConfig()
+    if (!cfg.deviceKey) return 'unconfigured'
+    const owner = await debugScope()
+    if (owner !== request.owner) {
+      prunePendingRequests(owner)
+      return 'disabled'
+    }
+    const report = await buildDebugReport()
+    // Consent, account and the decision itself can change while the report is assembled.
+    if (!(await getDebugCollectionEnabled())) return 'disabled'
+    if ((await debugScope()) !== request.owner) return 'disabled'
+    if (report.chat_trace && !(await traceEnabled())) return 'disabled'
+    if (pendingRequests.get(id) !== request) return 'idle'
+    if (Date.parse(request.expiresAt) <= Date.now()) {
+      prunePendingRequests()
+      return 'expired'
+    }
+    await LuczorApi.completeDebugRequest(id, report, cfg)
+    pendingRequests.delete(id)
+    emitRequestsChanged()
+    await recordDebugEvent('info', 'debug_report_uploaded')
+    return 'uploaded'
+  } catch (error) {
+    // The request stays pending, so the user can try again within its answer window.
+    await recordDebugEvent('warn', 'debug_collector_failed', { message: String(error) })
+    return 'failed'
+  } finally {
+    uploadingRequests.delete(id)
+  }
+}
+
+/** Declines one pending request; nothing is uploaded for it and it is not offered again. */
+export async function declineDiagnosticReportRequest(id: string): Promise<boolean> {
+  const request = pendingRequests.get(id)
+  if (!request) return false
+  pendingRequests.delete(id)
+  emitRequestsChanged()
+  await rememberDeclinedRequest(id, Date.parse(request.expiresAt))
+  return true
 }
 
 /**
@@ -314,6 +528,8 @@ export async function startDebugCollector(): Promise<void> {
   if (polling) return
   polling = true
   installDebugCapture()
+  // Chat traces written before the current schema may contain memory text.
+  await purgeLegacyTrace()
   await collectRequestedDebugReport()
   if (typeof window !== 'undefined') {
     window.setInterval(() => void collectRequestedDebugReport(), POLL_INTERVAL_MS)

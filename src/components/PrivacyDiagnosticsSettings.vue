@@ -1,6 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { clearDebugData, loadDebugCollectionEnabled, setDebugCollectionEnabled } from '@/services/debug'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  DIAGNOSTIC_REPORT_REQUESTS_CHANGED_EVENT,
+  approveDiagnosticReportRequest,
+  clearDebugData,
+  declineDiagnosticReportRequest,
+  loadDebugCollectionEnabled,
+  pendingDiagnosticReportRequests,
+  setDebugCollectionEnabled,
+  type DebugCollectionResult,
+  type DiagnosticReportRequest,
+} from '@/services/debug'
 import { traceEnabled, setTraceEnabled } from '@/services/debugTrace'
 
 type StatusMessage = { ok: boolean; text: string }
@@ -10,6 +20,40 @@ const detailed = ref(false)
 const loaded = ref(false)
 const busy = ref(false)
 const status = ref<StatusMessage | null>(null)
+const requests = ref<DiagnosticReportRequest[]>(pendingDiagnosticReportRequests())
+const answering = ref<{ id: string; approve: boolean } | null>(null)
+
+const requestTime = new Intl.DateTimeFormat('de-DE', { dateStyle: 'medium', timeStyle: 'short' })
+
+const APPROVAL_RESULTS = new Map<DebugCollectionResult, StatusMessage>([
+  ['uploaded', { ok: true, text: 'Der Diagnosebericht wurde an die Server-Administration gesendet.' }],
+  ['pending', { ok: true, text: 'Der Diagnosebericht wird bereits gesendet.' }],
+  [
+    'failed',
+    {
+      ok: false,
+      text: 'Der Diagnosebericht konnte nicht gesendet werden. Die Anfrage bleibt offen; du kannst es erneut versuchen.',
+    },
+  ],
+  [
+    'disabled',
+    {
+      ok: false,
+      text: 'Es wurde nichts gesendet: Die Diagnosefreigabe ist aus oder die Anfrage gehört zu einem anderen Konto.',
+    },
+  ],
+  ['unconfigured', { ok: false, text: 'Es wurde nichts gesendet: Keine Serververbindung eingerichtet.' }],
+  ['expired', { ok: false, text: 'Diese Diagnoseanfrage ist abgelaufen. Es wurde nichts gesendet.' }],
+])
+
+function formatRequestTime(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : requestTime.format(date)
+}
+
+function refreshRequests(): void {
+  requests.value = pendingDiagnosticReportRequests()
+}
 
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? `${fallback} ${error.message}` : fallback
@@ -42,13 +86,40 @@ async function toggleDiagnostics(): Promise<void> {
     status.value = {
       ok: true,
       text: next
-        ? 'Diagnose ist freigegeben. Berichte werden nur bei einer Admin-Anfrage übertragen; der Inhalt richtet sich nach der Chat-Diagnose unten.'
-        : 'Diagnose ist ausgeschaltet. Vorhandene lokale Diagnosedaten bleiben bis zum Löschen erhalten.',
+        ? 'Diagnose ist freigegeben. Fordert die Administration einen Bericht an, wird er erst nach deiner Bestätigung gesendet; der Inhalt richtet sich nach der Chat-Diagnose unten.'
+        : 'Diagnose ist ausgeschaltet. Die ausführliche Chat-Diagnose wurde ebenfalls ausgeschaltet und alle lokalen Diagnosedaten wurden gelöscht.',
     }
   } catch (error) {
     status.value = { ok: false, text: errorMessage(error, 'Die Diagnosefreigabe konnte nicht gespeichert werden.') }
+    // Switching off saves the flags before deleting; show what is actually stored.
+    enabled.value = await loadDebugCollectionEnabled().catch(() => enabled.value)
+    detailed.value = await traceEnabled()
   } finally {
+    refreshRequests()
     busy.value = false
+  }
+}
+
+async function answerRequest(request: DiagnosticReportRequest, approve: boolean): Promise<void> {
+  if (answering.value) return
+  answering.value = { id: request.id, approve }
+  status.value = null
+  try {
+    if (approve) {
+      const result = await approveDiagnosticReportRequest(request.id)
+      status.value = APPROVAL_RESULTS.get(result) ?? {
+        ok: false,
+        text: 'Diese Diagnoseanfrage ist nicht mehr offen. Es wurde nichts gesendet.',
+      }
+    } else {
+      await declineDiagnosticReportRequest(request.id)
+      status.value = { ok: true, text: 'Die Diagnoseanfrage wurde abgelehnt. Es wurde nichts übertragen.' }
+    }
+  } catch (error) {
+    status.value = { ok: false, text: errorMessage(error, 'Die Diagnoseanfrage konnte nicht beantwortet werden.') }
+  } finally {
+    answering.value = null
+    refreshRequests()
   }
 }
 
@@ -74,7 +145,7 @@ async function toggleDetailed(): Promise<void> {
     status.value = {
       ok: true,
       text: detailed.value
-        ? 'Ausführliche Chat-Diagnose ab jetzt aktiv. Übertragung nur auf Admin-Anforderung.'
+        ? 'Ausführliche Chat-Diagnose ab jetzt aktiv. Übertragung nur nach deiner Bestätigung einer Admin-Anfrage.'
         : 'Ausführliche Chat-Diagnose ausgeschaltet.',
     }
   } catch (error) {
@@ -84,7 +155,12 @@ async function toggleDetailed(): Promise<void> {
   }
 }
 
-onMounted(() => void loadPreference())
+onMounted(() => {
+  window.addEventListener(DIAGNOSTIC_REPORT_REQUESTS_CHANGED_EVENT, refreshRequests)
+  refreshRequests()
+  void loadPreference()
+})
+onBeforeUnmount(() => window.removeEventListener(DIAGNOSTIC_REPORT_REQUESTS_CHANGED_EVENT, refreshRequests))
 </script>
 
 <template>
@@ -94,8 +170,12 @@ onMounted(() => void loadPreference())
         <div>
           <h4 id="diagnostics-title">Optionale Diagnosefreigabe</h4>
           <p>
-            Standardmäßig aus. Erst nach deiner Freigabe speichert Luczor minimierte Fehlerereignisse und beantwortet
-            Diagnoseanfragen der Administration.
+            Standardmäßig aus. Erst nach deiner Freigabe speichert Luczor minimierte Fehlerereignisse und zeigt
+            Diagnoseanfragen der Administration an. Jeder Bericht wird erst gesendet, wenn du die Anfrage bestätigst.
+          </p>
+          <p>
+            Ausschalten beendet auch die ausführliche Chat-Diagnose und löscht alle lokalen Diagnosedaten, wie
+            „Diagnosedaten löschen“.
           </p>
         </div>
         <button
@@ -125,8 +205,14 @@ onMounted(() => void loadPreference())
           <h4 id="chat-diagnostics-title">Ausführliche Chat- und Tool-Diagnose</h4>
           <p>
             Speichert ab Aktivierung Modellanfragen, öffentliche Antworten, Tool-Argumente, Ergebnisse, Fehler und
-            Laufzeiten. Diese Inhalte können Projekt- und Dateitexte enthalten und werden auf Debug-Anforderung an deine
-            Server-Administration übertragen.
+            Laufzeiten. Diese Inhalte können Chat- und Projekttexte enthalten und werden nur übertragen, wenn du eine
+            Diagnoseanfrage deiner Server-Administration bestätigst.
+          </p>
+          <p>
+            Kontextdaten wie Erinnerungen bleiben nur mit Kennung, Herkunft, Länge und Prüfsumme erhalten, Inhalte
+            lokaler Werkzeuge (z. B. Gedächtnis, Dateien, Bildschirm) nur mit Name, Status und Größe, die
+            Gedächtnispflege im Leerlauf nur mit Zählern, Laufzeit und Fehlercodes. Was das Modell davon in einer
+            Antwort wiedergibt, bleibt Teil dieser Antwort.
           </p>
           <p>
             Erkannte Zugangsdaten, private Denkkanäle und Binärdaten werden entfernt. Bis zu 500 Ereignisse / 4 MiB;
@@ -146,6 +232,42 @@ onMounted(() => void loadPreference())
           <span />
         </button>
       </div>
+    </section>
+    <section v-if="requests.length" class="privacy-card is-request" aria-labelledby="diagnostic-requests-title">
+      <div>
+        <h4 id="diagnostic-requests-title">Diagnoseanfragen der Administration</h4>
+        <p>
+          Nichts wird ohne deine Bestätigung gesendet. „Senden“ überträgt den Basisbericht{{
+            detailed && enabled ? ' und die ausführliche Chat-Diagnose' : ''
+          }}. Unbeantwortete Anfragen verfallen nach 24 Stunden.
+        </p>
+      </div>
+      <ul class="privacy-requests">
+        <li v-for="request in requests" :key="request.id" class="privacy-request">
+          <span>
+            Angefragt {{ formatRequestTime(request.requestedAt) }} · gültig bis
+            {{ formatRequestTime(request.expiresAt) }}
+          </span>
+          <div class="privacy-actions">
+            <button
+              type="button"
+              class="privacy-button is-primary"
+              :disabled="answering !== null || busy"
+              @click="answerRequest(request, true)"
+            >
+              {{ answering?.id === request.id && answering.approve ? 'Bitte warten …' : 'Senden' }}
+            </button>
+            <button
+              type="button"
+              class="privacy-button is-neutral"
+              :disabled="answering !== null || busy"
+              @click="answerRequest(request, false)"
+            >
+              Ablehnen
+            </button>
+          </div>
+        </li>
+      </ul>
     </section>
     <section class="privacy-card" aria-labelledby="local-diagnostics-title">
       <div>
@@ -304,6 +426,51 @@ onMounted(() => void loadPreference())
 .privacy-button:hover:not(:disabled) {
   border-color: rgba(244, 63, 94, 0.65);
   box-shadow: var(--glow-danger);
+}
+
+.privacy-button.is-primary {
+  color: var(--cy-soft);
+  background: var(--cy-16);
+  border-color: var(--border-strong);
+}
+
+.privacy-button.is-neutral {
+  color: var(--text-secondary);
+  background: var(--bg-sunken);
+  border-color: var(--border-soft);
+}
+
+.privacy-button.is-primary:hover:not(:disabled),
+.privacy-button.is-neutral:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  box-shadow: var(--glow-xs);
+}
+
+.privacy-card.is-request {
+  border-color: var(--border-strong);
+}
+
+.privacy-requests {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.privacy-request {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2) var(--s3);
+  padding: var(--s3);
+  color: var(--text-secondary);
+  font-size: 12px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-hair);
+  border-radius: var(--r-md);
 }
 
 .privacy-status {

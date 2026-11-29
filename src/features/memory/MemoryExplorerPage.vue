@@ -4,6 +4,7 @@ import AiIcon from '@/components/ai/AiIcon.vue'
 import MemoryDreamPanel from './MemoryDreamPanel.vue'
 import MemoryGraphBackdrop from './MemoryGraphBackdrop.vue'
 import MemoryMetadataEditor from './MemoryMetadataEditor.vue'
+import MemoryRecordActions from './MemoryRecordActions.vue'
 import MemorySyncPanel from './MemorySyncPanel.vue'
 import { MEMORY_SYSTEMS } from './graph'
 import { loadMemoryGraphDisplay } from './graphDisplay'
@@ -36,6 +37,33 @@ const stats = computed(() => ({
   edges: data.graph.value.edges.filter(edge => !edge.grouping).length,
 }))
 const onlyHubs = computed(() => !data.loading.value && data.graph.value.nodes.every(node => node.kind === 'System'))
+/**
+ * A correction or a device-local copy continues under a new id that exists only after the next
+ * reload; the selection follows once the record is listed, so the inspector does not flash empty.
+ */
+const pendingSelection = ref('')
+function selectMemory(recordId: string) {
+  if (data.inventory.value?.records.some(record => record.id === recordId)) {
+    pendingSelection.value = ''
+    data.selected.value = `memory:${recordId}`
+  } else pendingSelection.value = recordId
+}
+watch(
+  () => data.inventory.value,
+  inventory => {
+    const recordId = pendingSelection.value
+    if (!recordId || !inventory?.records.some(record => record.id === recordId)) return
+    pendingSelection.value = ''
+    data.selected.value = `memory:${recordId}`
+  }
+)
+watch(
+  () => data.selected.value,
+  selected => {
+    // A selection the user made in the meantime wins over a pending one.
+    if (pendingSelection.value && selected !== `memory:${pendingSelection.value}`) pendingSelection.value = ''
+  }
+)
 function onKey(event: KeyboardEvent) {
   if (event.key === 'Escape' && showRemote.value) {
     event.preventDefault()
@@ -150,6 +178,12 @@ onBeforeUnmount(() => {
           <p class="memory-inspector__detail">
             {{ data.detail.value?.detail ?? 'Knoten in der Karte oder Liste auswählen.' }}
           </p>
+          <MemoryRecordActions
+            v-if="selectedMemory"
+            :key="selectedMemory.id"
+            :record="selectedMemory"
+            :select="selectMemory"
+          />
           <MemoryMetadataEditor
             v-if="selectedMemory?.metadataRevision"
             :key="selectedMemory.id"

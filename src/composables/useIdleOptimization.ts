@@ -13,7 +13,7 @@ import {
 import { MEMORY_GRAPH_DISPLAY_KEY } from '@/features/memory/graphDisplay'
 import { IDLE_EMERGENCY_OFFLOAD_KEY } from '@/services/agents/idleOffloadSetting'
 import { localResources } from '@/services/inference/resources'
-import { isMaintenanceWrite } from '@/services/memory/luczorMemory'
+import { onMemoryStateSaved } from '@/services/memory/memoryStateFile'
 
 export function useIdleOptimization(context: IdleOptimizationContext & { draft(): string }) {
   const identityChanging = ref(false)
@@ -60,10 +60,9 @@ export function useIdleOptimization(context: IdleOptimizationContext & { draft()
     window.addEventListener('luczor:api-identity-changed', changed)
     window.addEventListener('beforeunload', changing)
     try {
-      const memory = await Store.load('luczor.memory.json')
-      const settings = await Store.load('luczor.settings.json')
-      const disposeMemory = await memory.onChange((_key, value) => {
-        if (isMaintenanceWrite(value)) return
+      // The optimizer's own maintenance commits announce themselves and must not cancel its pass.
+      const disposeMemory = onMemoryStateSaved(({ maintenance }) => {
+        if (maintenance) return
         if (optimizer.snapshot().phase !== 'committing') optimizer.interrupt('memory_changed')
       })
       if (disposed) {
@@ -71,6 +70,7 @@ export function useIdleOptimization(context: IdleOptimizationContext & { draft()
         return
       }
       unlistenStores.push(disposeMemory)
+      const settings = await Store.load('luczor.settings.json')
       const disposeSettings = await settings.onChange(key => {
         // The enable toggle and pure display preferences must not cancel the pass they just requested.
         if (key !== IDLE_OPTIMIZATION_KEY && key !== IDLE_EMERGENCY_OFFLOAD_KEY && key !== MEMORY_GRAPH_DISPLAY_KEY)

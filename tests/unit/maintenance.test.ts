@@ -14,11 +14,15 @@ import {
   maintenancePrompt,
   maintenanceFailureDetail,
   isCorrectableMaintenanceFormat,
+  isEmptyAnnotation,
+  metadataMaintenanceEligible,
   verificationPrompt,
   type MaintenanceJob,
+  type MaintenanceSource,
 } from '@/services/memory/maintenance'
+import { maintenanceContextPrompt } from '@/services/memory/maintenanceContext'
 import { matchesEvaluationAnswer, MAINTENANCE_EVALUATION } from '@/services/memory/maintenanceEvaluation'
-import { planMaintenance } from '@/services/memory/maintenancePlanner'
+import { memoryMaintenanceSource, planMaintenance } from '@/services/memory/maintenancePlanner'
 import type { Message, Project } from '@/state/types'
 import { luczorMemory, type MemoryRecord } from '@/services/memory/luczorMemory'
 import { sqlMemoryMaintenanceAdapter } from '@/services/memory/maintenanceAdapters'
@@ -208,8 +212,11 @@ describe('durable maintenance policy', () => {
   })
 
   it('wraps one strict model classification in a host-owned annotation without invented IDs or body', () => {
-    const metadata = { kind: 'hypothesis', interest: null, categories: [['Software', 'Laravel']], tags: ['Laravel'] }
-    expect(parseMemoryAnnotation(JSON.stringify(metadata), sources)).toEqual({
+    const grounded: MaintenanceSource[] = [
+      { id: 'a', revision: 'v1', kind: 'memory', content: JSON.stringify({ text: 'Software mit Laravel, offen.' }) },
+    ]
+    const metadata = { kind: 'hypothesis', categories: [['Software', 'Laravel']], tags: ['Laravel'] }
+    expect(parseMemoryAnnotation(JSON.stringify({ ...metadata, interest: null }), grounded)).toEqual({
       operations: [
         {
           operation: 'annotate',
@@ -217,11 +224,14 @@ describe('durable maintenance policy', () => {
           sources: ['a'],
           content: '',
           reason: 'Klassifikation der Originalquelle',
+          // A null interest means "no evidence" and never clears an existing value.
           metadata,
         },
       ],
     })
-    expect(parseMemoryAnnotation('{}', sources).operations[0]!.metadata).toEqual({})
+    expect(parseMemoryAnnotation('{}', sources).operations).toEqual([
+      { operation: 'noop', targets: [], sources: ['a'], content: '', reason: 'Keine belegte Einordnung' },
+    ])
     for (const value of [
       { operations: [] },
       { ...metadata, content: 'Invented body' },
@@ -315,14 +325,16 @@ describe('durable maintenance policy', () => {
     )
   })
 
-  it('plans single-record metadata for assistant candidates and derived records without rewriting them', async () => {
+  it('plans single-record metadata for reusable assistant candidates and derived records without rewriting them', async () => {
+    const reusable = { provenance: { reuse_scope: 'user' } }
     const records = [
-      memory('assistant'),
-      memory('derived', { tags: ['maintenance-derived', 'idle-optimization'] }),
-      memory('sensitive', { sensitivity: 'sensitive' }),
-      memory('old', { status: 'superseded' }),
-      memory('expired', { expiresAt: 2 }),
-      memory('foreign', { principalId: 'other' }),
+      memory('assistant', reusable),
+      memory('derived', { ...reusable, tags: ['maintenance-derived', 'idle-optimization'] }),
+      memory('excerpt'),
+      memory('sensitive', { ...reusable, sensitivity: 'sensitive' }),
+      memory('old', { ...reusable, status: 'superseded' }),
+      memory('expired', { ...reusable, expiresAt: 2 }),
+      memory('foreign', { ...reusable, principalId: 'other' }),
     ]
     const jobs = await planMaintenance({ principalId: 'owner', projects: [], records, now: 10 })
     expect(jobs.filter(item => item.kind === 'metadata').map(item => item.sources.map(source => source.id))).toEqual([
@@ -337,7 +349,7 @@ describe('durable maintenance policy', () => {
   })
 
   it('preserves metadata in source packets and does not queue its own completed classification again', async () => {
-    const record = memory('stable')
+    const record = memory('stable', { provenance: { reuse_scope: 'user' } })
     record.meta = {
       memory_metadata: captureMemoryMetadata({ ...record, classification: { categories: [['Software', 'Laravel']] } }),
     }
@@ -607,5 +619,119 @@ describe('durable maintenance policy', () => {
       blockedReason: 'source_too_large',
     })
     expect(chooseMaintenanceJob(journal, 'large', 10)).toBeUndefined()
+  })
+  it('never plans metadata for records reusable only in their own conversation', async () => {
+    const records = [
+      memory('excerpt'),
+      memory('accepted-excerpt', { status: 'active', provenance: { reuse_scope: 'conversation' } }),
+      memory('project-wide', {
+        status: 'active',
+        scope: 'project',
+        projectId: 'p1',
+        dataset: 'p1',
+        provenance: { reuse_scope: 'project' },
+      }),
+    ]
+    expect(records.map(record => metadataMaintenanceEligible(record, 10))).toEqual([false, false, true])
+    const jobs = await planMaintenance({
+      principalId: 'owner',
+      projects: [{ id: 'p1', name: 'Elbe', goals: [], archivedAt: null } as unknown as Project],
+      records,
+      now: 10,
+    })
+    expect(jobs.filter(job => job.kind === 'metadata').map(job => job.id)).toEqual(['metadata:p1:project-wide'])
+  })
+  it('treats copies of the former prompt example and empty, null-only or unknown-only output as no annotation', () => {
+    const source: MaintenanceSource[] = [
+      { id: 'a', revision: 'v1', kind: 'memory', content: JSON.stringify({ text: 'Bereich und Begriff: Laravel' }) },
+    ]
+    for (const output of [
+      '{"kind":"unknown","interest":null,"categories":[["Bereich","Unterbereich"]],"tags":["Begriff"],"importance":0.5}',
+      '{"kind":"fact","tags":["Laravel","Begriff"]}',
+      '{}',
+      '{"interest":null}',
+      '{"kind":"unknown","interest":null,"categories":[],"tags":[]}',
+      '{"kind":"unknown","importance":0.7}',
+    ]) {
+      const changes = parseMemoryAnnotation(output, source)
+      expect(changes.operations).toEqual([
+        { operation: 'noop', targets: [], sources: ['a'], content: '', reason: 'Keine belegte Einordnung' },
+      ])
+      expect(isEmptyAnnotation(changes)).toBe(true)
+    }
+    expect(isEmptyAnnotation(parseMemoryAnnotation('{"kind":"fact"}', source))).toBe(false)
+  })
+  it('keeps only category and tag labels found in the source text or its existing metadata', () => {
+    const record = memory('a', { content: 'Laravel Queue mit Redis betreiben.', tags: ['Betrieb'] })
+    record.meta = { memory_metadata: captureMemoryMetadata(record) }
+    const source = [memoryMaintenanceSource(record)]
+    const changes = parseMemoryAnnotation(
+      JSON.stringify({
+        kind: 'decision',
+        categories: [
+          ['Software', 'Laravel'],
+          ['Infrastruktur', 'Redis'],
+        ],
+        tags: ['Redis', 'Betrieb', 'Kubernetes'],
+        importance: 0.7,
+      }),
+      source
+    )
+    expect(changes.operations[0]).toMatchObject({
+      operation: 'annotate',
+      metadata: {
+        kind: 'decision',
+        categories: [['Software', 'Laravel']],
+        tags: ['Redis', 'Betrieb'],
+        importance: 0.7,
+      },
+    })
+    // Invented labels are dropped instead of clearing existing categories or tags.
+    const invented = JSON.stringify({ kind: 'rule', categories: [['Kubernetes']], tags: ['Helm'] })
+    expect(parseMemoryAnnotation(invented, source).operations[0]!.metadata).toEqual({ kind: 'rule' })
+    expect(
+      parseMemoryAnnotation(JSON.stringify({ categories: [['Kubernetes']], tags: ['Helm'] }), source).operations[0]!
+        .operation
+    ).toBe('noop')
+  })
+  it('describes the metadata, memory and read-request schemas without copyable sample values', () => {
+    const prompts = [
+      maintenancePrompt('metadata', sources),
+      maintenancePrompt('memory', sources),
+      maintenanceContextPrompt('context', sources, 2),
+    ]
+    for (const prompt of prompts) {
+      const instructions = prompt.slice(0, prompt.indexOf('\nDATEN:\n'))
+      for (const sample of [
+        '"Bereich"',
+        '"Unterbereich"',
+        '"Begriff"',
+        '"kind":',
+        '"importance":',
+        '"reason":',
+        '"query":',
+        'sachliche Begründung',
+        'gezielte Suchbegriffe',
+        '{"operations"',
+        '{"request_context"',
+      ])
+        expect(instructions).not.toContain(sample)
+    }
+    expect(prompts[0]).toContain(
+      'kind ist genau einer der Werte fact, preference, decision, rule, hypothesis, observation'
+    )
+    expect(prompts[0]).toContain('wörtlich im Text der Erinnerung oder in ihren vorhandenen Metadaten')
+    expect(prompts[1]).toContain('genau dem Feld operations')
+    expect(prompts[2]).toContain('genau dem Feld request_context')
+    expect(prompts[2]).toContain('limit, die ganze Zahl 1 oder 2')
+  })
+  it('keeps the idle scope wait as a fixed runtime code without private details', () => {
+    expect(maintenanceFailureDetail(new Error('idle_scope_mismatch'), 'proposal')).toMatchObject({
+      code: 'idle_scope_mismatch',
+      category: 'runtime',
+    })
+    expect(maintenanceFailureDetail({ code: 'idle_scope_mismatch', message: 'PRIVATE' }, 'proposal').code).toBe(
+      'idle_scope_mismatch'
+    )
   })
 })

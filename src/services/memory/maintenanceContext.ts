@@ -50,9 +50,10 @@ export function maintenanceContextPrompt(
   remaining: number,
   result?: 'added' | 'no_matching_evidence'
 ): string {
+  // Describe the request schema without copyable sample values; models echoed the old example query.
   const protocol =
     remaining > 0
-      ? `Falls ein konkreter Beleg fehlt, darfst du statt des Ergebnisses ausschließlich JSON {"request_context":{"query":"gezielte Suchbegriffe","limit":1}} ausgeben (limit höchstens 2). Noch ${remaining} lokale Leseanfragen; nur passende Erinnerungen dieses Bereichs, keine Werkzeuge oder Internetaufrufe. `
+      ? `Falls ein konkreter Beleg fehlt, darfst du statt des Ergebnisses ausschließlich ein JSON-Objekt mit genau dem Feld request_context ausgeben. request_context enthält genau query, einen Text aus konkreten Suchwörtern für den fehlenden Beleg (höchstens 240 Zeichen), und limit, die ganze Zahl 1 oder 2. Noch ${remaining} lokale Leseanfragen; nur passende Erinnerungen dieses Bereichs, keine Werkzeuge oder Internetaufrufe. `
       : 'Keine weiteren Leseanfragen erlaubt. Erstelle das Ergebnis nur aus den verfügbaren Belegen; fehlendes Wissen ausdrücklich offenlassen. '
   return (
     protocol +

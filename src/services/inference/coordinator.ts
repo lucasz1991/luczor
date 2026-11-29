@@ -817,6 +817,8 @@ export class LocalInferenceCoordinator {
     reason: string
     appliedResourceRevision?: number
     preparingModelId?: string
+    /** Project whose scope digest owns the resident runtime; see residentScopeProjectId(). */
+    residentProjectId?: string
     manifest?: VerifiedLocalModelManifest
     admissions: readonly LocalModelAdmission[]
   } {
@@ -825,9 +827,19 @@ export class LocalInferenceCoordinator {
       reason: this.reason,
       appliedResourceRevision: this.resourceRevision,
       preparingModelId: this.preparation?.generation === this.generation ? this.preparation.modelId : undefined,
+      residentProjectId: this.residentScopeProjectId(),
       manifest: this.manifest,
       admissions: this.modelAdmissions(),
     }
+  }
+
+  /**
+   * Project whose scope digest this renderer bound the resident runtime to (by a chat turn
+   * or a completed idle request); undefined while unbound or after the runtime was released.
+   * Native refuses idle requests of any other scope, so idle work schedules only this project.
+   */
+  residentScopeProjectId(): string | undefined {
+    return this.localScope?.projectId
   }
 
   modelAdmissions(taskType?: string, capability?: InferenceCapability): readonly LocalModelAdmission[] {
@@ -1170,13 +1182,24 @@ export class LocalInferenceCoordinator {
         true,
         false
       )
-    const digest =
-      this.localScope?.projectId === projectId
-        ? this.localScope.digest
-        : await this.scopeDigest({ projectId }, generation)
+    const bound = this.localScope
+    const digest = bound?.projectId === projectId ? bound.digest : await this.scopeDigest({ projectId }, generation)
     this.requireActiveGeneration(generation)
     signal?.throwIfAborted()
-    return this.dependencies.manager.gateway(release, readiness, this.catalogBinding!, digest, true)
+    const gateway = this.dependencies.manager.gateway(release, readiness, this.catalogBinding!, digest, true)
+    if (bound?.projectId === projectId) return gateway
+    const resourceEpoch = this.resourceEpoch
+    return Object.freeze({
+      ...gateway,
+      streamChatWithTools: async (request: InferenceRequest) => {
+        const result = await gateway.streamChatWithTools(request)
+        // Native binds an unbound (prepared) runtime to the first scoped request, so a completed
+        // idle request proves this scope owns the resident. Never overwrite a newer chat binding.
+        if (this.localScope === bound && this.generation === generation && this.resourceEpoch === resourceEpoch)
+          this.localScope = { projectId, digest }
+        return result
+      },
+    })
   }
 
   async resolveTurn(input: TurnRoutingInput): Promise<ResolvedTurnRoute> {

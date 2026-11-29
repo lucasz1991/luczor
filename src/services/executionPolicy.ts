@@ -37,6 +37,8 @@ export type AutoExecutionCandidate = Readonly<{
   risk?: ToolRisk
   scope?: ToolScope
   effects?: ToolEffect[]
+  /** The tool's own `autoExecute` flag; `false` always keeps the per-call approval. */
+  autoExecute?: boolean
 }>
 
 /**
@@ -44,10 +46,12 @@ export type AutoExecutionCandidate = Readonly<{
  * replaces the per-call approval for mutating tools that are already allowed
  * in act mode. Observe mode and non-mutating-but-sensitive approvals are not
  * bypassed here; the global kill switch remains enforced by the agent loop.
+ * A tool that opts out (`autoExecute: false`) is never auto-executed.
  */
 export function canAutoExecuteTool(policy: ExecutionPolicy, candidate: AutoExecutionCandidate): boolean {
   return (
     policy.autoExecuteMutatingTools &&
+    candidate.autoExecute !== false &&
     candidate.mode === 'act' &&
     candidate.mutating &&
     candidate.requiresApproval &&

@@ -1,4 +1,3 @@
-import { prepareInternalModelMessages } from '../assistantProfile'
 import { shallowRef } from 'vue'
 import { Store } from '@tauri-apps/plugin-store'
 import type { Project } from '@/state/types'
@@ -332,8 +331,9 @@ export function createLegacyIdleOptimization(context: IdleOptimizationContext, d
           const gateway = await deps.gateway(binding.projectId, binding.modelId)
           signal.throwIfAborted()
           if (gateway.target !== 'local_llama_cpp') throw new Error('local_only_required')
-          const messages = await prepareInternalModelMessages(
-            [
+          const result = await gateway.streamChatWithTools({
+            // Internal optimization (context.optimize) carries no assistant profile or skills.
+            messages: [
               {
                 role: 'system',
                 content:
@@ -341,12 +341,6 @@ export function createLegacyIdleOptimization(context: IdleOptimizationContext, d
               },
               { role: 'user', content: job.prompt },
             ],
-            gateway.target,
-            { taskType: 'context.optimize', configuredOnly: true, signal }
-          )
-          signal.throwIfAborted()
-          const result = await gateway.streamChatWithTools({
-            messages,
             projectId: binding.projectId,
             taskType: 'context.optimize',
             tools: [],
