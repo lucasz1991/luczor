@@ -49,7 +49,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bundle: deb
             pattern: bundle/deb/*.deb
-          - os: macos-14
+          - os: macos-latest
             platform: darwin-universal-app
             target: universal-apple-darwin
             bundle: app

@@ -15,7 +15,7 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             bundle: deb
-          - os: macos-14
+          - os: macos-latest
             target: universal-apple-darwin
             bundle: app,dmg
     runs-on: ${{ matrix.os }}
