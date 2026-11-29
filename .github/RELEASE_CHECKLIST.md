@@ -11,14 +11,13 @@ The `Release readiness` workflow is deliberately manual and does not publish art
 
 ## Updater trust prerequisites
 
-Do not enable the updater with placeholder values.
+Updates are released through the admin area; see `docs/desktop-updates.md`.
 
-- Add and register `tauri-plugin-updater` in the Rust runtime.
-- Set `bundle.createUpdaterArtifacts` to `true`.
-- Configure an HTTPS updater endpoint and its real public verification key under `plugins.updater`.
-- Store the matching private key only as GitHub secret `TAURI_SIGNING_PRIVATE_KEY`.
-- Store its password as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-- Test a signed update from an older production build before publishing automatically.
+- `tauri-plugin-updater` is registered through `commands::app_update::plugin()`; the endpoint is the release server, built at runtime.
+- Only the release overlay `src-tauri/tauri.updater.conf.json` enables `createUpdaterArtifacts`.
+- The public key comes from repository variable `LUCZOR_UPDATER_PUBKEY` at build time; never commit a placeholder.
+- Store the matching private key only as GitHub secret `TAURI_SIGNING_PRIVATE_KEY`, its password as `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+- Test a signed update from an older production build on every platform before the first automatic release.
 
 ## Platform signing secrets
 

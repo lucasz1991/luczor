@@ -389,6 +389,10 @@ async function connectRealtime(
       // Another device published a project folder revision; the mirror channel pulls it at once.
       if (current.isCurrent()) window.dispatchEvent(new CustomEvent('luczor:mirror-wake', { detail: payload }))
     })
+    channel.bind('desktop.release.published', () => {
+      // A new desktop version was released in the admin area; check for it at once.
+      if (current.isCurrent()) window.dispatchEvent(new Event('luczor:app-update-wake'))
+    })
     channel.bind('device.job.created', (job: DeviceJob) => {
       if (current.isCurrent()) void safeProcessJob(config.clientId, job, current)
     })

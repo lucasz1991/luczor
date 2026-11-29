@@ -1,0 +1,162 @@
+name: Desktop release (draft)
+
+# Builds signed updater bundles for Windows, Linux and macOS and uploads them as a
+# DRAFT to the Luczor server. Clients see nothing until an administrator publishes
+# the draft in the admin area under "Desktop-Versionen".
+#
+# Required repository secrets:
+#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD  (pnpm tauri signer generate)
+#   LUCZOR_RELEASE_UPLOAD_TOKEN  (admin API key with ability desktop.releases.write)
+# Required repository variables (public values):
+#   LUCZOR_UPDATER_PUBKEY  (public key printed by the signer; built into the app)
+#   LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64, LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID,
+#   LUCZOR_VOICE_MANIFEST_PUBLIC_KEY_B64  (same values as the local release builds)
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Änderungshinweise für die App (optional, im Admin-Bereich änderbar)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+
+env:
+  LUCZOR_UPDATER_PUBKEY: ${{ vars.LUCZOR_UPDATER_PUBKEY }}
+  LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64: ${{ vars.LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64 }}
+  LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID: ${{ vars.LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID }}
+  LUCZOR_VOICE_MANIFEST_PUBLIC_KEY_B64: ${{ vars.LUCZOR_VOICE_MANIFEST_PUBLIC_KEY_B64 }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64-nsis
+            target: x86_64-pc-windows-msvc
+            bundle: nsis
+            pattern: bundle/nsis/*-setup.exe
+          - os: ubuntu-22.04
+            platform: linux-x86_64-deb
+            target: x86_64-unknown-linux-gnu
+            bundle: deb
+            pattern: bundle/deb/*.deb
+          - os: macos-14
+            platform: darwin-universal-app
+            target: universal-apple-darwin
+            bundle: app
+            pattern: bundle/macos/*.app.tar.gz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Release prerequisites are configured
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          # A build without the public key could never update itself again.
+          test -n "$LUCZOR_UPDATER_PUBKEY" || { echo 'Repository variable LUCZOR_UPDATER_PUBKEY is missing.'; exit 1; }
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" || { echo 'Secret TAURI_SIGNING_PRIVATE_KEY is missing.'; exit 1; }
+          test -n "$LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64" || { echo 'Local-model manifest key variables are missing.'; exit 1; }
+          test -n "$LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID" || { echo 'Local-model manifest key variables are missing.'; exit 1; }
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.27.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Version rises above the last delivered build
+        run: node scripts/check-release-version.cjs
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libpipewire-0.3-dev \
+            cmake clang libclang-dev libgbm-dev libxdo-dev libwayland-dev libegl1-mesa-dev libxcb1-dev \
+            gstreamer1.0-tools
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apple Silicon and Intel targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/prepare-voice-runtime.mjs
+      - name: Build signed updater bundle
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundle }} --config src-tauri/tauri.updater.conf.json
+      - name: Collect bundle and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(src-tauri/target/${{ matrix.target }}/release/${{ matrix.pattern }})
+          test "${#files[@]}" -eq 1 || { echo "Expected exactly one bundle, found ${#files[@]}"; exit 1; }
+          test -s "${files[0]}.sig" || { echo "Updater signature ${files[0]}.sig is missing"; exit 1; }
+          mkdir -p release
+          cp "${files[0]}" "${files[0]}.sig" release/
+          printf '%s\n' "${{ matrix.platform }}=$(basename "${files[0]}")" > release/platform.txt
+          ls -l release
+      - name: Verify Debian package before release
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          deb=(release/*.deb)
+          node scripts/check-debian-dependencies.cjs "${deb[0]}"
+          node scripts/check-debian-lifecycle.cjs "${deb[0]}"
+          node scripts/check-debian-lifecycle.cjs "${deb[0]}" --install-over-older-package-on-disposable-system
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+
+  upload-draft:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+      - name: Upload draft to the Luczor server
+        shell: bash
+        env:
+          LUCZOR_RELEASE_UPLOAD_TOKEN: ${{ secrets.LUCZOR_RELEASE_UPLOAD_TOKEN }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          test -n "$LUCZOR_RELEASE_UPLOAD_TOKEN" || { echo 'Secret LUCZOR_RELEASE_UPLOAD_TOKEN is missing.'; exit 1; }
+          args=()
+          for directory in release/release-*; do
+            IFS='=' read -r platform file < "$directory/platform.txt"
+            args+=(--artifact "$platform=$directory/$file")
+          done
+          if [ -n "$RELEASE_NOTES" ]; then
+            printf '%s\n' "$RELEASE_NOTES" > release/notes.md
+            args+=(--notes-file release/notes.md)
+          fi
+          node scripts/upload-desktop-release.mjs "${args[@]}"

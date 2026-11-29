@@ -3,7 +3,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const crypto = require('node:crypto')
 
-const { compareVersions, inspectProject, parseVersion } = require('./release-readiness.cjs')
+const { compareVersions, inspectProject, parseVersion, validUpdaterPublicKey } = require('./release-readiness.cjs')
 
 const projectRoot = path.resolve(__dirname, '..')
 
@@ -17,6 +17,20 @@ test('accepts the pinned runtime and isolated unsigned local installer contract'
   const result = inspectProject({ root: projectRoot, mode: 'local-test', runtimeVersion: '22.22.0' })
   assert.deepEqual(result.errors, [])
   assert.ok(result.warnings.some(warning => warning.includes('unsigned')))
+  assert.ok(result.warnings.some(warning => warning.includes('local test identity')))
+})
+
+test('accepts only a minisign public key from tauri signer as updater trust anchor', () => {
+  const key = `untrusted comment: minisign public key: 0123456789ABCDEF\nRW${'Q'.repeat(54)}\n`
+  assert.equal(validUpdaterPublicKey(Buffer.from(key).toString('base64')), true)
+  for (const value of [
+    undefined,
+    '',
+    'change-me',
+    Buffer.from('-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----\n').toString('base64'),
+    `${Buffer.from(key).toString('base64')} `,
+  ])
+    assert.equal(validUpdaterPublicKey(value), false)
 })
 
 test('rejects an unpinned runtime and incomplete production release', () => {
@@ -29,7 +43,8 @@ test('rejects an unpinned runtime and incomplete production release', () => {
     runtimeVersion: '22.22.0',
     environment: {},
   })
-  assert.ok(productionResult.errors.some(error => error.includes('updater requirement missing')))
+  assert.ok(!productionResult.errors.some(error => error.includes('updater requirement missing')))
+  assert.ok(productionResult.errors.some(error => error.includes('LUCZOR_UPDATER_PUBKEY')))
   assert.ok(productionResult.errors.some(error => error.includes('release secret missing')))
   assert.ok(productionResult.errors.some(error => error.includes('local-model manifest key id')))
   assert.ok(productionResult.errors.some(error => error.includes('local-model manifest public key')))
@@ -105,9 +120,7 @@ test('validates the public local-model trust anchor and paired absolute runtime 
     .publicKey.export({ type: 'pkcs1', format: 'pem' })
   for (const invalidEncoding of [
     Buffer.from(pkcs1).toString('base64'),
-    `${Buffer.from(publicPem).toString('base64').slice(0, 40)}\n${Buffer.from(publicPem)
-      .toString('base64')
-      .slice(40)}`,
+    `${Buffer.from(publicPem).toString('base64').slice(0, 40)}\n${Buffer.from(publicPem).toString('base64').slice(40)}`,
     Buffer.from(`${publicPem}garbage`).toString('base64'),
     Buffer.from(publicPem).toString('base64').replace(/=+$/, ''),
   ]) {

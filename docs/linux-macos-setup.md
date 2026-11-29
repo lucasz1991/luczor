@@ -68,6 +68,10 @@ as shown above. Existing binaries are not updated by source changes.
 
 ### Updating an existing installation
 
+Installations with a release build update themselves after an administrator
+published a new version; see `docs/desktop-updates.md`. The manual way below
+always works as well.
+
 Install the newer `.deb` over the existing one with the same command, or open it
 with the graphical package installer:
 

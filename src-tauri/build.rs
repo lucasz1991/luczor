@@ -170,6 +170,11 @@ const APP_COMMANDS: &[&str] = &[
     "app_quit_commit",
     "app_install_state",
     "app_restart_after_update",
+    "app_update_status",
+    "app_update_check",
+    "app_update_download",
+    "app_update_install",
+    "app_update_install_on_exit",
     "project_mirror_test_workspace",
     "project_mirror_scan",
     "project_mirror_scan_page",
@@ -238,6 +243,13 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     println!("cargo:rerun-if-changed=voice-model.json");
+    // Signed desktop updates: public minisign key and optional release server.
+    for name in ["LUCZOR_UPDATER_PUBKEY", "LUCZOR_UPDATE_BASE_URL"] {
+        println!("cargo:rerun-if-env-changed={name}");
+        if let Some(value) = env::var(name).ok().filter(|value| !value.trim().is_empty()) {
+            println!("cargo:rustc-env={name}={}", value.trim());
+        }
+    }
     println!("cargo:rerun-if-env-changed=LUCZOR_VOICE_MANIFEST_PUBLIC_KEY_B64");
     println!("cargo:rerun-if-env-changed=LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64");
     println!("cargo:rerun-if-env-changed=LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID");

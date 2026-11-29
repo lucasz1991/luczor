@@ -20,6 +20,7 @@ declare module 'vue' {
     AmbientBackdrop: typeof import('./src/components/vengeance/AmbientBackdrop.vue')['default']
     AppearanceSettingsSection: typeof import('./src/components/settings/AppearanceSettingsSection.vue')['default']
     ApprovalCard: typeof import('./src/components/ai/ApprovalCard.vue')['default']
+    AppUpdateNotice: typeof import('./src/components/ai/AppUpdateNotice.vue')['default']
     AssistantProfileStatus: typeof import('./src/components/AssistantProfileStatus.vue')['default']
     AssistantResponseFooter: typeof import('./src/components/ai/AssistantResponseFooter.vue')['default']
     AudioTriggerSettings: typeof import('./src/components/ai/AudioTriggerSettings.vue')['default']

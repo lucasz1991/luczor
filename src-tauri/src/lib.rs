@@ -29,6 +29,8 @@ pub fn run() {
         .manage(commands::chat_playground::ChatPlaygroundState::default())
         .manage(commands::codex::CodexJobs::default())
         .manage(commands::claude::ClaudeJobs::default())
+        .manage(commands::app_update::AppUpdateState::default())
+        .plugin(commands::app_update::plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_prevent_default::init())
         .plugin(tauri_plugin_notification::init())
@@ -61,6 +63,11 @@ pub fn run() {
             app_quit_commit,
             commands::install_state::app_install_state,
             commands::install_state::app_restart_after_update,
+            commands::app_update::app_update_status,
+            commands::app_update::app_update_check,
+            commands::app_update::app_update_download,
+            commands::app_update::app_update_install,
+            commands::app_update::app_update_install_on_exit,
             commands::agent_shutdown::app_stop_agents,
             commands::execution::execution_gate_update,
             commands::execution::execution_scope_register,
@@ -267,6 +274,10 @@ pub fn run() {
                 // The event loop is ending: never wait for WebView work here.
                 let _ = commands::agent_shutdown::stop_all(app, true, false);
                 commands::install_state::relaunch_if_requested();
+                commands::app_update::install_on_exit(
+                    app,
+                    QUIT_COMMITTED.load(std::sync::atomic::Ordering::Acquire),
+                );
             }
             _ => {}
         }

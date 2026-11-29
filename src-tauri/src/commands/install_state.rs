@@ -39,6 +39,12 @@ pub(crate) fn startup_path(reported: &str) -> &str {
 }
 
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Set after this process installed an update itself (Linux package, macOS bundle).
+static UPDATED_IN_PLACE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mark_updated() {
+    UPDATED_IN_PLACE.store(true, Ordering::Release);
+}
 
 #[cfg(target_os = "linux")]
 mod platform {
@@ -113,11 +119,50 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::InstallState;
+    use std::path::PathBuf;
+
+    /// `…/Luczor.app/Contents/MacOS/<binary>` → `…/Luczor.app`.
+    fn bundle() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let bundle = exe.ancestors().nth(3)?.to_path_buf();
+        (bundle.extension()? == "app").then_some(bundle)
+    }
+
+    // The bundle is replaced by the updater itself; `mark_updated` reports it.
+    pub fn state() -> InstallState {
+        InstallState::Unchanged
+    }
+
+    pub fn relaunch() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let Some(bundle) = bundle() else { return };
+        const WAIT_THEN_OPEN: &str = "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 150 ];              do sleep 0.2; i=$((i+1)); done; exec /usr/bin/open -n \"$2\"";
+        let result = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(WAIT_THEN_OPEN)
+            .arg("luczor-relaunch")
+            .arg(std::process::id().to_string())
+            .arg(bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        if let Err(error) = result {
+            eprintln!("[luczor] Neustart nach Aktualisierung nicht möglich: {error}");
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::InstallState;
 
-    // The Windows installer closes the running app itself; macOS replaces the bundle.
+    // The Windows installer closes and restarts the running app itself.
     pub fn state() -> InstallState {
         InstallState::Unchanged
     }
@@ -125,6 +170,9 @@ mod platform {
 }
 
 pub(crate) fn state() -> InstallState {
+    if UPDATED_IN_PLACE.load(Ordering::Acquire) {
+        return InstallState::Replaced;
+    }
     platform::state()
 }
 

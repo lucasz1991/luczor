@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod agent_effort;
 pub(crate) mod agent_shutdown;
+pub mod app_update;
 pub mod browser;
 pub mod browser_panel;
 pub mod chat_playground;

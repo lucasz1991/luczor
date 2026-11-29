@@ -65,6 +65,24 @@ function validLocalModelPublicKey(value) {
   }
 }
 
+/** `tauri signer generate` prints base64 of a minisign public key file. */
+function validUpdaterPublicKey(value) {
+  if (!value || isPlaceholder(value) || /\s/.test(String(value))) return false
+  try {
+    const decoded = Buffer.from(String(value), 'base64').toString('utf8')
+    const [comment, key, ...rest] = decoded.replace(/\r?\n$/u, '').split(/\r?\n/u)
+    return (
+      rest.length === 0 &&
+      comment.startsWith('untrusted comment: minisign public key') &&
+      key.startsWith('RW') &&
+      key.length >= 42 &&
+      Buffer.from(key, 'base64').toString('base64') === key
+    )
+  } catch {
+    return false
+  }
+}
+
 function inspectProject({
   root = path.resolve(__dirname, '..'),
   mode = 'local-test',
@@ -120,22 +138,37 @@ function inspectProject({
     errors.push('the local test overlay must not enable the production updater')
   }
 
+  // Updates come from admin-approved releases: the endpoint is built at runtime
+  // from the release server, the public key is compiled in from LUCZOR_UPDATER_PUBKEY
+  // and only the release overlay creates signed updater bundles.
   const updater = tauriConfig.plugins?.updater
-  const updaterParts = {
-    artifacts: tauriConfig.bundle?.createUpdaterArtifacts === true,
-    endpoints: Array.isArray(updater?.endpoints) && updater.endpoints.length > 0,
-    publicKey: typeof updater?.pubkey === 'string' && updater.pubkey.trim() !== '',
-    dependency: /^tauri-plugin-updater\s*=/m.test(cargoManifest),
-    runtime: /tauri_plugin_updater::Builder::new\(\)\.build\(\)/.test(rustRuntime),
+  let updaterOverlay = null
+  try {
+    updaterOverlay = readJson(path.join(root, 'src-tauri', 'tauri.updater.conf.json'))
+  } catch {
+    updaterOverlay = null
   }
-  const configuredUpdaterParts = Object.values(updaterParts).filter(Boolean).length
+  const updaterParts = {
+    dependency: /^tauri-plugin-updater\s*=/m.test(cargoManifest),
+    runtime: /commands::app_update::plugin\(\)/.test(rustRuntime),
+    config: typeof updater?.pubkey === 'string',
+    overlay: updaterOverlay?.bundle?.createUpdaterArtifacts === true,
+  }
+  for (const [name, present] of Object.entries(updaterParts)) {
+    if (!present) errors.push(`updater requirement missing: ${name}`)
+  }
+  if (tauriConfig.bundle?.createUpdaterArtifacts) {
+    errors.push('updater bundles must only be enabled by the release overlay tauri.updater.conf.json')
+  }
+  if (Array.isArray(updater?.endpoints) && updater.endpoints.length > 0) {
+    errors.push('updater endpoints are built at runtime from the release server; remove static endpoints')
+  }
+  if (typeof updater?.pubkey === 'string' && updater.pubkey.trim() !== '') {
+    errors.push('the updater public key is compiled in from LUCZOR_UPDATER_PUBKEY, not tauri.conf.json')
+  }
 
   if (mode === 'local-test') {
-    if (configuredUpdaterParts > 0) {
-      errors.push('the unsigned local installer path requires the production updater to be absent')
-    } else {
-      warnings.push('production updater is intentionally unavailable in this checkout')
-    }
+    warnings.push('the updater stays disabled at runtime for the local test identity and unsigned builds')
     warnings.push('local test installers are intentionally unsigned and must not be published')
     if (!environment.LUCZOR_LLAMA_CPP_BIN || !environment.LUCZOR_LOCAL_MODEL_DIR) {
       warnings.push('local llama.cpp runtime/model paths are not configured; local inference remains unavailable')
@@ -143,16 +176,12 @@ function inspectProject({
     return { mode, errors, warnings }
   }
 
-  for (const [name, present] of Object.entries(updaterParts)) {
-    if (!present) errors.push(`production updater requirement missing: ${name}`)
+  if (!validUpdaterPublicKey(environment.LUCZOR_UPDATER_PUBKEY)) {
+    errors.push('production updater public key LUCZOR_UPDATER_PUBKEY is missing or not a minisign public key')
   }
-  for (const endpoint of updater?.endpoints ?? []) {
-    if (!String(endpoint).startsWith('https://') || isPlaceholder(endpoint)) {
-      errors.push('production updater endpoints must be concrete HTTPS URLs')
-    }
-  }
-  if (updater?.pubkey && isPlaceholder(updater.pubkey)) {
-    errors.push('production updater public key is a placeholder')
+  const updateBase = environment.LUCZOR_UPDATE_BASE_URL
+  if (updateBase && (!String(updateBase).startsWith('https://') || isPlaceholder(updateBase))) {
+    errors.push('LUCZOR_UPDATE_BASE_URL must be a concrete HTTPS URL')
   }
 
   const requiredSecrets = [
@@ -168,7 +197,6 @@ function inspectProject({
       errors.push(`production release secret is a placeholder: ${name}`)
     }
   }
-
 
   const localKeyId = environment.LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID
   const localPublicKey = environment.LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64
@@ -215,4 +243,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { compareVersions, inspectProject, parseVersion }
+module.exports = { compareVersions, inspectProject, parseVersion, validUpdaterPublicKey }
