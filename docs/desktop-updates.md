@@ -44,13 +44,25 @@ updater switched off. The `Luczor Local Test` identity never updates itself.
 
 ## Releasing a version
 
-1. `pnpm bump <next-version>` and commit. The version must be above the highest
-   delivered `v*` tag (`node scripts/check-release-version.cjs`).
-2. Run the workflow **Desktop release (draft)** on that commit, optionally with
-   release notes. It fails before building when a secret or variable is missing.
-3. Admin area → **Desktop-Versionen**: check that all three platforms are listed,
-   adjust the notes, choose the mode and click **Freigeben**.
-4. Tag the released commit: `git tag v<version>` and push the tag.
+```sh
+pnpm bump 2.9.7
+git commit -am "release 2.9.7"
+git tag -a v2.9.7 -m "Änderungshinweise für die App"
+git push --follow-tags
+```
+
+1. Pushing the tag `vX.Y.Z` starts **Desktop release (draft)** automatically. The
+   tag must equal the version in `package.json`, and the version must be above
+   every earlier `v*` tag, otherwise the build stops before compiling.
+2. The tag message becomes the release notes (a tag without message: no notes;
+   they can be added in the admin area). About 25 minutes later the draft with all
+   platforms appears under **Desktop-Versionen**.
+3. Admin area → **Desktop-Versionen**: check the platforms, adjust the notes,
+   choose the mode and click **Freigeben**. Only this step reaches the apps.
+
+Ordinary commits never trigger a build. The workflow can still be started by hand
+(Actions → Desktop release (draft) → Run workflow) for a branch, with notes as input;
+then tag the delivered commit afterwards so the version check knows about it.
 
 Local fallback (e.g. a Windows build made on a workstation): build with
 `pnpm tauri build --bundles nsis --config src-tauri/tauri.updater.conf.json --config src-tauri/tauri.updater-key.conf.json`

@@ -13,8 +13,16 @@ name: Desktop release (draft)
 #   LUCZOR_VOICE_MANIFEST_PUBLIC_KEY_B64  (same value as the local .env.voice; without it
 #   optional voice downloads stay disabled, bundled speech input still works)
 # The local-model signing key is intentionally not pinned: the app fetches it over HTTPS.
+#
+# Release by tag (usual way):
+#   pnpm bump 2.9.7; git commit -am "release 2.9.7"
+#   git tag -a v2.9.7 -m "Änderungshinweise für die App"; git push --follow-tags
+# The tag message becomes the release notes. The workflow can also be started by hand.
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       notes:
@@ -83,6 +91,12 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
+      - name: Tag matches the package version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match package.json version $version. Run pnpm bump first."; exit 1; }
       - name: Version rises above the last delivered build
         run: node scripts/check-release-version.cjs
       - name: Linux build dependencies
@@ -148,6 +162,16 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Release notes from the tag message
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The checkout may hold only a lightweight ref; fetch the annotated tag object.
+          git fetch --force --no-tags origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          if [ "$(git cat-file -t "$GITHUB_REF_NAME")" = tag ]; then
+            git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents)' | sed '/^-----BEGIN PGP SIGNATURE-----/,$d' > "$RUNNER_TEMP/tag-notes.md"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
@@ -170,5 +194,7 @@ jobs:
           if [ -n "$RELEASE_NOTES" ]; then
             printf '%s\n' "$RELEASE_NOTES" > release/notes.md
             args+=(--notes-file release/notes.md)
+          elif [ -s "$RUNNER_TEMP/tag-notes.md" ]; then
+            args+=(--notes-file "$RUNNER_TEMP/tag-notes.md")
           fi
           node scripts/upload-desktop-release.mjs "${args[@]}"
