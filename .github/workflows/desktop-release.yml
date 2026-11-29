@@ -39,7 +39,9 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: windows-latest
+          # Whisper's pinned CMake 3.31 knows Visual Studio 2019/2022 only;
+          # windows-latest now ships Visual Studio 2026.
+          - os: windows-2022
             platform: windows-x86_64-nsis
             target: x86_64-pc-windows-msvc
             bundle: nsis
