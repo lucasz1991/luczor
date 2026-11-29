@@ -26,10 +26,10 @@ Luczor app
 2. **GitHub repository settings** (Settings → Secrets and variables → Actions):
    - Secrets: `TAURI_SIGNING_PRIVATE_KEY` (content of `luczor-updater.key`),
      `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `LUCZOR_RELEASE_UPLOAD_TOKEN`.
-   - Variables: `LUCZOR_UPDATER_PUBKEY` (content of `luczor-updater.key.pub`, one line),
-     `LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64`, `LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID`,
-     `LUCZOR_VOICE_MANIFEST_PUBLIC_KEY_B64` (the same public values as in the local
-     `.env.local-model` / `.env.voice`).
+   - Variable: `LUCZOR_UPDATER_PUBKEY` (content of `luczor-updater.key.pub`, one line).
+   - Optional variable: `LUCZOR_VOICE_MANIFEST_PUBLIC_KEY_B64` (same value as the local
+     `.env.voice`). The local-model signing key is intentionally not pinned; the app
+     fetches it over HTTPS, so no variable is needed for it.
 3. **Upload token.** In the admin area create an API key for a technical admin
    account with only the ability `desktop.releases.write` and store it as
    `LUCZOR_RELEASE_UPLOAD_TOKEN`. Device keys never receive this ability.
