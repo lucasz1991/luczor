@@ -8,6 +8,7 @@ import { getVerifiedAccountSnapshot } from '@/services/accountPrincipal'
 import { resolveWorkspacePrincipalId } from '@/services/projectWorkspace'
 import { executionGate } from '@/services/executionGate'
 import { getMemoryPrefs, luczorMemory } from '@/services/memory/luczorMemory'
+import { demotedByUser } from '@/services/memory/maintenance'
 import { readLocalModelStatus } from '@/services/localModelStatus'
 import { readSystemMetrics } from '@/services/systemMetrics'
 import { localInferenceCoordinator } from '@/services/inference/coordinator'
@@ -275,7 +276,11 @@ export function createLegacyIdleOptimization(context: IdleOptimizationContext, d
         // project and never consolidate raw assistant guesses as user knowledge.
         const observations = candidates
           .filter(
-            record => record.status === 'candidate' && record.source === 'user' && record.sensitivity !== 'secret'
+            record =>
+              record.status === 'candidate' &&
+              record.source === 'user' &&
+              record.sensitivity !== 'secret' &&
+              !demotedByUser(record)
           )
           .slice(0, 6)
         const memories = [...observations, ...records.filter(record => record.status === 'active')]

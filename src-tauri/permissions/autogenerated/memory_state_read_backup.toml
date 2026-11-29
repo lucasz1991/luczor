@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memory-state-read-backup"
+description = "Enables the memory_state_read_backup command without any pre-configured scope."
+commands.allow = ["memory_state_read_backup"]
+
+[[permission]]
+identifier = "deny-memory-state-read-backup"
+description = "Denies the memory_state_read_backup command without any pre-configured scope."
+commands.deny = ["memory_state_read_backup"]

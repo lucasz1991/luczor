@@ -462,7 +462,8 @@ export function createMaintenanceWorker(
         const current = await scope(signal)
         if (current.boundary !== boundary) return null
         // Native refuses idle requests outside the scope that owns the resident runtime, so work runs
-        // only for that project; without a resident the open project becomes the scope, as before.
+        // only for that project. Without a resident, or while no request has bound it yet (fresh start,
+        // model switch), the open project becomes the scope, as before.
         const status = await deps.status()
         signal.throwIfAborted()
         const runtimeProjectId =

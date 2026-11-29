@@ -67,7 +67,7 @@ export function statedMemoryContent(record: Pick<MemoryRecord, 'content' | 'crea
  */
 export const MESSAGE_EXCERPT_CAP: Readonly<Record<'user' | 'assistant', number>> = { user: 6, assistant: 4 }
 export function progressExcerptCap(author: 'user' | 'assistant'): number {
-  return Math.floor(MESSAGE_EXCERPT_CAP[author] / 2)
+  return Math.floor((author === 'user' ? MESSAGE_EXCERPT_CAP.user : MESSAGE_EXCERPT_CAP.assistant) / 2)
 }
 
 export function memoryCanPrepareProjectContext(record: MemoryRecord): boolean {

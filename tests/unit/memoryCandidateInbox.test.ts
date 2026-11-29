@@ -37,7 +37,10 @@ function candidate(index: number, patch: Partial<MemoryRecord> = {}): MemoryReco
   }
 }
 
-/** In-memory stand-in with the store's paging contract (filter by author, totals by author). */
+/**
+ * In-memory stand-in with the store's paging contract (filter by author, totals by author, the
+ * account's suggestions for all projects listed and counted with the project's).
+ */
 function fakeService(records: MemoryRecord[]) {
   const service = {
     listCandidatePage: vi.fn(async (_projectId: string, options: CandidatePageOptions = {}) => {
@@ -53,7 +56,11 @@ function fakeService(records: MemoryRecord[]) {
       return {
         records: filtered.slice(offset, offset + limit),
         total: filtered.length,
-        totals: { user: user.length, assistant: records.length - user.length },
+        totals: {
+          user: user.length,
+          assistant: records.length - user.length,
+          allProjects: records.filter(record => record.scope === 'user').length,
+        },
       }
     }),
     acceptCandidate: vi.fn(async (id: string) => {
@@ -119,7 +126,7 @@ describe('memory candidate inbox', () => {
     const inbox = create()
     await inbox.refresh()
     expect(inbox.openCount).toBe(45)
-    expect(inbox.totals).toEqual({ user: 15, assistant: 30 })
+    expect(inbox.totals).toEqual({ user: 15, assistant: 30, allProjects: 0 })
     expect(inbox.records).toHaveLength(CANDIDATE_PAGE_SIZE)
     expect(inbox.hasMore).toBe(true)
     await inbox.loadMore()
@@ -160,7 +167,7 @@ describe('memory candidate inbox', () => {
     })
     expect(inbox.records.map(record => record.id)).not.toContain('c1')
     expect(inbox.openCount).toBe(42)
-    expect(inbox.totals).toEqual({ user: 14, assistant: 28 })
+    expect(inbox.totals).toEqual({ user: 14, assistant: 28, allProjects: 0 })
     expect(changed).toHaveBeenCalledTimes(3)
 
     standalone = true
@@ -221,6 +228,79 @@ describe('memory candidate inbox', () => {
     expect(inbox.records.map(record => record.id)).not.toContain('c7')
   })
 
+  it('lists suggestions for all projects in the project inbox, marked and counted, with truthful bulk text', async () => {
+    // A demoted all-projects memory and an unapproved all-projects note: user scope, private dataset.
+    for (const index of [2, 4])
+      Object.assign(records[index - 1]!, {
+        scope: 'user',
+        dataset: 'tenant:local:user:synthetic:private',
+        projectId: undefined,
+      })
+    const inbox = create()
+    await inbox.refresh()
+    expect(inbox.totals).toEqual({ user: 15, assistant: 30, allProjects: 2 })
+    expect(inbox.records.filter(record => record.allProjects).map(record => record.id)).toEqual(['c2', 'c4'])
+    expect(inbox.records.find(record => record.id === 'c1')?.allProjects).toBe(false)
+
+    for (const id of ['c1', 'c2', 'c3', 'c4', 'c5', 'c6']) inbox.toggle(id)
+    await inbox.acceptSelected()
+    const message = confirm.mock.calls[0]![0]
+    expect(message).toContain('in allen Chats dieses Projekts')
+    expect(message).toContain('2 davon als Vorschläge für alle Projekte in allen Projekten')
+    // The store accepts them where they are; the inbox does not narrow them to the project.
+    expect(service.acceptCandidates).toHaveBeenCalledWith(['c1', 'c2', 'c3', 'c4', 'c5', 'c6'], { target: 'project' })
+    expect(inbox.totals.allProjects).toBe(0)
+
+    Object.assign(
+      records.find(record => record.id === 'c7')!,
+      {
+        scope: 'user',
+        dataset: 'tenant:local:user:synthetic:private',
+      }
+    )
+    await inbox.refresh()
+    expect(inbox.totals.allProjects).toBe(1)
+    await inbox.reject('c7')
+    expect(service.rejectCandidate).toHaveBeenCalledWith('c7')
+    expect(inbox.totals.allProjects).toBe(0)
+  })
+
+  it('keeps a card with an open edit out of every bulk action', async () => {
+    const inbox = create()
+    await inbox.refresh()
+    inbox.toggle('c1')
+    inbox.setEditing('c1', true)
+    // Opening the edit takes the card out of the selection, and it cannot be ticked meanwhile.
+    expect(inbox.selected.has('c1')).toBe(false)
+    inbox.toggle('c1')
+    expect(inbox.selected.has('c1')).toBe(false)
+    inbox.toggleAll()
+    expect(inbox.selected.has('c1')).toBe(false)
+    expect(inbox.selected.size).toBe(CANDIDATE_PAGE_SIZE - 1)
+    expect(inbox.allSelected).toBe(true)
+
+    confirm.mockClear()
+    await inbox.acceptSelected()
+    const [ids] = service.acceptCandidates.mock.calls[0]!
+    expect(ids).toHaveLength(CANDIDATE_PAGE_SIZE - 1)
+    expect(ids).not.toContain('c1')
+    // The edited card stays open with its draft; it is accepted on its own, with the edited text.
+    await vi.waitFor(() => expect(inbox.loading).toBe(false))
+    expect(inbox.records.map(record => record.id)).toContain('c1')
+    expect(inbox.editing.has('c1')).toBe(true)
+    await inbox.accept('c1', 'project', 'Korrigierter Vorschlag')
+    expect(service.acceptCandidate).toHaveBeenLastCalledWith('c1', {
+      content: 'Korrigierter Vorschlag',
+      target: 'project',
+    })
+    expect(inbox.editing.has('c1')).toBe(false)
+
+    inbox.setEditing('c21', true)
+    inbox.setEditing('c21', false)
+    inbox.toggle('c21')
+    expect(inbox.selected.has('c21')).toBe(true)
+  })
+
   it('refreshes after changes made elsewhere but not after chat captures, and hides data on account change', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('window', new EventTarget())
@@ -261,7 +341,11 @@ describe('memory candidate inbox', () => {
     })
     const stale = inbox.refresh()
     project = 'p2'
-    service.listCandidatePage.mockResolvedValueOnce({ records: [], total: 0, totals: { user: 0, assistant: 0 } })
+    service.listCandidatePage.mockResolvedValueOnce({
+      records: [],
+      total: 0,
+      totals: { user: 0, assistant: 0, allProjects: 0 },
+    })
     await inbox.refresh()
     release()
     await stale
@@ -272,7 +356,14 @@ describe('memory candidate inbox', () => {
   it('describes author, repeats and time of a suggestion', () => {
     const now = new Date(2026, 10, 29, 15, 0).getTime()
     const today = new Date(2026, 10, 29, 9, 5).getTime()
-    const view = { id: 'x1', content: 'Text', fromUser: true, observationCount: 3, updatedAt: today }
+    const view = {
+      id: 'x1',
+      content: 'Text',
+      fromUser: true,
+      allProjects: false,
+      observationCount: 3,
+      updatedAt: today,
+    }
     expect(candidateEvidence(view, now)).toMatch(/^Du · 3× gesagt · 09:05$/u)
     const older = candidateEvidence(
       { ...view, fromUser: false, observationCount: 1, updatedAt: now - 3 * 86_400_000 },

@@ -3,11 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const native = vi.hoisted(() => ({ invoke: vi.fn() }))
 vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke }))
 
+import { createHash } from 'node:crypto'
 import {
   emitMemoryStateSaved,
   MEMORY_STATE_SAVED_EVENT,
   onMemoryStateSaved,
+  readMemoryStateBackup,
   readMemoryStateFile,
+  setMemoryStateAside,
+  startOverAfterMemoryKeyLoss,
   writeMemoryStateFile,
 } from '@/services/memory/memoryStateFile'
 
@@ -88,6 +92,60 @@ describe('memory state file IPC', () => {
   it('propagates native write failures', async () => {
     native.invoke.mockRejectedValueOnce('memory_state_replace_failed')
     await expect(writeMemoryStateFile(STATE)).rejects.toBe('memory_state_replace_failed')
+  })
+
+  it('reports a stale backup and a preserved damaged file from a completed save', async () => {
+    native.invoke.mockResolvedValueOnce({})
+    await expect(writeMemoryStateFile(STATE)).resolves.toEqual({ backupStale: false })
+    native.invoke.mockResolvedValueOnce({ backupStale: true })
+    await expect(writeMemoryStateFile(STATE, { refreshBackup: true })).resolves.toEqual({ backupStale: true })
+    native.invoke.mockResolvedValueOnce({ preserved: PRESERVED })
+    await expect(writeMemoryStateFile(STATE, { preserveDamaged: true })).resolves.toEqual({
+      backupStale: false,
+      preserved: PRESERVED,
+    })
+    // Anything but an explicit `true` is an ordinary save.
+    native.invoke.mockResolvedValueOnce({ backupStale: 'yes', preserved: '' })
+    await expect(writeMemoryStateFile(STATE)).resolves.toEqual({ backupStale: false })
+  })
+
+  it('reads the backup generation only as text and fails closed on anything else', async () => {
+    native.invoke.mockResolvedValueOnce(STATE)
+    await expect(readMemoryStateBackup()).resolves.toBe(STATE)
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_read_backup')
+    native.invoke.mockResolvedValueOnce(null)
+    await expect(readMemoryStateBackup()).resolves.toBeNull()
+    for (const answer of ['', 42, { content: STATE }]) {
+      native.invoke.mockResolvedValueOnce(answer)
+      await expect(readMemoryStateBackup()).rejects.toThrow('memory_state_read_invalid')
+    }
+  })
+
+  it('sets aside only the exact content that failed to decrypt, identified by its SHA-256', async () => {
+    const aside = ['luczor.memory.json.unreadable-1764400000', 'luczor.memory.json.bak.unreadable-1764400000']
+    native.invoke.mockResolvedValueOnce(aside)
+    await expect(setMemoryStateAside(STATE, { includeBackup: true })).resolves.toEqual(aside)
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_set_aside', {
+      expectedSha256: createHash('sha256').update(STATE, 'utf8').digest('hex'),
+      includeBackup: true,
+    })
+    native.invoke.mockResolvedValueOnce([])
+    await setMemoryStateAside(STATE, { includeBackup: false })
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_state_set_aside', expect.objectContaining({ includeBackup: false }))
+    native.invoke.mockRejectedValueOnce('memory_state_changed')
+    await expect(setMemoryStateAside(STATE, { includeBackup: true })).rejects.toBe('memory_state_changed')
+    native.invoke.mockResolvedValueOnce([42])
+    await expect(setMemoryStateAside(STATE, { includeBackup: true })).rejects.toThrow('memory_state_answer_invalid')
+  })
+
+  it('starts over after a lost key only through its own native command', async () => {
+    native.invoke.mockResolvedValueOnce(['luczor.memory.json.key-lost-1764400000'])
+    await expect(startOverAfterMemoryKeyLoss()).resolves.toEqual(['luczor.memory.json.key-lost-1764400000'])
+    expect(native.invoke).toHaveBeenLastCalledWith('memory_key_start_over')
+    native.invoke.mockRejectedValueOnce('memory_key_present')
+    await expect(startOverAfterMemoryKeyLoss()).rejects.toBe('memory_key_present')
+    native.invoke.mockResolvedValueOnce(undefined)
+    await expect(startOverAfterMemoryKeyLoss()).rejects.toThrow('memory_state_answer_invalid')
   })
 })
 

@@ -5,6 +5,11 @@ type QuitDependencies = {
   begin: () => void
   drain: () => Promise<void>
   save: () => Promise<void>
+  /**
+   * Carries out what the user already decided but what still waits, e.g. a memory erasure inside
+   * its undo window. Finishes before the final save and the commit; a failure never blocks quitting.
+   */
+  settle?: () => Promise<void>
   commit?: (requestId: string) => Promise<void>
   failed?: (error: unknown) => void
 }
@@ -22,9 +27,13 @@ export function createGracefulQuit(deps: QuitDependencies) {
     if (pending) return pending
     deps.begin()
     pending = (async () => {
+      const settled = Promise.resolve()
+        .then(() => deps.settle?.())
+        .catch(() => undefined)
       // Save immediately as well as after cancellation: native owns a bounded
       // fallback if a worker or renderer fails to acknowledge shutdown.
       const results = await Promise.allSettled([deps.save(), deps.drain()])
+      await settled
       await deps.save()
       const failure = results.find(result => result.status === 'rejected')
       if (failure?.status === 'rejected') throw failure.reason

@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { luczorMemory } from '@/services/memory/luczorMemory'
 import {
   MEMORY_UNDO_MS,
   deferMemoryForget,
   forgottenMemoryIds,
-  isMemoryForgetPending,
   memoryActionError,
+  pendingMemoryChange,
+  undoMemoryAction,
 } from '@/services/memory/memoryUndo'
 import { pushToast } from '@/services/toast'
 import { isStandaloneChat } from '@/services/chatNavigation'
@@ -20,25 +21,28 @@ const props = defineProps<{ recordId: string; candidate: boolean; projectId: str
 const busy = ref(false)
 const error = ref('')
 const accepted = ref(false)
+const undoButton = ref<HTMLButtonElement | null>(null)
 const forgotten = computed(() => forgottenMemoryIds.has(props.recordId))
-const pending = computed(() => isMemoryForgetPending(props.recordId))
+const waiting = computed(() => pendingMemoryChange(props.recordId))
 // A standalone chat has no project beyond itself: accepting there reaches all chats.
 const standalone = computed(() => isStandaloneChat(state.projects.find(project => project.id === props.projectId)))
 
 function forget() {
-  if (busy.value || forgotten.value || pending.value) return
+  if (busy.value || forgotten.value || waiting.value) return
   error.value = ''
   const recordId = props.recordId
   // A wrong suggestion is dismissed for good, so automatic capture does not offer it again.
   const dismiss = props.candidate && !accepted.value
   deferMemoryForget(
-    `Erinnerung wird in ${MEMORY_UNDO_MS / 1000} Sekunden vergessen, auf diesem Gerät und, falls synchronisiert, auf dem Server.`,
+    `Erinnerung wird in ${MEMORY_UNDO_MS / 1000} Sekunden vergessen (beim Beenden von Luczor sofort), auf diesem Gerät und, falls synchronisiert, auf dem Server. Bis dahin kann sie noch genutzt werden.`,
     async () => {
-      if (dismiss && (await luczorMemory.rejectCandidate(recordId))) return
-      await luczorMemory.forgetRecord(recordId)
+      if (dismiss && (await luczorMemory.rejectCandidate(recordId))) return true
+      return luczorMemory.forgetRecord(recordId)
     },
     [recordId]
   )
+  // The pressed button gives way to the waiting state; focus moves to its "Rückgängig".
+  void nextTick(() => undoButton.value?.focus())
 }
 
 async function accept() {
@@ -70,9 +74,18 @@ async function accept() {
 <template>
   <div class="memory-fragment-actions">
     <span v-if="forgotten" class="memory-fragment-actions__state">Vergessen</span>
-    <span v-else-if="pending" class="memory-fragment-actions__state" role="status">
-      Wird gleich vergessen. Mit „Rückgängig“ in der Meldung bleibt sie erhalten.
-    </span>
+    <template v-else-if="waiting">
+      <span class="memory-fragment-actions__state" role="status">{{ waiting.pendingLabel }}</span>
+      <button
+        ref="undoButton"
+        type="button"
+        class="ai-button"
+        :disabled="waiting.busy"
+        @click="undoMemoryAction(waiting.id)"
+      >
+        {{ waiting.busy ? (waiting.kind === 'forget' ? 'Wird vergessen …' : 'Wird geändert …') : 'Rückgängig' }}
+      </button>
+    </template>
     <template v-else>
       <span v-if="accepted" class="memory-fragment-actions__state">Übernommen</span>
       <button

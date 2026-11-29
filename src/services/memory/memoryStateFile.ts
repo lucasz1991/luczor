@@ -18,6 +18,13 @@ import { invoke } from '@tauri-apps/api/core'
  */
 export type MemoryStateFileStatus = 'missing' | 'ok' | 'restored' | 'corrupt'
 export type MemoryStateFileRead = { status: MemoryStateFileStatus; content?: string; preserved?: string }
+/**
+ * A completed save; the new state is durable in every case. `backupStale`: a requested
+ * backup refresh failed and the old backup could not be removed, so it may still hold
+ * erased data until the next write that refreshes it. `preserved`: the file name under
+ * which a damaged memory file was kept (fresh start only).
+ */
+export type MemoryStateWriteResult = { backupStale: boolean; preserved?: string }
 export type MemoryStateSavedDetail = { maintenance: boolean }
 
 /** Window event announcing a completed memory save; it never carries memory content. */
@@ -27,6 +34,12 @@ const STATUSES: ReadonlySet<string> = new Set<MemoryStateFileStatus>(['missing',
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+function fileNames(answer: unknown): string[] {
+  if (!Array.isArray(answer) || !answer.every(name => typeof name === 'string' && name))
+    throw new Error('memory_state_answer_invalid')
+  return answer as string[]
 }
 
 /** An unexpected native answer fails closed instead of reading as an empty memory. */
@@ -52,12 +65,50 @@ export async function readMemoryStateFile(): Promise<MemoryStateFileRead> {
 export async function writeMemoryStateFile(
   content: string,
   options: { refreshBackup?: boolean; preserveDamaged?: boolean } = {}
-): Promise<void> {
-  await invoke('memory_state_write', {
+): Promise<MemoryStateWriteResult> {
+  const answer: unknown = await invoke('memory_state_write', {
     content,
     refreshBackup: options.refreshBackup === true,
     preserveDamaged: options.preserveDamaged === true,
   })
+  const result: MemoryStateWriteResult = { backupStale: isRecord(answer) && answer.backupStale === true }
+  if (isRecord(answer) && typeof answer.preserved === 'string' && answer.preserved) result.preserved = answer.preserved
+  return result
+}
+
+/**
+ * The backup generation's content when it holds a non-empty JSON object, for a memory file
+ * this device's key cannot decrypt. Changes nothing on disk.
+ */
+export async function readMemoryStateBackup(): Promise<string | null> {
+  const answer: unknown = await invoke('memory_state_read_backup')
+  if (answer === null || answer === undefined) return null
+  if (typeof answer !== 'string' || !answer) throw new Error('memory_state_read_invalid')
+  return answer
+}
+
+/**
+ * Renames the generation a read returns aside, never deleting it, after this device's key
+ * failed to decrypt `content`; with `includeBackup` the backup goes as well (starting over).
+ * Native refuses with `memory_state_changed` unless a read still returns exactly `content`,
+ * so a newer save is never moved away. Returns the new file names in the app data folder.
+ */
+export async function setMemoryStateAside(content: string, options: { includeBackup: boolean }): Promise<string[]> {
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(content))
+  const expectedSha256 = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('')
+  return fileNames(
+    await invoke('memory_state_set_aside', { expectedSha256, includeBackup: options.includeBackup === true })
+  )
+}
+
+/**
+ * Starts over after the OS credential store lost the memory key (the user confirmed it). Native
+ * refuses with `memory_key_present` while the key exists; otherwise it renames the encrypted
+ * memory files aside and keeps a copy of each entry encrypted with keys derived from the lost
+ * key before clearing it, so a new key can be created. Returns the names of the kept files.
+ */
+export async function startOverAfterMemoryKeyLoss(): Promise<string[]> {
+  return fileNames(await invoke('memory_key_start_over'))
 }
 
 export function emitMemoryStateSaved(detail: MemoryStateSavedDetail): void {

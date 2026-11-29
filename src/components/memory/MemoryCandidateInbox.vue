@@ -18,6 +18,16 @@ const reach = computed(() =>
     ? 'in allen deinen Chats und Projekten genutzt werden.'
     : 'in allen Chats dieses Projekts genutzt werden, mit „Für alle Projekte“ in allen Projekten.'
 )
+const allProjectsSelected = computed(() =>
+  props.inbox.records.some(record => record.allProjects && props.inbox.selected.has(record.id))
+)
+const acceptSelectedTitle = computed(() =>
+  props.standalone
+    ? 'Für alle Chats übernehmen'
+    : allProjectsSelected.value
+      ? 'Für alle Chats dieses Projekts übernehmen; Vorschläge für alle Projekte gelten in allen Projekten'
+      : 'Für alle Chats dieses Projekts übernehmen'
+)
 </script>
 
 <template>
@@ -25,6 +35,13 @@ const reach = computed(() =>
     <p class="memory-inbox__help">
       Vorschläge bleiben auf diesem Gerät, bis du sie prüfst. Übernommenes bleibt ebenfalls auf diesem Gerät und kann
       {{ reach }} Verworfenes wird nicht wieder vorgeschlagen.
+      <template v-if="inbox.totals.allProjects">
+        {{
+          inbox.totals.allProjects === 1
+            ? 'Ein Vorschlag gilt für alle Projekte und bleibt nach dem Übernehmen dort.'
+            : `${inbox.totals.allProjects} Vorschläge gelten für alle Projekte und bleiben nach dem Übernehmen dort.`
+        }}
+      </template>
     </p>
 
     <div class="memory-inbox__filters" role="group" aria-label="Vorschläge filtern">
@@ -36,7 +53,7 @@ const reach = computed(() =>
         :aria-pressed="inbox.filter === chip.value"
         @click="inbox.setFilter(chip.value)"
       >
-        {{ chip.label }}<span class="memory-inbox__count">{{ chip.count }}</span>
+        {{ chip.label }}<span class="ai-sr-only">: </span><span class="memory-inbox__count">{{ chip.count }}</span>
       </button>
     </div>
 
@@ -65,7 +82,7 @@ const reach = computed(() =>
           type="button"
           class="ai-button ai-button--primary"
           :disabled="inbox.bulkBusy"
-          :title="standalone ? 'Für alle Chats übernehmen' : 'Für alle Chats dieses Projekts übernehmen'"
+          :title="acceptSelectedTitle"
           @click="inbox.acceptSelected()"
         >
           Markierte übernehmen
@@ -89,6 +106,7 @@ const reach = computed(() =>
         @toggle="inbox.toggle(candidate.id)"
         @reject="inbox.reject(candidate.id)"
         @accept="(target, content) => inbox.accept(candidate.id, target, content)"
+        @editing="open => inbox.setEditing(candidate.id, open)"
       />
     </div>
     <p v-else-if="inbox.loading" class="memory-inbox__empty" role="status">Vorschläge werden geladen …</p>
@@ -103,7 +121,8 @@ const reach = computed(() =>
       :disabled="inbox.loadingMore || inbox.loading"
       @click="inbox.loadMore()"
     >
-      {{ inbox.loadingMore ? 'Lädt …' : 'Weitere laden' }}<span class="memory-inbox__count">{{ remaining }}</span>
+      {{ inbox.loadingMore ? 'Lädt …' : 'Weitere laden' }}<span class="ai-sr-only">: </span
+      ><span class="memory-inbox__count">{{ remaining }}</span>
     </button>
   </section>
 </template>

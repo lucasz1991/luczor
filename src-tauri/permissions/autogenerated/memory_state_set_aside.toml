@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memory-state-set-aside"
+description = "Enables the memory_state_set_aside command without any pre-configured scope."
+commands.allow = ["memory_state_set_aside"]
+
+[[permission]]
+identifier = "deny-memory-state-set-aside"
+description = "Denies the memory_state_set_aside command without any pre-configured scope."
+commands.deny = ["memory_state_set_aside"]

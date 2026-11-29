@@ -4,7 +4,16 @@
 import { invoke } from '@tauri-apps/api/core'
 // Only luczor.settings.json goes through plugin-store; the memory file uses the native store.
 import { Store } from '@tauri-apps/plugin-store'
-import { emitMemoryStateSaved, readMemoryStateFile, writeMemoryStateFile } from './memoryStateFile'
+import {
+  emitMemoryStateSaved,
+  readMemoryStateBackup,
+  readMemoryStateFile,
+  setMemoryStateAside,
+  startOverAfterMemoryKeyLoss,
+  writeMemoryStateFile,
+  type MemoryStateFileStatus,
+  type MemoryStateWriteResult,
+} from './memoryStateFile'
 import { getVerifiedAccountSnapshot, type VerifiedAccountSnapshot } from '@/services/accountPrincipal'
 import { projectExternalIdForServer } from '@/services/cloudProjectAccess'
 import { memoryImportance, memoryPriority, MEMORY_PRIORITIES, type MemoryPriority } from './memoryPriority'
@@ -96,13 +105,25 @@ const INTERNAL_LINEAGE_TAGS: readonly string[] = ['checkpoint', 'maintenance-der
 
 /**
  * A problem with the local memory file that the user has to see. It never carries memory
- * content: `restored` means the backup generation replaced a missing or damaged file (the
- * damaged file is kept under `preserved`), `corrupt` means the file is damaged without a
- * usable backup (memory stays unavailable until the user starts over), and `key_missing`
- * means the OS credential store lost the key of an existing encrypted memory file.
+ * content: `restored` means the backup generation replaced a missing, damaged or undecryptable
+ * file (that file is kept under `preserved`), `corrupt` means the file is damaged without a
+ * usable backup, `undecryptable` means neither the file nor its backup can be decrypted with
+ * this device's key (another key, or a damaged envelope), `key_missing` means the OS credential
+ * store lost the key of an existing encrypted memory file, and `too_large` means a save hit the
+ * size limit of the memory file (`unreadable`: the file is too large to load at all). With
+ * `corrupt`, `undecryptable` and `key_missing` the memory stays unavailable until the user starts
+ * over or the cause is fixed; nothing is ever deleted.
  */
 export type MemoryStorageProblem =
-  { kind: 'restored'; preserved?: string } | { kind: 'corrupt' } | { kind: 'key_missing' }
+  | { kind: 'restored'; preserved?: string }
+  | { kind: 'corrupt' }
+  | { kind: 'undecryptable' }
+  | { kind: 'key_missing' }
+  | { kind: 'too_large'; unreadable?: boolean }
+/** Problems a confirmed fresh start resolves. */
+export type MemoryFreshStartKind = 'corrupt' | 'undecryptable' | 'key_missing'
+/** What a confirmed fresh start did: `preserved` names the files kept in the app data folder. */
+export type MemoryFreshStart = { kind: MemoryFreshStartKind; preserved: string[] }
 export const MEMORY_STORAGE_PROBLEM_EVENT = 'luczor:memory-storage-problem'
 let memoryStorageProblemState: MemoryStorageProblem | null = null
 export function currentMemoryStorageProblem(): MemoryStorageProblem | null {
@@ -113,8 +134,30 @@ function reportMemoryStorageProblem(problem: MemoryStorageProblem | null): void 
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent<MemoryStorageProblem | null>(MEMORY_STORAGE_PROBLEM_EVENT, { detail: problem }))
 }
-function isMemoryKeyMissing(error: unknown): boolean {
-  return String(error instanceof Error ? error.message : error).includes('memory_key_missing')
+/** Announces a problem once; repeated loads do not announce the same problem again. */
+function noteMemoryStorageProblem(problem: MemoryStorageProblem): void {
+  if (JSON.stringify(memoryStorageProblemState) !== JSON.stringify(problem)) reportMemoryStorageProblem(problem)
+}
+/** Withdraws the reported problem once its cause is gone. */
+function resolveMemoryStorageProblem(resolved: (problem: MemoryStorageProblem) => boolean): void {
+  if (memoryStorageProblemState && resolved(memoryStorageProblemState)) reportMemoryStorageProblem(null)
+}
+function isStorageError(error: unknown, code: string): boolean {
+  return String(error instanceof Error ? error.message : error).includes(code)
+}
+function isFreshStartKind(kind: MemoryStorageProblem['kind']): kind is MemoryFreshStartKind {
+  return kind === 'corrupt' || kind === 'undecryptable' || kind === 'key_missing'
+}
+/** The encrypted state envelope a memory file holds, if any. */
+function encryptedStateEnvelope(content: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(content)
+    if (typeof parsed !== 'object' || parsed === null) return undefined
+    const envelope = new Map<string, unknown>(Object.entries(parsed)).get(ENCRYPTED_STATE_KEY)
+    return typeof envelope === 'string' && envelope ? envelope : undefined
+  } catch {
+    return undefined
+  }
 }
 
 export type MemoryScope =
@@ -832,32 +875,37 @@ class OfflineMemoryStore {
   private writes: Promise<unknown> = Promise.resolve()
   private encryptionKey: Promise<CryptoKey> | null = null
 
-  /** Set once the user chose to start over from a damaged memory file. */
-  private freshStartConfirmed = false
-
-  private async load(): Promise<MemoryState> {
+  /**
+   * Reads and decrypts the memory file. Memory that cannot be read (damaged without a usable
+   * backup, undecryptable, key missing, too large) fails closed and reports the problem. Only the
+   * confirmed fresh start passes `freshStart`, which reads a damaged file as empty for its write.
+   */
+  private async load(options: { freshStart?: boolean } = {}): Promise<MemoryState> {
     try {
       const file = await readMemoryStateFile()
       if (file.status === 'corrupt') {
         // A damaged file without a usable backup is never read as an empty memory.
-        if (!this.freshStartConfirmed) {
-          if (memoryStorageProblemState?.kind !== 'corrupt') reportMemoryStorageProblem({ kind: 'corrupt' })
+        if (!options.freshStart) {
+          noteMemoryStorageProblem({ kind: 'corrupt' })
           throw new Error('memory_state_corrupt')
         }
         return normalizeState({ version: 2, records: [], outbox: [], tombstones: [] })
       }
+      const content = file.content ?? ''
       const values = new Map<string, unknown>(
-        file.content ? Object.entries(JSON.parse(file.content) as Record<string, unknown>) : []
+        content ? Object.entries(JSON.parse(content) as Record<string, unknown>) : []
       )
-      if (file.status === 'restored') {
-        if (memoryStorageProblemState?.kind !== 'restored')
-          reportMemoryStorageProblem({ kind: 'restored', preserved: file.preserved })
-        // Make the restored generation the main file again; the next read is then ordinary.
-        await writeMemoryStateFile(file.content as string).catch(() => undefined)
-      }
       const encrypted = values.get(ENCRYPTED_STATE_KEY)
-      if (typeof encrypted === 'string' && encrypted)
-        return normalizeState(await decryptMemoryState(encrypted, await this.key()))
+      if (typeof encrypted === 'string' && encrypted) {
+        const key = await this.key()
+        const state = await decryptMemoryState(encrypted, key).catch(() => null)
+        if (!state) return normalizeState(await this.recoverUndecryptable(file.status, content, key))
+        this.readable()
+        if (file.status === 'restored') await this.adoptRestored(content, file.preserved)
+        return normalizeState(state)
+      }
+      this.readable()
+      if (file.status === 'restored') await this.adoptRestored(content, file.preserved)
 
       // One-time migration from the former plaintext store. The rewrite keeps only the
       // encrypted state and refreshes the backup, so no plaintext copy remains.
@@ -878,47 +926,141 @@ class OfflineMemoryStore {
       if (legacy.length) await this.write(migrated, { refreshBackup: true })
       return migrated
     } catch (error) {
-      if (isMemoryKeyMissing(error) && memoryStorageProblemState?.kind !== 'key_missing')
-        reportMemoryStorageProblem({ kind: 'key_missing' })
+      if (isStorageError(error, 'memory_key_missing')) noteMemoryStorageProblem({ kind: 'key_missing' })
+      else if (isStorageError(error, 'memory_state_too_large'))
+        noteMemoryStorageProblem({ kind: 'too_large', unreadable: true })
       throw new Error('Local memory storage is unavailable; refusing to overwrite it.')
     }
   }
 
-  private async save(state: MemoryState, maintenance = false): Promise<void> {
-    await this.write(normalizeState(state), { maintenance, refreshBackup: this.backupRefreshPending })
-    this.backupRefreshPending = false
+  /** The memory file reads again: problems that kept the memory unavailable are over. */
+  private readable(): void {
+    resolveMemoryStorageProblem(
+      problem =>
+        problem.kind === 'corrupt' ||
+        problem.kind === 'undecryptable' ||
+        problem.kind === 'key_missing' ||
+        (problem.kind === 'too_large' && problem.unreadable === true)
+    )
+  }
+
+  /** Reports a restored generation and makes it the main file again; the next read is then ordinary. */
+  private async adoptRestored(content: string, preserved?: string): Promise<void> {
+    noteMemoryStorageProblem({ kind: 'restored', preserved })
+    await writeMemoryStateFile(content).catch(() => undefined)
+  }
+
+  /**
+   * This device's key cannot decrypt the memory file (another key, a damaged envelope or
+   * ciphertext). An intact backup generation takes over once the unreadable file is renamed
+   * aside; otherwise the memory stays unavailable until the user starts over. Nothing is
+   * overwritten or deleted, and a save made in between is never moved away (native compares).
+   */
+  private async recoverUndecryptable(
+    status: MemoryStateFileStatus,
+    content: string,
+    key: CryptoKey
+  ): Promise<MemoryState> {
+    // A restored read already returned the backup; there is no further generation to try.
+    if (status === 'ok') {
+      const backup = await readMemoryStateBackup()
+      const envelope = backup && backup !== content ? encryptedStateEnvelope(backup) : undefined
+      const state = envelope ? await decryptMemoryState(envelope, key).catch(() => null) : null
+      if (backup && state) {
+        const [preserved] = await setMemoryStateAside(content, { includeBackup: false })
+        await this.adoptRestored(backup, preserved)
+        return state
+      }
+    }
+    noteMemoryStorageProblem({ kind: 'undecryptable' })
+    throw new Error('memory_state_undecryptable')
+  }
+
+  private async save(state: MemoryState, maintenance = false, preserveDamaged = false): Promise<MemoryStateWriteResult> {
+    const refreshBackup = this.backupRefreshPending
+    const result = await this.write(normalizeState(state), { maintenance, refreshBackup, preserveDamaged })
+    // The erasure intent ends only with a write that actually replaced or removed the backup.
+    if (refreshBackup && !result.backupStale) this.backupRefreshPending = false
+    return result
   }
 
   /**
    * Encrypts and atomically replaces the memory file (native temp file, fsync, rename, one
    * backup generation). Only the encrypted state is written, so former plaintext keys vanish.
+   * `preserveDamaged` belongs to the confirmed fresh start alone. When the backup could not be
+   * refreshed after an erasure, the save itself still succeeded: it is announced, and the refresh
+   * stays pending for the next write.
    */
   private async write(
     state: MemoryState,
-    options: { maintenance?: boolean; refreshBackup?: boolean } = {}
-  ): Promise<void> {
+    options: { maintenance?: boolean; refreshBackup?: boolean; preserveDamaged?: boolean } = {}
+  ): Promise<MemoryStateWriteResult> {
     const encrypted = await encryptMemoryState(state, await this.key())
-    const freshStart = this.freshStartConfirmed
-    await writeMemoryStateFile(JSON.stringify({ [ENCRYPTED_STATE_KEY]: encrypted }), {
+    const answer = await writeMemoryStateFile(JSON.stringify({ [ENCRYPTED_STATE_KEY]: encrypted }), {
       refreshBackup: options.refreshBackup === true,
-      preserveDamaged: freshStart,
+      preserveDamaged: options.preserveDamaged === true,
+    }).catch((error: unknown) => {
+      if (isStorageError(error, 'memory_state_too_large')) noteMemoryStorageProblem({ kind: 'too_large' })
+      throw error
     })
-    if (freshStart) {
-      // The damaged file is now kept aside under its own name; reads are ordinary again.
-      this.freshStartConfirmed = false
-      if (memoryStorageProblemState?.kind === 'corrupt') reportMemoryStorageProblem(null)
-    }
+    // A test double may resolve without a result; that is an ordinary completed save.
+    const result: MemoryStateWriteResult = { backupStale: answer?.backupStale === true }
+    if (answer?.preserved) result.preserved = answer.preserved
+    if (result.backupStale) this.backupRefreshPending = true
+    // A save fits the size limit again; after a fresh start the damaged file is kept aside.
+    resolveMemoryStorageProblem(
+      problem => problem.kind === 'too_large' || (options.preserveDamaged === true && problem.kind === 'corrupt')
+    )
     emitMemoryStateSaved({ maintenance: options.maintenance === true })
+    return result
   }
 
   /**
-   * Starts over after the user confirmed it for a damaged memory file: the damaged file is
-   * renamed aside (never deleted) and an empty memory is written in its place.
+   * Starts over after the user confirmed it for memory that cannot be read. A damaged file is
+   * renamed aside by the write of an empty memory; an undecryptable file and its backup are
+   * renamed aside; after a lost key the native store renames the encrypted files aside and keeps
+   * a copy of each entry keyed by the lost key before clearing it, so a new key can be created.
+   * Nothing is deleted. The one-time permission to read a damaged file as empty belongs to this
+   * call alone, so a failed attempt leaves every later read and write failing closed.
    */
-  async startFreshAfterDamage(): Promise<void> {
-    if (memoryStorageProblemState?.kind !== 'corrupt') return
-    this.freshStartConfirmed = true
-    await this.mutate(() => undefined)
+  async startFreshAfterDamage(): Promise<MemoryFreshStart | null> {
+    const kind = memoryStorageProblemState?.kind
+    if (!kind || !isFreshStartKind(kind)) return null
+    const step = this.writes.then(async (): Promise<MemoryFreshStart> => {
+      if (kind === 'corrupt') {
+        const state = await this.load({ freshStart: true })
+        const { preserved } = await this.save(state, false, true)
+        return { kind, preserved: preserved ? [preserved] : [] }
+      }
+      if (kind === 'key_missing') {
+        const preserved = await startOverAfterMemoryKeyLoss().catch(async (error: unknown) => {
+          // The key is back: reading again shows whether it fits the file.
+          if (isStorageError(error, 'memory_key_present')) await this.load().catch(() => undefined)
+          throw error
+        })
+        // The next key request creates the new key.
+        this.encryptionKey = null
+        resolveMemoryStorageProblem(problem => problem.kind === 'key_missing')
+        return { kind, preserved }
+      }
+      // Only what still fails to decrypt is set aside; a file that reads again stays in use.
+      const file = await readMemoryStateFile()
+      const envelope = file.content ? encryptedStateEnvelope(file.content) : undefined
+      const key = await this.key()
+      const decrypts = envelope ? await decryptMemoryState(envelope, key).then(() => true, () => false) : false
+      if (!file.content || !envelope || decrypts) {
+        await this.load().catch(() => undefined)
+        throw new Error('memory_state_changed')
+      }
+      const preserved = await setMemoryStateAside(file.content, { includeBackup: true })
+      resolveMemoryStorageProblem(problem => problem.kind === 'undecryptable')
+      return { kind, preserved }
+    })
+    this.writes = step.then(
+      () => undefined,
+      () => undefined
+    )
+    return step
   }
 
   private key(): Promise<CryptoKey> {
@@ -1318,10 +1460,7 @@ class OfflineMemoryStore {
         // and phase: the per-message cap applies once per message, not once per capture call.
         const ofMessage = (item: MemoryRecord) =>
           isExcerptOfMessage(item, descriptor.expectedPrincipalId, descriptor.conversationId, descriptor.messageId)
-        const tally = messageExcerptTally([
-          ...state.records.filter(ofMessage),
-          ...state.captureQueue.filter(ofMessage),
-        ])
+        const tally = messageExcerptTally([...state.records.filter(ofMessage), ...state.captureQueue.filter(ofMessage)])
         let captured = 0
         const now = Date.now()
         for (const record of records) {
@@ -4081,10 +4220,14 @@ export class LuczorMemoryService {
     }
   }
 
-  /** The user chose to start over from a damaged memory file; the damaged file is kept aside. */
-  async startFreshAfterDamage(): Promise<void> {
-    await trackMemoryActivity('write', () => this.offline.startFreshAfterDamage())
-    notifyMemoryChanged('user', [], 'updated')
+  /**
+   * The user chose to start over from memory that cannot be read (damaged, undecryptable or
+   * without its key). Every unreadable file is kept aside; `null` when no such problem is reported.
+   */
+  async startFreshAfterDamage(): Promise<MemoryFreshStart | null> {
+    const result = await trackMemoryActivity('write', () => this.offline.startFreshAfterDamage())
+    if (result) notifyMemoryChanged('user', [], 'updated')
+    return result
   }
 
   async memoryHealth(): Promise<boolean | null> {

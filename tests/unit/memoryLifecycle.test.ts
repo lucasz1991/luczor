@@ -100,7 +100,9 @@ async function seedState(state: Record<string, unknown>): Promise<void> {
 }
 
 /** The decrypted state of the memory file, or of the given encrypted envelope (e.g. one write's content). */
-async function readState(encrypted = mocks.files.get('luczor.memory.json')!.get('state_v3_encrypted')): Promise<StoredState> {
+async function readState(
+  encrypted = mocks.files.get('luczor.memory.json')!.get('state_v3_encrypted')
+): Promise<StoredState> {
   const envelope = JSON.parse(String(encrypted)) as {
     iv: string
     ciphertext: string
@@ -708,7 +710,12 @@ describe('memory lifecycle', () => {
       outbox: [annotate(forgotten), annotate(other)],
       synchronization: [
         {
-          identity: { expectedPrincipalId: PRINCIPAL, serverInstance: 'server-test', scope: 'project', projectId: PROJECT },
+          identity: {
+            expectedPrincipalId: PRINCIPAL,
+            serverInstance: 'server-test',
+            scope: 'project',
+            projectId: PROJECT,
+          },
           cursor: 'cursor-1',
           sequence: 1,
           capabilities: null,
@@ -1102,16 +1109,15 @@ describe('candidates for all projects', () => {
 
     const page = await luczorMemory.listCandidatePage(PROJECT)
     expect(page.records.map(record => [record.content, record.scope]).sort()).toEqual([
-      [preference, 'user'],
       [queueRule, 'project'],
+      [preference, 'user'],
     ])
     expect(page).toMatchObject({ total: 2, totals: { user: 2, assistant: 0, allProjects: 1 } })
     const allProjects = await luczorMemory.listCandidatePage(PROJECT, { scope: 'user' })
     expect(allProjects).toMatchObject({ total: 1, totals: { user: 2, assistant: 0, allProjects: 1 } })
     expect(allProjects.records.map(record => record.id)).toEqual([demoted.id])
-    expect((await luczorMemory.listCandidatePage(PROJECT, { scope: 'project' })).records.map(r => r.content)).toEqual([
-      queueRule,
-    ])
+    const projectOnly = await luczorMemory.listCandidatePage(PROJECT, { scope: 'project' })
+    expect(projectOnly.records.map(record => record.content)).toEqual([queueRule])
     // It belongs to no single project, so every project lists it.
     expect((await luczorMemory.listCandidatePage('other-project')).records.map(record => record.id)).toEqual([
       demoted.id,
@@ -1130,7 +1136,7 @@ describe('candidates for all projects', () => {
   })
 
   it('accepts all-projects candidates in a bulk action with the project target and dismisses them', async () => {
-    // An unapproved note for all projects, as memory_remember stores it without the user's approval.
+    // Unapproved notes for all projects, as memory_remember stores them without the user's approval.
     const note = await luczorMemory.remember({
       content: 'Der Nutzer arbeitet am liebsten mit TypeScript.',
       scope: 'user',
@@ -1190,7 +1196,7 @@ describe('per-message capture cap', () => {
     expect(all.filter(record => record.provenance?.capture_phase === 'completed')).toHaveLength(2)
     const { coverage } = await luczorMemory.captureStatus(PRINCIPAL)
     // Per call the planner drops the fifth paragraph; the store drops what exceeds the message's cap.
-    expect(coverage.flatMap(item => item.spans).filter(span => span.reason === 'message_cap')).toHaveLength(20)
+    expect(coverage.flatMap(item => item.spans).filter(span => span.reason === 'message_cap')).toHaveLength(21)
   })
 
   it('drains a queue from an earlier version only up to the message’s cap', async () => {
@@ -1235,4 +1241,132 @@ describe('per-message capture cap', () => {
 describe('restated user statements', () => {
   const statement = 'Ab sofort bitte alle Commit-Nachrichten auf Englisch schreiben.'
   const recallStatements = () =>
-    luczorMemory.recallLocal({ projectId: PROJECT, query: 'Commit-Nachrichten Englisch
+    luczorMemory.recallLocal({ projectId: PROJECT, query: 'Commit-Nachrichten Englisch', includeUserStated: true })
+
+  it('recalls a restatement of a statement captured before the user-stated policy', async () => {
+    // Captured before the policy existed: no stamp, so it is not recalled as the user's statement.
+    await seedState({
+      records: [
+        stored(
+          { id: 'legacy', content: statement, contentHash: await hashOf(statement) },
+          { messageId: 'old-message', conversationId: 'chat-a' }
+        ),
+      ],
+    })
+    expect(await recallStatements()).toEqual([])
+    // Said again in another chat, it folds into the stored excerpt and hands over its stamp.
+    expect(await say(statement, 'user', 'chat-b')).toBe(0)
+    expect(await recallStatements()).toEqual([
+      expect.objectContaining({
+        id: 'legacy',
+        provenance: expect.objectContaining({ reuse_policy: 'user-stated-v1', observation_count: 2 }),
+      }),
+    ])
+  })
+
+  it('keeps the stamp and the latest date when the one-time cleanup folds a stamped copy into an older one', async () => {
+    await seedState({
+      records: [
+        stored({ id: 'oldest', content: statement, createdAt: 1_000, updatedAt: 1_000 }, { messageId: 'm-1' }),
+        stored(
+          {
+            id: 'stamped',
+            content: statement,
+            createdAt: 2_000,
+            updatedAt: 2_000,
+            provenance: {
+              capture_policy: 'chat-excerpts-v1',
+              reuse_policy: 'user-stated-v1',
+              reuse_scope: 'project',
+              source_ref: 'm-2',
+              conversation_id: 'chat-b',
+            },
+          },
+          { messageId: 'm-2', conversationId: 'chat-b' }
+        ),
+      ],
+    })
+    expect(await recallStatements()).toEqual([
+      expect.objectContaining({
+        id: 'oldest',
+        provenance: expect.objectContaining({
+          reuse_policy: 'user-stated-v1',
+          observation_count: 2,
+          last_observed_at: 2_000,
+        }),
+      }),
+    ])
+  })
+
+  it('dates a restated rule by its latest statement, so it wins over an older contradicting rule', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const german = 'Ab sofort antworte bitte immer auf Deutsch.'
+    const english = 'Ab sofort antworte bitte immer auf Englisch.'
+    vi.setSystemTime(new Date('2026-11-01T10:00:00Z'))
+    await say(german, 'user', 'chat-a')
+    vi.setSystemTime(new Date('2026-11-06T10:00:00Z'))
+    await say(english, 'user', 'chat-b')
+    vi.setSystemTime(new Date('2026-11-21T10:00:00Z'))
+    expect(await say(german, 'user', 'chat-c')).toBe(0)
+    const context = await buildLocalPromptContextDetails(PROJECT, 'antworte', 5, 'chat.general', 'chat', {
+      conversationId: 'chat-d',
+    })
+    const stated = (context.fragments ?? [])
+      .filter(fragment => fragment.id.startsWith('query-memory-'))
+      .map(fragment => JSON.parse(fragment.content) as { content: string; statedAt: string })
+    expect(stated.map(item => [item.content, item.statedAt])).toEqual([
+      [german, '2026-11-21'],
+      [english, '2026-11-06'],
+    ])
+  })
+})
+
+describe('memory_recall through the real store', () => {
+  const recallTool = memoryTools.find(tool => tool.name === 'memory_recall')!
+  const rememberShared = (count: number) =>
+    Promise.all(
+      Array.from({ length: count }, (_, index) =>
+        luczorMemory.remember({
+          content: `Port ${8000 + index} offen.`,
+          projectId: PROJECT,
+          writeIntent: 'explicit',
+          visibility: 'syncable',
+          tags: [],
+        })
+      )
+    )
+  const recall = async () =>
+    (await recallTool.execute({ query: 'Port', limit: 20 }, { projectId: PROJECT })) as {
+      memories: Array<{ id: string }>
+      truncated: boolean
+    }
+
+  it('reports further matches at the maximum limit on the provider-safe shared path', async () => {
+    const records = await rememberShared(21)
+    const more = await recall()
+    expect(more.memories).toHaveLength(20)
+    expect(more.truncated).toBe(true)
+    // Exactly as many matches as requested is a complete list.
+    await luczorMemory.forgetRecord(records[0]!.id)
+    const complete = await recall()
+    expect(complete.memories).toHaveLength(20)
+    expect(complete.truncated).toBe(false)
+  })
+
+  it('asks the server for at most its maximum of 20 records', async () => {
+    mocks.account.mockResolvedValue({
+      principalId: 'account:v2:recall-test',
+      serverInstance: 'server-test',
+      serverOrigin: 'https://memory.example.test',
+      accountId: 7,
+      config: { baseUrl: 'https://memory.example.test', deviceKey: 'device-key-test', clientId: 'desktop-1' },
+    })
+    mocks.fetch.mockImplementation(
+      async () => new Response(JSON.stringify({ data: [] }), { headers: { 'Content-Type': 'application/json' } })
+    )
+    await luczorMemory.recall({ projectId: PROJECT, query: 'Port', limit: 21 })
+    const request = mocks.fetch.mock.calls.find(([url]) => String(url).includes('/memory/recall'))
+    expect(request).toBeDefined()
+    expect(JSON.parse(String((request![1] as RequestInit).body))).toMatchObject({ limit: 20 })
+  })
+})

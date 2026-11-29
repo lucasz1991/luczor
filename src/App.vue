@@ -195,6 +195,7 @@ import ReadAloudText from '@/components/ai/ReadAloudText.vue'
 import { loadLocalSpeechConsent } from '@/services/voice/speechConsent'
 import { createVoiceInputSession, idleVoiceInput } from '@/services/voice/voiceInputSession'
 import { luczorMemory, getMemoryPrefs } from '@/services/memory/luczorMemory'
+import { commitPendingMemoryActions } from '@/services/memory/memoryUndo'
 import { buildMemoryContextQuery, captureAutomaticChatMemory } from '@/services/memory/chatContext'
 import { buildLocalPromptContextDetails, inferTaskType, type PromptContextDetails } from '@/services/contextController'
 import { LuczorApi, getApiConfigSnapshot } from '@/services/api/luczorApi'
@@ -2482,6 +2483,28 @@ watch(
   },
   { immediate: true }
 )
+/**
+ * Context snapshots belong to the account they were assembled for. After a switch their memory
+ * text (forgotten or not) and their memory actions, which would act in the new account, are gone.
+ */
+const resetContextSnapshots = () => {
+  contextPreviewGeneration++
+  clearTimeout(contextPreviewTimer)
+  lastRunContext.value = null
+  contextPreview.value = null
+  contextPreviewBusy.value = false
+  contextPreviewError.value = ''
+}
+const refreshContextAfterIdentity = () => {
+  clearTimeout(contextPreviewTimer)
+  if (showContext.value) contextPreviewTimer = setTimeout(() => void refreshContextPreview(), 600)
+}
+window.addEventListener('luczor:api-identity-changing', resetContextSnapshots)
+window.addEventListener('luczor:api-identity-changed', refreshContextAfterIdentity)
+onBeforeUnmount(() => {
+  window.removeEventListener('luczor:api-identity-changing', resetContextSnapshots)
+  window.removeEventListener('luczor:api-identity-changed', refreshContextAfterIdentity)
+})
 
 function goalRunInstruction(goal: Readonly<GoalRunState>): string {
   return [
@@ -2702,7 +2725,13 @@ async function send(
             phase: 'submitted',
           },
           { assertCurrent: () => executionGate.assert(execution) }
-        ).catch(() => undefined)
+        )
+          // A stopped turn skips the exchange capture and its refresh; a suggestion stored now must
+          // still reach the review list and its count.
+          .then(stored => {
+            if (stored) void refreshMemoryCandidates()
+          })
+          .catch(() => undefined)
       // Older controls must not restart a superseded user request.
       const obsolete = new Set(mutations.getConversationMessages(pid, conversationId).map(item => item.id))
       for (const [id, reference] of Object.entries(continuations.value))
@@ -3422,6 +3451,8 @@ async function executeChatTurn(
         turnExecution,
         canPersistData((continuation ?? workingContext)?.dataPolicy ?? (ephemeralDataUsed ? 'local_only' : 'syncable'))
       )
+    // Without the exchange capture, suggestions stored during the turn still reach the review list.
+    else void refreshMemoryCandidates()
     if (goalInput) {
       if (interrupted)
         return {
@@ -3702,6 +3733,8 @@ const miniChat = useMiniChatHost({
           title: `${call.name} ausführen?`,
           description: `Projektchat · ${activeProject.value?.name ?? ''}`,
           detail: previewToolArguments(call.args, 6000),
+          // The same data notice as the main card: who receives the result, or that it is stored.
+          notice: approvalDataNotice(call),
         }
       : null
   },
@@ -3906,6 +3939,9 @@ const gracefulQuit = createGracefulQuit({
   drain: async () => {
     if (!(await globalQuitDrain)) throw new Error('agent_shutdown_incomplete')
   },
+  // A memory erasure (or another deferred memory change) waiting for its undo window is carried
+  // out now: the user confirmed it, and quitting must not drop it silently.
+  settle: commitPendingMemoryActions,
   save: async () => {
     // Normal app exit drains workers, while the user's goal intent survives.
     // The explicit global stop keeps its separate persistent pause behavior.

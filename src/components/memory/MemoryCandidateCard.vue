@@ -13,24 +13,52 @@ const props = withDefaults(
   }>(),
   { standalone: false, busy: false, error: '', selected: false }
 )
-const emit = defineEmits<{ accept: [target: CandidateTarget, content?: string]; reject: []; toggle: [] }>()
+const emit = defineEmits<{
+  accept: [target: CandidateTarget, content?: string]
+  reject: []
+  toggle: []
+  /** An edit opened or closed; the inbox keeps a card with an open edit out of bulk actions. */
+  editing: [open: boolean]
+}>()
 const editing = ref(false)
 const draft = ref('')
 const editor = ref<HTMLTextAreaElement | null>(null)
 const editorId = useId()
+const textId = useId()
 const evidence = computed(() => candidateEvidence(props.candidate))
-const primaryTarget = computed<CandidateTarget>(() => (props.standalone ? 'user' : 'project'))
+// A suggestion for all projects stays there when accepted; it needs no second accept action.
+const primaryTarget = computed<CandidateTarget>(() =>
+  props.standalone || props.candidate.allProjects ? 'user' : 'project'
+)
 const canSubmit = computed(() => !editing.value || draft.value.trim().length > 0)
+// Every control names the suggestion it acts on (its text, or the open draft).
+const describedBy = computed(() => (editing.value ? editorId : textId))
+const acceptLabel = computed(() =>
+  props.standalone
+    ? 'Übernehmen (für alle Chats)'
+    : props.candidate.allProjects
+      ? 'Übernehmen (für alle Projekte)'
+      : 'Übernehmen'
+)
+const acceptTitle = computed(() =>
+  props.standalone
+    ? 'In allen Chats nutzen; bleibt auf diesem Gerät'
+    : props.candidate.allProjects
+      ? 'In allen Projekten nutzen; bleibt auf diesem Gerät'
+      : 'In allen Chats dieses Projekts nutzen; bleibt auf diesem Gerät'
+)
 
 function startEdit() {
   draft.value = props.candidate.content
   editing.value = true
+  emit('editing', true)
   void nextTick(() => editor.value?.focus())
 }
 
 function cancelEdit() {
   editing.value = false
   draft.value = ''
+  emit('editing', false)
 }
 
 function accept(target: CandidateTarget) {
@@ -44,15 +72,17 @@ function accept(target: CandidateTarget) {
     class="memory-candidate-card"
     :class="{ 'is-selected': selected, 'is-busy': busy }"
     :aria-busy="busy"
-    aria-label="Vorschlag"
+    :aria-label="candidate.allProjects ? 'Vorschlag für alle Projekte' : 'Vorschlag'"
+    :aria-describedby="describedBy"
   >
     <div class="memory-candidate-card__body">
       <input
         type="checkbox"
         class="memory-candidate-card__select"
         :checked="selected"
-        :disabled="busy"
+        :disabled="busy || editing"
         aria-label="Vorschlag markieren"
+        :aria-describedby="describedBy"
         @change="emit('toggle')"
       />
       <div class="memory-candidate-card__content">
@@ -69,13 +99,18 @@ function accept(target: CandidateTarget) {
             @keydown.esc.prevent="cancelEdit"
           />
         </template>
-        <p v-else class="memory-candidate-card__text">{{ candidate.content }}</p>
-        <p class="memory-candidate-card__evidence">{{ evidence }}</p>
+        <p v-else :id="textId" class="memory-candidate-card__text">{{ candidate.content }}</p>
+        <p class="memory-candidate-card__evidence">
+          <span v-if="candidate.allProjects" class="memory-candidate-card__scope">Alle Projekte</span>
+          {{ evidence }}
+        </p>
       </div>
     </div>
     <div class="memory-candidate-card__actions">
       <template v-if="editing">
-        <button type="button" class="ai-button" :disabled="busy" @click="cancelEdit">Abbrechen</button>
+        <button type="button" class="ai-button" :disabled="busy" :aria-describedby="describedBy" @click="cancelEdit">
+          Abbrechen
+        </button>
       </template>
       <template v-else>
         <button
@@ -83,18 +118,22 @@ function accept(target: CandidateTarget) {
           class="ai-button"
           :disabled="busy"
           title="Wird nicht mehr vorgeschlagen"
+          :aria-describedby="describedBy"
           @click="emit('reject')"
         >
           Verwerfen
         </button>
-        <button type="button" class="ai-button" :disabled="busy" @click="startEdit">Bearbeiten</button>
+        <button type="button" class="ai-button" :disabled="busy" :aria-describedby="describedBy" @click="startEdit">
+          Bearbeiten
+        </button>
       </template>
       <button
-        v-if="!standalone"
+        v-if="!standalone && !candidate.allProjects"
         type="button"
         class="ai-button"
         :disabled="busy || !canSubmit"
         title="In allen Projekten nutzen; bleibt auf diesem Gerät"
+        :aria-describedby="describedBy"
         @click="accept('user')"
       >
         Für alle Projekte
@@ -103,14 +142,11 @@ function accept(target: CandidateTarget) {
         type="button"
         class="ai-button ai-button--primary"
         :disabled="busy || !canSubmit"
-        :title="
-          standalone
-            ? 'In allen Chats nutzen; bleibt auf diesem Gerät'
-            : 'In allen Chats dieses Projekts nutzen; bleibt auf diesem Gerät'
-        "
+        :title="acceptTitle"
+        :aria-describedby="describedBy"
         @click="accept(primaryTarget)"
       >
-        {{ standalone ? 'Übernehmen (für alle Chats)' : 'Übernehmen' }}
+        {{ acceptLabel }}
       </button>
     </div>
     <p v-if="error" class="memory-candidate-card__error" role="alert">{{ error }}</p>
@@ -180,6 +216,14 @@ function accept(target: CandidateTarget) {
   color: var(--text-faint, var(--ai-faint));
   font-family: var(--font-mono, monospace);
   font-size: var(--fs-label, 10.5px);
+}
+.memory-candidate-card__scope {
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--ai-accent);
+  border-radius: 999px;
+  color: var(--text-secondary, var(--ai-ink));
+  font-family: var(--ai-font, inherit);
 }
 .memory-candidate-card__actions {
   display: flex;

@@ -1,7 +1,12 @@
 use keyring::{Entry, Error as KeyringError};
 use serde::Deserialize;
-use std::sync::{Mutex, PoisonError};
-use tauri::Manager;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tauri::{AppHandle, Manager, Runtime};
+use tauri_plugin_store::{Store, StoreExt};
 use uuid::Uuid;
 
 use super::ensure_main_webview;
@@ -12,6 +17,20 @@ const MEMORY_KEYRING_ACCOUNT: &str = "luczor_memory_encryption_key_v1";
 const MAX_DEVICE_KEY_BYTES: usize = 4_096;
 /// Renderer contract: the credential store lost the seed of existing data.
 const MEMORY_KEY_MISSING: &str = "memory_key_missing";
+/// Renderer contract: the key-loss fresh start found the memory key in place.
+const MEMORY_KEY_PRESENT: &str = "memory_key_present";
+
+/// Plugin-store entries encrypted with keys derived from the memory seed: the
+/// account bindings of `accountPrincipal.ts` and the pending task creations of
+/// `taskCreateRecoveryLedger.ts`. A new seed can never decrypt them, and an
+/// entry its owner cannot decrypt blocks it for good (every account check
+/// would fail). The key-loss fresh start therefore keeps a copy of each and
+/// clears it: the account is then verified online again, the ledger starts
+/// empty. Plain values hold nothing the lost seed protected and stay.
+const SEED_DERIVED_STORE_ENTRIES: [(&str, &str); 2] = [
+    ("luczor.account-principal.json", "bindings_v1_encrypted"),
+    ("luczor.pending-task-create.json", "entries"),
+];
 
 /// Concurrent first calls must agree on one seed instead of each creating one.
 static MEMORY_KEY_LOCK: Mutex<()> = Mutex::new(());
@@ -107,6 +126,123 @@ pub async fn memory_key_get_or_create(
     .map_err(|error| format!("OS credential task failed: {error}"))?
 }
 
+/// Start over after the OS credential store lost the memory key, once the user
+/// confirmed it. Runs under the key lock, so no seed can be created halfway:
+/// it refuses with `memory_key_present` while the key exists, renames the
+/// memory file and its backup aside (never deleting them) and keeps a copy of
+/// each seed-derived plugin-store entry before clearing it. The next
+/// `memory_key_get_or_create` then creates a new seed. Returns the names of
+/// the files kept in the app data folder.
+#[tauri::command]
+pub async fn memory_key_start_over(
+    window: crate::commands::CallerWebview,
+) -> Result<Vec<String>, String> {
+    ensure_main_webview(&window)?;
+    let app_identifier = active_app_identifier(&window);
+    let app = window.app_handle().clone();
+    let memory_files = MemoryStateFiles::resolve(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = MEMORY_KEY_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match memory_entry(&app_identifier)?.get_password() {
+            Ok(_) => return Err(MEMORY_KEY_PRESENT.into()),
+            Err(KeyringError::NoEntry) => {}
+            Err(error) => return Err(map_keyring_error(error)),
+        }
+        let now_seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let mut preserved = memory_store::set_aside_after_key_loss(&memory_files, now_seconds)?;
+        for (file, key) in SEED_DERIVED_STORE_ENTRIES {
+            // Best effort once the memory is set aside: an entry left in place
+            // keeps its owner as blocked as the missing key already does.
+            let kept = plugin_store(&app, memory_files.directory(), file).and_then(|store| {
+                store.map_or(Ok(None), |store| {
+                    set_aside_store_entry(&*store, memory_files.directory(), file, key, now_seconds)
+                })
+            });
+            match kept {
+                Ok(Some(name)) => preserved.push(name),
+                Ok(None) => {}
+                Err(_) => eprintln!(
+                    "[luczor] Ein mit dem verlorenen Schlüssel verschlüsselter Eintrag konnte nicht beiseitegelegt werden."
+                ),
+            }
+        }
+        Ok(preserved)
+    })
+    .await
+    .map_err(|error| format!("OS credential task failed: {error}"))?
+}
+
+/// The loaded plugin store of `file`, or the file loaded into the plugin's
+/// cache, so a clear also reaches what the plugin writes back on exit.
+fn plugin_store<R: Runtime>(
+    app: &AppHandle<R>,
+    directory: &Path,
+    file: &str,
+) -> Result<Option<Arc<Store<R>>>, String> {
+    if let Some(store) = app.get_store(file) {
+        return Ok(Some(store));
+    }
+    if !directory.join(file).is_file() {
+        return Ok(None);
+    }
+    app.store(file)
+        .map(Some)
+        .map_err(|_| "memory_key_store_unavailable".to_string())
+}
+
+/// The part of a plugin store the key-loss fresh start needs.
+trait SeedDerivedEntries {
+    /// The entry when it holds an encrypted envelope (a non-empty string).
+    fn encrypted_entry(&self, key: &str) -> Option<String>;
+    fn clear_entry(&self, key: &str) -> Result<(), String>;
+}
+
+impl<R: Runtime> SeedDerivedEntries for Store<R> {
+    fn encrypted_entry(&self, key: &str) -> Option<String> {
+        match self.get(key) {
+            Some(serde_json::Value::String(value)) if !value.is_empty() => Some(value),
+            _ => None,
+        }
+    }
+
+    fn clear_entry(&self, key: &str) -> Result<(), String> {
+        self.delete(key);
+        self.save()
+            .map_err(|_| "memory_key_store_save_failed".to_string())
+    }
+}
+
+/// Keep a copy of one encrypted entry next to its store file, as a store file
+/// of its own that holds just this entry, then clear the entry.
+fn set_aside_store_entry(
+    store: &impl SeedDerivedEntries,
+    directory: &Path,
+    file: &str,
+    key: &str,
+    now_seconds: u64,
+) -> Result<Option<String>, String> {
+    let Some(value) = store.encrypted_entry(key) else {
+        return Ok(None);
+    };
+    let mut copy = serde_json::Map::new();
+    copy.insert(key.to_string(), serde_json::Value::String(value));
+    let bytes = serde_json::to_vec_pretty(&copy)
+        .map_err(|_| "memory_key_store_copy_failed".to_string())?;
+    let name = memory_store::write_aside_copy(
+        directory,
+        file,
+        memory_store::KEY_LOST_LABEL,
+        now_seconds,
+        &bytes,
+    )?;
+    store.clear_entry(key)?;
+    Ok(Some(name))
+}
+
 /// What a missing memory-key entry may lead to.
 #[derive(Debug, Eq, PartialEq)]
 enum MissingMemoryKey {
@@ -195,12 +331,13 @@ fn map_keyring_error(error: KeyringError) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        keyring_target, missing_memory_key_action, validate_device_key, validate_memory_key,
-        MissingMemoryKey, KEYRING_ACCOUNT, MAX_DEVICE_KEY_BYTES, MEMORY_KEYRING_ACCOUNT,
-        MEMORY_KEY_MISSING,
+        keyring_target, missing_memory_key_action, set_aside_store_entry, validate_device_key,
+        validate_memory_key, MissingMemoryKey, SeedDerivedEntries, KEYRING_ACCOUNT,
+        MAX_DEVICE_KEY_BYTES, MEMORY_KEYRING_ACCOUNT, MEMORY_KEY_MISSING, MEMORY_KEY_PRESENT,
+        SEED_DERIVED_STORE_ENTRIES,
     };
     use crate::commands::memory_store::{MemoryStateFiles, MEMORY_STATE_FILE};
-    use std::{fs, path::PathBuf};
+    use std::{cell::RefCell, collections::HashMap, fs, path::PathBuf};
 
     const PRODUCTION_IDENTIFIER: &str = "de.luczor.desktop";
     const LOCAL_TEST_IDENTIFIER: &str = "de.luczor.desktop.local-test";
@@ -277,6 +414,131 @@ mod tests {
     #[test]
     fn missing_memory_key_error_is_a_stable_renderer_contract() {
         assert_eq!(MEMORY_KEY_MISSING, "memory_key_missing");
+        assert_eq!(MEMORY_KEY_PRESENT, "memory_key_present");
+    }
+
+    /// Plugin-store stand-in: entries plus a switch that makes saving fail.
+    #[derive(Default)]
+    struct FakeStore {
+        entries: RefCell<HashMap<String, serde_json::Value>>,
+        save_fails: bool,
+    }
+
+    impl SeedDerivedEntries for FakeStore {
+        fn encrypted_entry(&self, key: &str) -> Option<String> {
+            match self.entries.borrow().get(key) {
+                Some(serde_json::Value::String(value)) if !value.is_empty() => Some(value.clone()),
+                _ => None,
+            }
+        }
+
+        fn clear_entry(&self, key: &str) -> Result<(), String> {
+            if self.save_fails {
+                return Err("save failed".into());
+            }
+            self.entries.borrow_mut().remove(key);
+            Ok(())
+        }
+    }
+
+    const NOW_SECONDS: u64 = 1_764_400_000;
+
+    #[test]
+    fn a_seed_derived_entry_is_copied_aside_before_it_is_cleared() {
+        let directory = MemoryDirectory::new();
+        let store = FakeStore::default();
+        let envelope = r#"{"version":1,"algorithm":"AES-256-GCM","iv":"aa","ciphertext":"bb"}"#;
+        store
+            .entries
+            .borrow_mut()
+            .insert("bindings_v1_encrypted".into(), envelope.into());
+        store
+            .entries
+            .borrow_mut()
+            .insert("other".into(), serde_json::json!(true));
+        let name = set_aside_store_entry(
+            &store,
+            &directory.0,
+            "luczor.account-principal.json",
+            "bindings_v1_encrypted",
+            NOW_SECONDS,
+        )
+        .expect("set aside");
+        let expected = format!("luczor.account-principal.json.key-lost-{NOW_SECONDS}");
+        assert_eq!(name.as_deref(), Some(expected.as_str()));
+        // The copy is a store file of its own that holds exactly the old entry.
+        let copy: serde_json::Value = serde_json::from_slice(
+            &fs::read(directory.0.join(&expected)).expect("read copy"),
+        )
+        .expect("copy is JSON");
+        assert_eq!(copy, serde_json::json!({ "bindings_v1_encrypted": envelope }));
+        assert!(!store.entries.borrow().contains_key("bindings_v1_encrypted"));
+        assert!(store.entries.borrow().contains_key("other"));
+    }
+
+    #[test]
+    fn plain_or_missing_entries_are_left_alone() {
+        let directory = MemoryDirectory::new();
+        let store = FakeStore::default();
+        // The ledger's legacy plaintext array is readable without any seed.
+        store
+            .entries
+            .borrow_mut()
+            .insert("entries".into(), serde_json::json!([{ "projectId": "p1" }]));
+        for key in ["entries", "absent"] {
+            assert_eq!(
+                set_aside_store_entry(
+                    &store,
+                    &directory.0,
+                    "luczor.pending-task-create.json",
+                    key,
+                    NOW_SECONDS
+                ),
+                Ok(None)
+            );
+        }
+        assert!(store.entries.borrow().contains_key("entries"));
+        assert_eq!(fs::read_dir(&directory.0).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn a_failed_clear_keeps_the_entry_and_its_copy() {
+        let directory = MemoryDirectory::new();
+        let store = FakeStore {
+            save_fails: true,
+            ..FakeStore::default()
+        };
+        store
+            .entries
+            .borrow_mut()
+            .insert("entries".into(), "envelope".into());
+        assert!(set_aside_store_entry(
+            &store,
+            &directory.0,
+            "luczor.pending-task-create.json",
+            "entries",
+            NOW_SECONDS
+        )
+        .is_err());
+        assert!(store.entries.borrow().contains_key("entries"));
+        assert!(directory
+            .0
+            .join(format!("luczor.pending-task-create.json.key-lost-{NOW_SECONDS}"))
+            .is_file());
+    }
+
+    #[test]
+    fn seed_derived_entries_match_their_owners() {
+        // The renderer modules own these files; a renamed file or key must fail here.
+        let account = include_str!("../../../src/services/accountPrincipal.ts");
+        let ledger = include_str!("../../../src/services/agents/taskCreateRecoveryLedger.ts");
+        let [(account_file, account_key), (ledger_file, ledger_key)] = SEED_DERIVED_STORE_ENTRIES;
+        assert!(account.contains(&format!("BINDING_STORE_FILE = '{account_file}'")));
+        assert!(account.contains(&format!("BINDING_STATE_KEY = '{account_key}'")));
+        assert!(account.contains("invoke<string>('memory_key_get_or_create')"));
+        assert!(ledger.contains(&format!("STORE_FILE = '{ledger_file}'")));
+        assert!(ledger.contains(&format!("STORE_KEY = '{ledger_key}'")));
+        assert!(ledger.contains("invoke<string>('memory_key_get_or_create')"));
     }
 
     #[test]

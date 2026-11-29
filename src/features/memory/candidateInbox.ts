@@ -10,8 +10,9 @@ import { memoryActionError } from '@/services/memory/memoryUndo'
 
 /**
  * Review inbox of one project's memory suggestions: the true number of open suggestions, filter by
- * author, paging, per-card and bulk accept/dismiss. The view holds copies of the fields it shows,
- * never the store's own records.
+ * author, paging, per-card and bulk accept/dismiss. The account's suggestions for all projects are
+ * listed in every project's inbox and stay for all projects when accepted. The view holds copies of
+ * the fields it shows, never the store's own records.
  */
 export const CANDIDATE_PAGE_SIZE = 20
 /** Bulk actions on more than this many suggestions ask first. */
@@ -29,10 +30,15 @@ export type CandidateView = {
   id: string
   content: string
   fromUser: boolean
+  /** A suggestion for all projects (user scope); accepting it keeps it there. */
+  allProjects: boolean
   /** How often the same text was captured, at least 1. */
   observationCount: number
   updatedAt: number
 }
+
+type CandidateTotals = { user: number; assistant: number; allProjects: number }
+const NO_TOTALS: Readonly<CandidateTotals> = { user: 0, assistant: 0, allProjects: 0 }
 
 export type CandidateInboxService = Pick<
   LuczorMemoryService,
@@ -55,6 +61,7 @@ export function candidateView(record: MemoryRecord): CandidateView {
     id: record.id,
     content: record.content,
     fromUser: record.source === 'user',
+    allProjects: record.scope === 'user',
     observationCount: Number.isFinite(count) && count > 1 ? Math.floor(count) : 1,
     updatedAt: record.updatedAt,
   }
@@ -90,8 +97,11 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
   const records = ref<CandidateView[]>([])
   /** Suggestions matching the filter, for paging. */
   const total = ref(0)
-  /** All open suggestions of the project by author, independent of the filter. */
-  const totals = ref({ user: 0, assistant: 0 })
+  /**
+   * All open suggestions by author (the project's and those for all projects), independent of the
+   * filter; `allProjects` counts those for all projects among them.
+   */
+  const totals = ref<CandidateTotals>({ ...NO_TOTALS })
   const filter = ref<CandidateFilter>('all')
   const loading = ref(false)
   const loadingMore = ref(false)
@@ -102,6 +112,8 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
   const busy = reactive(new Set<string>())
   const errors = reactive(new Map<string, string>())
   const selected = reactive(new Set<string>())
+  /** Cards with an open edit: bulk actions leave them out, so the edit is never lost or bypassed. */
+  const editing = reactive(new Set<string>())
   let epoch = 0
   let loadedProject = ''
 
@@ -109,7 +121,10 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
   const hasMore = computed(() => records.value.length < total.value)
   // Read at action time: in a standalone chat "Übernehmen" reaches all chats.
   const defaultTarget = (): CandidateTarget => (options.standalone() ? 'user' : 'project')
-  const allSelected = computed(() => records.value.length > 0 && records.value.every(record => selected.has(record.id)))
+  const selectable = computed(() => records.value.filter(record => !editing.has(record.id)))
+  const allSelected = computed(
+    () => selectable.value.length > 0 && selectable.value.every(record => selected.has(record.id))
+  )
   const source = () => (filter.value === 'all' ? undefined : filter.value)
 
   function clearList() {
@@ -117,6 +132,7 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     total.value = 0
     selected.clear()
     errors.clear()
+    editing.clear()
     notice.value = ''
     bulkError.value = ''
   }
@@ -125,11 +141,16 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     const ids = new Set(records.value.map(record => record.id))
     for (const id of [...selected]) if (!ids.has(id)) selected.delete(id)
     for (const id of [...errors.keys()]) if (!ids.has(id)) errors.delete(id)
+    for (const id of [...editing]) if (!ids.has(id)) editing.delete(id)
   }
 
   function apply(page: CandidatePage) {
     total.value = page.total
-    totals.value = { user: page.totals.user, assistant: page.totals.assistant }
+    totals.value = {
+      user: page.totals.user,
+      assistant: page.totals.assistant,
+      allProjects: page.totals.allProjects ?? 0,
+    }
   }
 
   /** Reloads the list, keeping as many entries as were loaded; a project switch starts over. */
@@ -138,7 +159,7 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     const projectId = options.projectId().trim()
     if (projectId !== loadedProject) {
       clearList()
-      totals.value = { user: 0, assistant: 0 }
+      totals.value = { ...NO_TOTALS }
       loadedProject = projectId
     }
     if (!projectId) {
@@ -207,14 +228,17 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     for (const id of gone) {
       selected.delete(id)
       errors.delete(id)
+      editing.delete(id)
     }
     if (!removed.length) return
     records.value = records.value.filter(record => !gone.has(record.id))
     const fromUser = removed.filter(record => record.fromUser).length
+    const allProjects = removed.filter(record => record.allProjects).length
     total.value = Math.max(0, total.value - removed.length)
     totals.value = {
       user: Math.max(0, totals.value.user - fromUser),
       assistant: Math.max(0, totals.value.assistant - (removed.length - fromUser)),
+      allProjects: Math.max(0, totals.value.allProjects - allProjects),
     }
   }
 
@@ -251,12 +275,21 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     return single(id, () => service.rejectCandidate(id))
   }
 
-  async function confirmBulk(kind: 'accept' | 'reject', count: number, target: CandidateTarget) {
+  /** Where accepted suggestions apply; those for all projects stay for all projects. */
+  function acceptReach(ids: readonly string[], target: CandidateTarget): string {
+    const wanted = new Set(ids)
+    const forAllProjects = records.value.filter(record => wanted.has(record.id) && record.allProjects).length
+    if (target === 'user' || forAllProjects === wanted.size) return 'in allen Projekten und Chats'
+    if (!forAllProjects) return 'in allen Chats dieses Projekts'
+    return `in allen Chats dieses Projekts (${forAllProjects} davon als Vorschläge für alle Projekte in allen Projekten)`
+  }
+
+  async function confirmBulk(kind: 'accept' | 'reject', ids: readonly string[], target: CandidateTarget) {
+    const count = ids.length
     if (count <= CANDIDATE_BULK_CONFIRM_ABOVE) return true
-    const reach = target === 'user' ? 'in allen Projekten und Chats' : 'in allen Chats dieses Projekts'
     const decision = await confirm(
       kind === 'accept'
-        ? `${count} markierte Vorschläge übernehmen?\n\nSie bleiben auf diesem Gerät und können ${reach} genutzt werden.`
+        ? `${count} markierte Vorschläge übernehmen?\n\nSie bleiben auf diesem Gerät und können ${acceptReach(ids, target)} genutzt werden.`
         : `${count} markierte Vorschläge verwerfen?\n\nSie werden gelöscht und nicht wieder vorgeschlagen.`
     )
     if (decision.error) bulkError.value = decision.error
@@ -265,13 +298,16 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
 
   async function bulk(kind: 'accept' | 'reject', target: CandidateTarget) {
     if (bulkBusy.value) return
-    const ids = records.value.filter(record => selected.has(record.id) && !busy.has(record.id)).map(record => record.id)
+    // A card with an open edit is never part of a bulk action: its draft would be lost unseen.
+    const ids = records.value
+      .filter(record => selected.has(record.id) && !busy.has(record.id) && !editing.has(record.id))
+      .map(record => record.id)
     if (!ids.length) return
     bulkError.value = ''
     notice.value = ''
     // Busy already while the confirmation is open, so a second click cannot start a second run.
     bulkBusy.value = true
-    if (!(await confirmBulk(kind, ids.length, target))) {
+    if (!(await confirmBulk(kind, ids, target))) {
       bulkBusy.value = false
       return
     }
@@ -308,12 +344,22 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
 
   function toggle(id: string) {
     if (selected.has(id)) selected.delete(id)
-    else selected.add(id)
+    else if (!editing.has(id)) selected.add(id)
   }
 
   function toggleAll() {
     if (allSelected.value) selected.clear()
-    else for (const record of records.value) selected.add(record.id)
+    else for (const record of selectable.value) selected.add(record.id)
+  }
+
+  /** A card reports its open edit; it leaves the selection until the edit is saved or cancelled. */
+  function setEditing(id: string, open: boolean) {
+    if (!open) {
+      editing.delete(id)
+      return
+    }
+    editing.add(id)
+    selected.delete(id)
   }
 
   // User actions elsewhere (knowledge space, context view) and idle care change the list. Chat
@@ -332,7 +378,7 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     loading.value = false
     loadedProject = ''
     clearList()
-    totals.value = { user: 0, assistant: 0 }
+    totals.value = { ...NO_TOTALS }
   }
   const identityChanged = () => void refresh()
   if (typeof window !== 'undefined') {
@@ -363,6 +409,7 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     busy,
     errors,
     selected,
+    editing,
     openCount,
     hasMore,
     allSelected,
@@ -375,6 +422,7 @@ export function createMemoryCandidateInbox(options: CandidateInboxOptions) {
     rejectSelected,
     toggle,
     toggleAll,
+    setEditing,
   })
 }
 

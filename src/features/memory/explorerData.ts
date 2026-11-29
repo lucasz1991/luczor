@@ -20,9 +20,13 @@ export const memoryExplorerData = {
       .slice(-80),
   // The user's own lifecycle actions. Restore and demote may continue under a new id (a record whose
   // server copy was erased becomes device-local), so callers keep the id of the returned record.
-  forget: (id: string): Promise<void> => luczorMemory.forgetRecord(id),
+  // `forget` resolving `false` means nothing was erased (the record was already gone).
+  forget: (id: string): Promise<boolean | void> => luczorMemory.forgetRecord(id),
   retire: (id: string): Promise<MemoryRecordRef> => luczorMemory.retireRecord(id),
   restore: (id: string): Promise<MemoryRecordRef> => luczorMemory.restoreRecord(id),
+  /** `restore` that also names the versions of the correction chain that stepped back for it. */
+  restoreDetailed: (id: string): Promise<{ record: MemoryRecordRef; superseded: string[] }> =>
+    luczorMemory.restoreRecordDetailed(id),
   demote: (id: string): Promise<MemoryRecordRef> => luczorMemory.demoteRecord(id),
   correct: (id: string, content: string): Promise<MemoryRecordRef> => luczorMemory.correctRecord(id, content),
   accept: (id: string): Promise<MemoryRecordRef | null> => luczorMemory.acceptCandidate(id),

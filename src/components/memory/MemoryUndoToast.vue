@@ -3,9 +3,12 @@ import { onBeforeUnmount, onMounted } from 'vue'
 import AiIcon from '@/components/ai/AiIcon.vue'
 import {
   closeMemoryUndo,
+  holdMemoryUndo,
   listenForMemoryUndoEvents,
   memoryUndoState,
+  releaseMemoryUndo,
   undoMemoryAction,
+  type MemoryUndoEntry,
 } from '@/services/memory/memoryUndo'
 
 /** Mounted once by the app shell, so a deferred erasure outlives the view it was started from. */
@@ -14,10 +17,30 @@ onMounted(() => {
   stopListening = listenForMemoryUndoEvents()
 })
 onBeforeUnmount(() => stopListening?.())
+
+const BUSY_LABELS = new Map<MemoryUndoEntry['kind'], string>([
+  ['undo', 'Wird rückgängig gemacht …'],
+  ['forget', 'Wird vergessen …'],
+  ['defer', 'Wird geändert …'],
+])
+
+/** Moving between the message's own buttons keeps the countdown held. */
+function focusLeft(id: number, event: FocusEvent) {
+  // Focus events target elements: the message itself and whatever receives focus next.
+  const item = event.currentTarget as Node | null
+  const next = event.relatedTarget as Node | null
+  if (item && next && item.contains(next)) return
+  releaseMemoryUndo(id, 'focus')
+}
 </script>
 
 <template>
-  <div class="memory-undo" aria-label="Erinnerungen: Rückgängig">
+  <div
+    class="memory-undo"
+    :role="memoryUndoState.items.length ? 'region' : undefined"
+    :aria-label="memoryUndoState.items.length ? 'Erinnerungen: Rückgängig' : undefined"
+  >
+    <!-- Hovering or focusing a message holds its countdown, so "Rückgängig" can be read and reached. -->
     <TransitionGroup name="memory-undo" tag="div" class="memory-undo__stack">
       <div
         v-for="item in memoryUndoState.items"
@@ -26,6 +49,10 @@ onBeforeUnmount(() => stopListening?.())
         :data-kind="item.kind"
         role="status"
         aria-live="polite"
+        @mouseenter="holdMemoryUndo(item.id, 'hover')"
+        @mouseleave="releaseMemoryUndo(item.id, 'hover')"
+        @focusin="holdMemoryUndo(item.id, 'focus')"
+        @focusout="focusLeft(item.id, $event)"
       >
         <p class="memory-undo__message">{{ item.message }}</p>
         <button
@@ -35,7 +62,7 @@ onBeforeUnmount(() => stopListening?.())
           :aria-busy="item.busy"
           @click="undoMemoryAction(item.id)"
         >
-          {{ item.busy ? (item.kind === 'forget' ? 'Wird vergessen …' : 'Wird rückgängig gemacht …') : 'Rückgängig' }}
+          {{ item.busy ? BUSY_LABELS.get(item.kind) : 'Rückgängig' }}
         </button>
         <button
           v-if="item.kind === 'undo'"
@@ -48,7 +75,12 @@ onBeforeUnmount(() => stopListening?.())
           <AiIcon name="close" :size="11" />
         </button>
         <p v-if="item.error" class="memory-undo__error" role="alert">{{ item.error }}</p>
-        <span v-else-if="!item.busy" class="memory-undo__bar" :style="{ animationDuration: `${item.duration}ms` }" />
+        <span
+          v-else-if="!item.busy"
+          class="memory-undo__bar"
+          :class="{ 'is-paused': item.paused }"
+          :style="{ animationDuration: `${item.duration}ms` }"
+        />
       </div>
     </TransitionGroup>
   </div>
@@ -145,7 +177,11 @@ onBeforeUnmount(() => stopListening?.())
   transform-origin: left;
   animation: memory-undo-shrink linear forwards;
 }
-.memory-undo__item[data-kind='forget'] .memory-undo__bar {
+.memory-undo__bar.is-paused {
+  animation-play-state: paused;
+}
+.memory-undo__item[data-kind='forget'] .memory-undo__bar,
+.memory-undo__item[data-kind='defer'] .memory-undo__bar {
   background: var(--ai-orange, #e6a23c);
 }
 @keyframes memory-undo-shrink {

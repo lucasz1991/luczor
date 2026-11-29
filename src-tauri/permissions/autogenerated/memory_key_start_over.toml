@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memory-key-start-over"
+description = "Enables the memory_key_start_over command without any pre-configured scope."
+commands.allow = ["memory_key_start_over"]
+
+[[permission]]
+identifier = "deny-memory-key-start-over"
+description = "Denies the memory_key_start_over command without any pre-configured scope."
+commands.deny = ["memory_key_start_over"]

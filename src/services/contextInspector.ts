@@ -78,7 +78,6 @@ export function taskTypeLabel(taskType: string): string {
 }
 
 const CONFIRMED_WRITE_INTENTS = new Set(['explicit', 'confirmed'])
-const CANDIDATE_WRITE_INTENTS = new Set(['automatic', 'inferred'])
 
 /** Id of the stored memory behind a fragment (recalled memory or unconfirmed chat hint). */
 export function memoryFragmentRecordId(fragment: PromptFragment): string | undefined {
@@ -87,13 +86,19 @@ export function memoryFragmentRecordId(fragment: PromptFragment): string | undef
   return fragment.source === 'memory' || fragment.id.startsWith('session-memory-candidate:') ? recordId : undefined
 }
 
-/** A suggestion the user has not confirmed yet; recall marks it by its write intent. */
+/**
+ * A suggestion the user has not confirmed yet, so "Übernehmen" can work. Unconfirmed hints from
+ * the project's other chats always are. For a recalled memory the record's status decides where its
+ * producer passes one along; otherwise its write intent: recall serves active records plus the
+ * user's own stated candidates, which are always automatic captures. An 'inferred' memory (an idle
+ * consolidation, a pulled server memory) reaches the context only as an active record.
+ */
 export function isCandidateMemoryFragment(fragment: PromptFragment): boolean {
-  return (
-    !!memoryFragmentRecordId(fragment) &&
-    (fragment.id.startsWith('session-memory-candidate:') ||
-      CANDIDATE_WRITE_INTENTS.has(fragment.provenance?.writeIntent ?? ''))
-  )
+  if (!memoryFragmentRecordId(fragment)) return false
+  if (fragment.id.startsWith('session-memory-candidate:')) return true
+  const status = (fragment.provenance as { status?: unknown } | undefined)?.status
+  if (typeof status === 'string') return status === 'candidate'
+  return fragment.provenance?.writeIntent === 'automatic'
 }
 
 /**
