@@ -145,6 +145,20 @@
   /* Fallback names used by the dialog workspaces (agent hub, planning, workflows). */
   --surface: var(--bg-deep);
   --text: var(--text-primary);
+
+  /* Names some components use directly. They map to the theme tokens so that both
+   * dark and light mode apply; without them each component fell back to a fixed dark
+   * colour, which put dark text on a dark surface in light mode. */
+  --panel: var(--ai-surface);
+  --ai-panel: var(--ai-surface);
+  --ui-surface: var(--ai-surface);
+  --bg-secondary: var(--g-fill-2);
+  --lz-input-bg: var(--g-fill-1);
+  --lz-border: var(--g-edge-2);
+  --on-accent: var(--text-on-accent);
+  --ok: var(--success);
+  --bad: var(--danger);
+  --ai-info: var(--cy);
 }
 
 /* Light theme: milk glass on warm off-white. Accent tones are darkened by appearance.ts. */
@@ -169,16 +183,17 @@
   --text-primary: #1a1826;
   --text-secondary: #4a4856;
   --text-muted: #6f6e78;
-  --text-faint: #9a98a3;
+  --text-faint: #7c7a86;
   --text-label: #76747f;
   --text-on-accent: #ffffff;
 
   --success: #3f9a6b;
-  --success-soft: #5fb88a;
+  /* The soft tones are mostly used as text; on light surfaces they need more depth. */
+  --success-soft: #2f7d55;
   --warn: #c9682f;
-  --warn-soft: #d98a5a;
+  --warn-soft: #a4531f;
   --danger: #cf4f5a;
-  --danger-soft: #dc7680;
+  --danger-soft: #b24250;
   --success-wash: rgba(63, 154, 107, 0.13);
   --warn-wash: rgba(201, 104, 47, 0.13);
   --danger-wash: rgba(207, 79, 90, 0.13);

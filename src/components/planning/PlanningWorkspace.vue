@@ -1332,4 +1332,82 @@ function approvalJson(approval: (typeof agentExternalApprovals.value)[number]): 
     align-items: flex-start;
   }
 }
+/* Light theme: the palette above is dark-only (pale blue text, near-black panels). */
+:root[data-theme='light'] .planning-workspace__header {
+  background: var(--g-bg);
+  border-bottom-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .planning-workspace__section,
+:root[data-theme='light'] .planning-workspace__phases {
+  border-bottom-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .planning-workspace__phases {
+  background: var(--g-edge-2);
+}
+:root[data-theme='light'] .planning-workspace__phases li {
+  color: var(--text-muted);
+  background: var(--g-bg);
+}
+:root[data-theme='light'] .planning-workspace__phases li[data-state='active'] {
+  color: var(--text-primary);
+  background: var(--cy-12);
+}
+:root[data-theme='light'] .planning-workspace__phases li[data-state='done'] {
+  color: var(--success-soft);
+}
+:root[data-theme='light'] .planning-workspace__eyebrow,
+:root[data-theme='light'] .planning-workspace__section-heading span,
+:root[data-theme='light'] .planning-workspace__step header > span {
+  color: var(--cy);
+}
+:root[data-theme='light'] .planning-workspace__status {
+  color: var(--cy-deep);
+  border-color: var(--border);
+}
+:root[data-theme='light'] .planning-workspace__status[data-status='cancelled'],
+:root[data-theme='light'] .planning-workspace .planning-workspace__danger {
+  color: var(--danger-soft);
+  border-color: var(--danger-soft);
+}
+:root[data-theme='light'] .planning-workspace__actions span,
+:root[data-theme='light'] .planning-workspace__section > p,
+:root[data-theme='light'] .planning-workspace__step p,
+:root[data-theme='light'] .planning-workspace__transfer p,
+:root[data-theme='light'] .planning-workspace label,
+:root[data-theme='light'] .planning-workspace ul,
+:root[data-theme='light'] .planning-workspace summary,
+:root[data-theme='light'] .planning-workspace pre {
+  color: var(--text-secondary);
+}
+:root[data-theme='light'] .planning-workspace__summary {
+  color: var(--text-primary) !important;
+}
+:root[data-theme='light'] .planning-workspace select,
+:root[data-theme='light'] .planning-workspace__file {
+  color: var(--text-primary);
+  background: var(--ai-surface);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] .planning-workspace__egress article,
+:root[data-theme='light'] .planning-workspace__step {
+  background: var(--g-fill-1);
+  border-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .planning-workspace__questions {
+  background: var(--warn-wash);
+  border-color: var(--warn-soft);
+}
+:root[data-theme='light'] .planning-workspace__questions > div {
+  color: var(--warn-soft);
+}
+:root[data-theme='light'] .planning-workspace__alert {
+  color: var(--danger-soft) !important;
+  background: var(--danger-wash);
+  border-color: var(--danger-soft);
+}
+:root[data-theme='light'] .planning-workspace__notice {
+  color: var(--cy-deep);
+  background: var(--cy-08);
+  border-color: var(--border);
+}
 </style>

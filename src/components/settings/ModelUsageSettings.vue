@@ -399,4 +399,9 @@ async function refreshCatalog() {
   gap: 10px;
   margin-top: 20px;
 }
+/* Light theme: the cards above use a dark veil that turns grey on light surfaces. */
+:root[data-theme='light'] .model-usage-mode {
+  background: var(--g-fill-1);
+  border-color: var(--g-edge-2);
+}
 </style>

@@ -405,4 +405,38 @@ function formatTime(value?: number): string {
     grid-template-columns: 1fr;
   }
 }
+/* Light theme: the palette above is dark-only (pale text, near-black fields). */
+:root[data-theme='light'] .agent-teams,
+:root[data-theme='light'] .agent-teams__node {
+  border-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .agent-teams__node {
+  background: var(--g-fill-1);
+}
+:root[data-theme='light'] .agent-teams__muted {
+  color: var(--text-muted);
+}
+:root[data-theme='light'] .agent-teams textarea,
+:root[data-theme='light'] .agent-teams pre {
+  color: var(--text-primary);
+  background: var(--ai-surface);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] .agent-teams button {
+  color: var(--text-primary);
+  background: var(--g-fill-2);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] .agent-teams .agent-teams__primary {
+  color: var(--text-on-accent);
+  background: var(--cy);
+}
+:root[data-theme='light'] .agent-teams__error {
+  color: var(--danger-soft);
+  background: var(--danger-wash);
+}
+:root[data-theme='light'] .agent-teams__notice {
+  color: var(--success-soft);
+  background: var(--success-wash);
+}
 </style>

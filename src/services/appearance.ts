@@ -79,7 +79,8 @@ function applyAccent(name: AccentName, light: boolean) {
   const base = accent.base
   rootStyle.setProperty('--cy', rgbHex(base))
   rootStyle.setProperty('--cy-bright', light ? lightTone.bright : accent.bright)
-  rootStyle.setProperty('--cy-soft', accent.soft)
+  // `soft` is used as text colour as well; the pastel tone is unreadable on light surfaces.
+  rootStyle.setProperty('--cy-soft', light ? lightTone.bright : accent.soft)
   rootStyle.setProperty('--cy-deep', light ? lightTone.deep : accent.deep)
   rootStyle.setProperty('--cy-04', rgba(base, 0.04))
   rootStyle.setProperty('--cy-08', rgba(base, 0.08))

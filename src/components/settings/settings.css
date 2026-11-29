@@ -677,7 +677,7 @@ select.lz-input option {
 }
 
 .lz-tab__desc {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: 9.5px;
 }
 
@@ -1011,5 +1011,68 @@ select.lz-input option {
 
   .lz-foot {
     padding: 10px 14px;
+  }
+}
+
+/* Light theme. The redesign above was written with dark-only colours (white tints,
+ * a near-black navigation, a white heading); these rules give light mode the same
+ * structure with readable contrast. Dark mode is unaffected. */
+:root[data-theme='light'] .lz-x,
+:root[data-theme='light'] .lz-tab__icon,
+:root[data-theme='light'] .lz-btn--ghost {
+  background: var(--g-fill-1);
+  border-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .lz-x:hover,
+:root[data-theme='light'] .lz-tab:hover {
+  background: var(--g-fill-2);
+  border-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .lz-nav {
+  background: var(--g-fill-1);
+  border-right-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .lz-tab__desc,
+:root[data-theme='light'] .lz-nav__label {
+  color: var(--text-muted);
+}
+:root[data-theme='light'] .lz-tab.is-active {
+  background: linear-gradient(90deg, var(--cy-12), var(--g-fill-1));
+  box-shadow: none;
+}
+:root[data-theme='light'] .lz-tab.is-active .lz-tab__icon {
+  color: var(--cy);
+}
+:root[data-theme='light'] .lz-section__head h3 {
+  color: var(--text-primary);
+}
+:root[data-theme='light'] .lz-card,
+:root[data-theme='light'] .lz-result {
+  background: var(--g-bg);
+  border-color: var(--g-edge-2);
+  box-shadow: none;
+}
+:root[data-theme='light'] .lz-input {
+  color: var(--text-primary);
+  background: var(--ai-surface);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] .lz-switch {
+  background: var(--g-fill-3);
+  border-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .lz-notification-hero {
+  background: radial-gradient(circle at 96% 0%, var(--cy-16), transparent 38%), var(--g-fill-1);
+}
+:root[data-theme='light'] .lz-notification-row {
+  border-top-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .lz-foot {
+  background: var(--g-bg-2);
+  border-top-color: var(--g-edge-2);
+}
+@media (max-width: 760px) {
+  :root[data-theme='light'] .lz-nav {
+    border-bottom-color: var(--g-edge-2);
   }
 }

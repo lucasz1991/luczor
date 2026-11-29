@@ -780,4 +780,37 @@ async function openDesktop() {
     font-size: 20px;
   }
 }
+/* Light theme: the palette above is dark-only (pale text, near-black fields). */
+:root[data-theme='light'] .agent-hub__header,
+:root[data-theme='light'] .agent-hub__section,
+:root[data-theme='light'] .agent-hub__job {
+  border-color: var(--g-edge-2);
+}
+:root[data-theme='light'] .agent-hub__eyebrow,
+:root[data-theme='light'] .agent-hub__muted {
+  color: var(--text-muted);
+}
+:root[data-theme='light'] .agent-hub textarea,
+:root[data-theme='light'] .agent-hub pre {
+  color: var(--text-primary);
+  background: var(--ai-surface);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] .agent-hub button {
+  color: var(--text-primary);
+  background: var(--g-fill-2);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] .agent-hub .agent-hub__primary {
+  color: var(--text-on-accent);
+  background: var(--cy);
+}
+:root[data-theme='light'] .agent-hub__error {
+  color: var(--danger-soft);
+  background: var(--danger-wash);
+}
+:root[data-theme='light'] .agent-hub__notice {
+  color: var(--success-soft);
+  background: var(--success-wash);
+}
 </style>

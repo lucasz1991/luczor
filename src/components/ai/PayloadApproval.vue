@@ -110,4 +110,19 @@ button {
   color: white;
   cursor: pointer;
 }
+/* Light theme: the dialog above uses a dark-only palette. */
+:root[data-theme='light'] section {
+  color: var(--text-primary);
+  background: var(--ai-surface);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] pre {
+  background: var(--ai-inset);
+  border-color: var(--ai-line-strong);
+}
+:root[data-theme='light'] button {
+  color: var(--text-primary);
+  background: var(--g-fill-2);
+  border-color: var(--ai-line-strong);
+}
 </style>

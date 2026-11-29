@@ -779,13 +779,21 @@ html[data-theme] .ai-loading.is-active::after {
 /* Error / notice cards: red edge, faint tint, rounded. */
 html[data-theme] .ai-notice,
 html[data-theme] .wf-error,
-html[data-theme] .model-switch-alert,
 html[data-theme] .mini-error {
   padding: 10px 14px;
   border: 1px solid color-mix(in srgb, var(--ai-red) 25%, transparent);
   border-left: 3px solid var(--ai-red);
   border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--ai-red) 5%, transparent);
+}
+/* The floating model-switch alert sits above page content: it needs an opaque
+ * surface (a 5 % tint let the header show through) and no permanent error edge,
+ * because it also reports progress and success. */
+html[data-theme] .model-switch-alert {
+  border: 1px solid var(--g-edge-2);
+  border-radius: var(--r-sm, 12px);
+  background: var(--ai-surface);
+  box-shadow: var(--shadow-2, 0 10px 32px rgba(0, 0, 0, 0.35));
 }
 html[data-theme] .ai-notice {
   border-color: color-mix(in srgb, var(--ai-orange) 25%, transparent);
