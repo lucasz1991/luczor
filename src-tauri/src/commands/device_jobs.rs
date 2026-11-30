@@ -282,8 +282,8 @@ pub(super) fn parse_rfc3339_millis(raw: &str) -> Result<i128, String> {
     }
 
     let year = parse_digits(&date[0..4], "year")? as i64;
-    let month = parse_digits(&date[5..7], "month")? as u32;
-    let day = parse_digits(&date[8..10], "day")? as u32;
+    let month = parse_digits(&date[5..7], "month")?;
+    let day = parse_digits(&date[8..10], "day")?;
     let max_day = days_in_month(year, month).ok_or("Device job expiry has an invalid month.")?;
     if day == 0 || day > max_day {
         return Err("Device job expiry has an invalid day.".into());

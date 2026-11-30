@@ -196,7 +196,13 @@ mod tests {
             .contains(&serde_json::json!("store:allow-delete")));
         assert_eq!(
             config["app"]["security"]["capabilities"],
-            serde_json::json!(["default", "browser", "mini-chat", "system-status"])
+            serde_json::json!([
+                "default",
+                "browser",
+                "mini-chat",
+                "system-status",
+                "chat-playground"
+            ])
         );
 
         let status_capability: serde_json::Value =

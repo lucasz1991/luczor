@@ -32,10 +32,17 @@ static COUNTERS: Counters = Counters {
     failed: AtomicU64::new(0),
 };
 
+fn update_counter(counter: &AtomicU64, update: impl Fn(u64) -> u64) {
+    let mut value = counter.load(Ordering::Relaxed);
+    while let Err(current) =
+        counter.compare_exchange_weak(value, update(value), Ordering::Relaxed, Ordering::Relaxed)
+    {
+        value = current;
+    }
+}
+
 fn add(counter: &AtomicU64, amount: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-        Some(value.saturating_add(amount))
-    });
+    update_counter(counter, |value| value.saturating_add(amount));
 }
 
 impl Counters {
@@ -80,12 +87,7 @@ impl<'a> RequestCount<'a> {
 
 impl Drop for RequestCount<'_> {
     fn drop(&mut self) {
-        let _ = self
-            .counters
-            .active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_sub(1))
-            });
+        update_counter(&self.counters.active, |value| value.saturating_sub(1));
     }
 }
 

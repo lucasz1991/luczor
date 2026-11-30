@@ -2345,10 +2345,7 @@ fn contains_sensitive_assignment(line: &str) -> bool {
     let Some((left, value)) = assignment_parts(line) else {
         return false;
     };
-    if !left_contains_sensitive_key(left) || is_safe_assignment_value(value) {
-        return false;
-    }
-    true
+    left_contains_sensitive_key(left) && !is_safe_assignment_value(value)
 }
 
 fn assignment_parts(line: &str) -> Option<(&str, &str)> {

@@ -222,7 +222,7 @@ fn percent(value: f32) -> f32 {
 fn rank_processes(
     mut processes: Vec<ProcessMetrics>,
 ) -> (Vec<ProcessMetrics>, Vec<ProcessMetrics>) {
-    processes.sort_by(|left, right| right.ram_mb.cmp(&left.ram_mb));
+    processes.sort_by_key(|process| std::cmp::Reverse(process.ram_mb));
     let memory = processes.iter().take(8).cloned().collect();
     processes.sort_by(|left, right| {
         right

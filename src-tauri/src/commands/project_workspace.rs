@@ -1301,7 +1301,7 @@ fn list_directory(
         scan_truncated: false,
     };
     collect_directory_entries(&path, &relative, 1, &mut traversal, &mut entries)?;
-    entries.sort_by(|left, right| left.path.to_lowercase().cmp(&right.path.to_lowercase()));
+    entries.sort_by_cached_key(|entry| entry.path.to_lowercase());
     let truncated = entries.len() > max_entries || traversal.scan_truncated;
     entries.truncate(max_entries);
     Ok(FsListResult {

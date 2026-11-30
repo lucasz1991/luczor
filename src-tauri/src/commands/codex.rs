@@ -1841,22 +1841,29 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn sleeping_child() -> (Child, LifetimeGuard) {
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_process(&mut command);
+        let child = command.spawn().unwrap();
+        let guard = LifetimeGuard::attach(&child).unwrap();
+        (child, guard)
+    }
+
+    #[cfg(windows)]
     #[test]
     fn explicit_job_termination_stops_only_its_owned_fixture() {
-        fn fixture() -> (Child, LifetimeGuard) {
-            let mut command = Command::new("cmd.exe");
-            command
-                .args(["/D", "/S", "/C", "ping 127.0.0.1 -n 20 >NUL"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            configure_process(&mut command);
-            let child = command.spawn().unwrap();
-            let guard = LifetimeGuard::attach(&child).unwrap();
-            (child, guard)
-        }
-        let (mut owned, guard) = fixture();
-        let (mut other, other_guard) = fixture();
+        let (mut owned, guard) = sleeping_child();
+        let (mut other, other_guard) = sleeping_child();
         guard._job.terminate().unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         while owned.try_wait().unwrap().is_none() {
@@ -1871,17 +1878,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dropping_process_guard_terminates_the_owned_child() {
-        let mut command = Command::new("cmd.exe");
-        command
-            .args(["/D", "/S", "/C", "ping 127.0.0.1 -n 20 >NUL"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_process(&mut command);
-        let mut child = command.spawn().unwrap();
-        let guard = LifetimeGuard::attach(&child).unwrap();
+        let (mut child, guard) = sleeping_child();
         thread::sleep(Duration::from_millis(100));
-        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(child.try_wait().unwrap(), None);
         drop(guard);
         let started = Instant::now();
         while child.try_wait().unwrap().is_none() {
@@ -1889,7 +1888,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         // Windows kill-on-close can report exit code zero; observed process
-        // termination before the 20-second workload is the relevant evidence.
+        // termination before the 60-second workload is the relevant evidence.
         child.wait().unwrap();
     }
 }
