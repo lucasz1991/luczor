@@ -246,9 +246,28 @@ fn terminate_process_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
+#[cfg(all(test, windows))]
+pub(super) fn sleeping_command() -> Command {
+    let mut command = Command::new("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Start-Sleep -Seconds 60",
+    ]);
+    command
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn sleeping_command() -> Command {
+    let mut command = Command::new("sh");
+    command.args(["-c", "exec sleep 60"]);
+    command
+}
+
 #[cfg(test)]
 mod tests {
-    use super::run_bounded_command;
+    use super::{run_bounded_command, sleeping_command};
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -256,10 +275,16 @@ mod tests {
     #[test]
     fn successful_parent_exit_cannot_leave_descendants_holding_pipes() {
         let mut command = std::process::Command::new("cmd.exe");
-        command.args(["/D", "/S", "/C", "start /B ping 127.0.0.1 -n 20 >NUL"]);
+        command.args([
+            "/D",
+            "/S",
+            "/C",
+            "start /B powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 60",
+        ]);
         let started = std::time::Instant::now();
         let output = run_bounded_command(command, None, Duration::from_secs(5), 64).unwrap();
         assert!(!output.timed_out);
+        assert!(output.success, "{}", output.stderr);
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
@@ -286,7 +311,7 @@ mod tests {
 
     #[test]
     fn process_timeout_returns_promptly() {
-        let command = slow_command();
+        let command = sleeping_command();
         let started = Instant::now();
         let output = run_bounded_command(command, None, Duration::from_millis(150), 64)
             .expect("timed process must return");
@@ -318,7 +343,7 @@ mod tests {
             }
         };
         let result = super::run_bounded_command_scoped(
-            slow_command(),
+            sleeping_command(),
             None,
             Duration::from_secs(5),
             64,
@@ -348,20 +373,6 @@ mod tests {
             "-c",
             "i=0; while [ $i -lt 100 ]; do echo 1234567890; i=$((i+1)); done",
         ]);
-        command
-    }
-
-    #[cfg(windows)]
-    fn slow_command() -> Command {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/D", "/S", "/C", "ping 127.0.0.1 -n 6 >NUL"]);
-        command
-    }
-
-    #[cfg(unix)]
-    fn slow_command() -> Command {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 5"]);
         command
     }
 }

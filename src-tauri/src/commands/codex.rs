@@ -1842,14 +1842,8 @@ mod tests {
 
     #[cfg(windows)]
     fn sleeping_child() -> (Child, LifetimeGuard) {
-        let mut command = Command::new("powershell.exe");
+        let mut command = super::super::process::sleeping_command();
         command
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 60",
-            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

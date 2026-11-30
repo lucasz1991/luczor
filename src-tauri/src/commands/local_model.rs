@@ -5986,13 +5986,7 @@ mod tests {
     #[test]
     fn prepared_process_is_reused_for_first_and_following_requests_and_keeps_scope() {
         let fixture = RuntimePathFixture::new();
-        let mut command = Command::new("powershell.exe");
-        command.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Start-Sleep -Seconds 60",
-        ]);
+        let mut command = super::super::process::sleeping_command();
         super::configure_process(&mut command);
         let mut child = command.spawn().unwrap();
         let pid = child.id();
@@ -6728,11 +6722,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_job_guard_kills_the_runtime_tree_when_closed() {
-        let mut command = Command::new("cmd.exe");
-        command.args(["/D", "/S", "/C", "ping 127.0.0.1 -n 30 >NUL"]);
+        let mut command = super::super::process::sleeping_command();
         super::configure_process(&mut command);
         let mut child = command.spawn().unwrap();
         let guard = attach_process_lifetime_guard(&child).unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
         drop(guard);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
