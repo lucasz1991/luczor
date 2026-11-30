@@ -195,6 +195,7 @@ describe('desktop memory account isolation', () => {
     expect(harness.fetch).not.toHaveBeenCalled()
   })
 
+  // Migrating and encrypting 5,001 legacy records can exceed the default timeout under coverage.
   it('retains more than five thousand explicit memories and reports only a soft storage warning', async () => {
     await setServerEnabled(false)
     const { LuczorMemoryService } = await import('@/services/memory/luczorMemory')
@@ -231,7 +232,7 @@ describe('desktop memory account isolation', () => {
       storageWarning: true,
     })
     expect((await restarted.inspectLocal()).total).toBe(5001)
-  })
+  }, 15_000)
 
   it.runIf(process.env.LUCZOR_MEMORY_LOAD_TESTS === '1').each([1000, 5000, 20000])(
     'loads, searches and reports %i local records without discarding them',
