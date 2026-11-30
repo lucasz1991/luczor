@@ -403,10 +403,12 @@ pub(crate) fn install_on_exit<R: Runtime>(app: &tauri::AppHandle<R>, graceful: b
 }
 
 /// A Debian package archive starts with the `ar` magic.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn is_deb(bytes: &[u8]) -> bool {
     bytes.starts_with(b"!<arch>\n")
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn safe_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 32
@@ -416,6 +418,7 @@ pub(crate) fn safe_version(version: &str) -> bool {
 }
 
 /// pkexec reports a dismissed or refused authorization with 126 or 127.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn deb_install_error(code: Option<i32>) -> String {
     match code {
         Some(126 | 127) => "authorization_cancelled".into(),

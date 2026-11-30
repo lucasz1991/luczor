@@ -40,7 +40,8 @@ test('the runtime build script exits cleanly for an unsupported host', () => {
     [
       '--input-type=module',
       '-e',
-      "Object.defineProperty(process, 'platform', { value: 'freebsd' }); await import('./scripts/build-agent-runtime.mjs')",
+      `Object.defineProperties(process, { platform: { value: 'freebsd' }, arch: { value: 'x64' } });
+       await import('./scripts/build-agent-runtime.mjs')`,
     ],
     { cwd: root, encoding: 'utf8' }
   )
@@ -48,18 +49,34 @@ test('the runtime build script exits cleanly for an unsupported host', () => {
   assert.match(result.stderr, /skipped for freebsd\/x64/u)
 })
 
-test('the runtime build script keeps a Linux build usable when its optional package is absent', () => {
+test('the runtime build script keeps a Linux build usable when its optional package is absent', t => {
   const { spawnSync } = require('node:child_process')
-  const root = require('node:path').join(__dirname, '..')
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      "Object.defineProperty(process, 'platform', { value: 'linux' }); await import('./scripts/build-agent-runtime.mjs')",
-    ],
-    { cwd: root, encoding: 'utf8' }
-  )
+  const { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('node:fs')
+  const { tmpdir } = require('node:os')
+  const { join } = require('node:path')
+  const root = mkdtempSync(join(tmpdir(), 'luczor-runtime-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const scripts = join(root, 'scripts')
+  mkdirSync(scripts)
+  for (const script of ['build-agent-runtime.mjs', 'agent-runtime-platform.mjs']) {
+    copyFileSync(join(__dirname, script), join(scripts, script))
+  }
+  for (const name of ['typescript', '@anthropic-ai/claude-agent-sdk']) {
+    const stub = join(root, 'node_modules', name)
+    mkdirSync(stub, { recursive: true })
+    writeFileSync(join(stub, 'index.js'), 'module.exports = {}')
+  }
+
+  const runLinuxBuild = `
+    Object.defineProperties(process, { platform: { value: 'linux' }, arch: { value: 'x64' } })
+    process.env.TAURI_ENV_TARGET_TRIPLE = 'x86_64-unknown-linux-gnu'
+    await import('./scripts/build-agent-runtime.mjs')
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', runLinuxBuild], {
+    cwd: root,
+    encoding: 'utf8',
+  })
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stderr, /optional package .*linux-x64 is not installed/u)
 })

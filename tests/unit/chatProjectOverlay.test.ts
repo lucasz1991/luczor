@@ -10,7 +10,7 @@ describe('project overlay disclosures', () => {
         render: () =>
           h(
             ChatProjectOverlay,
-            { projectId: 'project-a', goalCount: 4, goalsDone: 1, ...props },
+            { projectId: 'project-a', ...props },
             {
               context: () => h('p', 'Ein Projektziel'),
               checklist: () => h('button', { type: 'button' }, 'Im Planungsfenster ausarbeiten'),
@@ -22,33 +22,30 @@ describe('project overlay disclosures', () => {
 
   it('keeps goals available while hiding the absent checklist and starts collapsed', async () => {
     const html = await render()
-    expect(html).toContain('Projektziele</span>')
-    expect(html).toContain('1 von 4 Zielen erledigt')
-    expect(html).toContain('aria-expanded="false"')
-    expect(html).not.toContain('Checkliste</span>')
+    expect(html).toContain('aria-label="Projektziele und Checkliste"')
+    expect(html.match(/<div[^>]*class="chat-project-overlay__content"[^>]*>/u)?.[0]).toContain('display:none;')
+    expect(html).toContain('Ein Projektziel')
+    expect(html).not.toContain('data-project-checklist')
     expect(html).not.toContain('Im Planungsfenster ausarbeiten')
   })
 
-  it('renders independent controlled disclosures with their accessible panel relationships', async () => {
+  it('opens the context while keeping the supplied checklist collapsed', async () => {
     const html = await render({
       hasChecklist: true,
       contextExpanded: true,
       checklistExpanded: false,
-      checklistCount: 8,
-      checklistDone: 3,
     })
-    expect(html).toContain('3 von 8 Schritten erledigt')
-    expect(html).toContain('aria-expanded="true"')
-    expect(html).toContain('aria-expanded="false"')
-    expect(html).toMatch(/aria-controls="[^"]+-context"/)
-    expect(html).toMatch(/aria-labelledby="[^"]+-context-toggle"/)
-    expect(html).toMatch(/<section[^>]+id="[^"]+-checklist"[^>]+style="display:none;"/)
+    const panels = html.match(/<section[^>]*class="chat-project-overlay__panel"[^>]*>/gu) ?? []
+    expect(panels).toHaveLength(2)
+    expect(panels.find(panel => panel.includes('data-project-checklist'))).toContain('display:none;')
+    expect(panels.find(panel => !panel.includes('data-project-checklist'))).not.toContain('display:none;')
+    expect(html).toContain('Ein Projektziel')
     expect(html).toContain('Im Planungsfenster ausarbeiten')
   })
 
   it('keeps both supplied sections available when expanded without duplicating their actions', async () => {
     const html = await render({ hasChecklist: true, contextExpanded: true, checklistExpanded: true })
-    expect(html.match(/aria-expanded="true"/g)).toHaveLength(2)
+    expect(html.match(/class="chat-project-overlay__panel"/gu)).toHaveLength(2)
     expect(html).not.toContain('display:none')
     expect(html.match(/Im Planungsfenster ausarbeiten/g)).toHaveLength(1)
     expect(html).toContain('Ein Projektziel')

@@ -144,6 +144,7 @@ pub fn check_target(target: &WindowTarget) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(all(test, windows, feature = "native-browser-smoke"))]
 pub fn capture_monitor(requested: Option<u32>) -> Result<u32, String> {
     let selected = selected_monitor()?;
     if requested.is_some_and(|id| id != selected.id) {
@@ -181,14 +182,15 @@ pub fn desktop_control_status(window: super::CallerWebview) -> Result<serde_json
     } else {
         bound_monitor_index(&config, &monitors)
     };
+    #[cfg(target_os = "linux")]
     let capture_readiness = binding.and_then(|index| {
-        #[cfg(target_os = "linux")]
         if super::desktop_linux::is_wayland() {
             return super::desktop_accessibility::portal::capture_readiness(&monitors[index]);
         }
-        let _ = index;
         Ok(())
     });
+    #[cfg(not(target_os = "linux"))]
+    let capture_readiness = binding.map(|_| ());
     Ok(
         serde_json::json!({"config":config,"monitors":monitors,"selectedAvailable":binding.is_ok(),
         "monitorEnumerationAvailable":!enumeration_failed,"captureBlocker":capture_readiness.err(),
@@ -329,7 +331,7 @@ mod tests {
         let selected = displays
             .iter()
             .find(|monitor| monitor.primary)
-            .or_else(|| match displays.as_slice() {
+            .or(match displays.as_slice() {
                 [only] => Some(only), // Xvfb can expose a single output without an XRandR primary.
                 _ => None,
             })
@@ -355,14 +357,10 @@ mod tests {
             })
         };
         set(stale_id, 1);
-        let missing = capture_bound_screen(request(1))
-            .err()
-            .expect("stale monitor rejected");
+        let missing = capture_bound_screen(request(1)).expect_err("stale monitor rejected");
         assert_eq!(missing.code, "desktop_control_monitor_unavailable");
         set(selected.id, 2);
-        let changed = capture_bound_screen(request(1))
-            .err()
-            .expect("changed binding rejected");
+        let changed = capture_bound_screen(request(1)).expect_err("changed binding rejected");
         assert_eq!(changed.code, "desktop_control_config_changed");
         let shot = capture_bound_screen(request(2))
             .expect("capture after test display was explicitly selected");

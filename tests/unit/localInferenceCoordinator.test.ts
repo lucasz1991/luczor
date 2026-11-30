@@ -34,6 +34,7 @@ import type { NativeLocalModelStatus } from '@/services/inference/tauriLocalRunt
 import type { InferenceRequest, InferenceResult } from '@/services/inference/types'
 
 const GIB = 1024 ** 3
+const GPU_BYTES = 32 * GIB
 const payloadHash = 'a'.repeat(64)
 const trustDomain = `server:v1:${'b'.repeat(64)}`
 const acceptanceSessionId = '00000000-0000-4000-8000-000000000001'
@@ -114,7 +115,7 @@ function hardware(): HardwareSnapshot {
     arch: 'x86_64',
     cpu: { logicalCores: 20, physicalCores: 10, features: [], loadPercent: 5 },
     memory: { totalBytes: 64 * GIB, availableBytes: 48 * GIB },
-    accelerators: [{ id: 'cuda-0', backend: 'cuda', name: 'GPU', totalBytes: 32 * GIB, availableBytes: 30 * GIB }],
+    accelerators: [{ id: 'cuda-0', backend: 'cuda', name: 'GPU', totalBytes: GPU_BYTES, availableBytes: 30 * GIB }],
     storage: [
       {
         id: 'internal-nvme',
@@ -125,6 +126,16 @@ function hardware(): HardwareSnapshot {
         availableBytes: 700 * GIB,
       },
     ],
+  }
+}
+
+function modelsThatNeedHostRam(verified: VerifiedLocalModelManifest): VerifiedLocalModelManifest {
+  return {
+    ...verified,
+    // The test GPU cannot hold these weights and still reserve room for the runtime.
+    models: verified.models.map(model =>
+      model.artifact ? { ...model, artifact: { ...model.artifact, sizeBytes: GPU_BYTES } } : model
+    ),
   }
 }
 
@@ -1107,7 +1118,7 @@ describe('local inference coordinator and approved external gateway', () => {
   })
 
   it('chooses the strongest eligible tier and keeps that resident tier on subsequent requests', async () => {
-    const verified = await manifest('hardware_tiers')
+    const verified = modelsThatNeedHostRam(await manifest('hardware_tiers'))
     const harness = makeHarness(verified)
     const limited = hardware()
     limited.memory.availableBytes = 7 * GIB
@@ -1650,7 +1661,7 @@ describe('local inference coordinator and approved external gateway', () => {
   })
 
   it('explains insufficient local memory before any model is prepared', async () => {
-    const harness = makeHarness(await manifest('explicit_experiment'))
+    const harness = makeHarness(modelsThatNeedHostRam(await manifest('explicit_experiment')))
     const snapshot = hardware()
     snapshot.memory.availableBytes = 1
     vi.mocked(harness.dependencies.hardwareSnapshot).mockResolvedValue(snapshot)
@@ -1669,7 +1680,7 @@ describe('local inference coordinator and approved external gateway', () => {
   })
 
   it('rechecks a RAM rejection on the next request and tries own-memory recovery only once per minute', async () => {
-    const harness = makeHarness(await manifest('explicit_experiment'))
+    const harness = makeHarness(modelsThatNeedHostRam(await manifest('explicit_experiment')))
     const low = hardware()
     low.memory.availableBytes = 1
     vi.mocked(harness.dependencies.hardwareSnapshot).mockResolvedValue(low)
@@ -1689,7 +1700,7 @@ describe('local inference coordinator and approved external gateway', () => {
   })
 
   it('prepares locally after memory recovery succeeds without external fallback', async () => {
-    const harness = makeHarness(await manifest('explicit_experiment'))
+    const harness = makeHarness(modelsThatNeedHostRam(await manifest('explicit_experiment')))
     const low = hardware()
     low.memory.availableBytes = 1
     vi.mocked(harness.dependencies.hardwareSnapshot).mockResolvedValue(low)
@@ -1700,6 +1711,7 @@ describe('local inference coordinator and approved external gateway', () => {
       routingSettings: { preference: 'local_only' },
     })
     expect(route.gateway.target).toBe('local_llama_cpp')
+    expect(harness.dependencies.recoverMemory).toHaveBeenCalledOnce()
     expect(proxy).not.toHaveBeenCalled()
   })
 

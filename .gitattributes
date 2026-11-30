@@ -1,2 +1,6 @@
 # Shell entry points must remain executable by Bash after Windows checkouts.
 *.sh text eol=lf
+
+# These published contract fixtures are checked byte for byte.
+tests/fixtures/local-model-manifest-*.json text eol=lf
+tests/fixtures/local-model-manifest-test-public.pem text eol=lf

@@ -858,7 +858,16 @@ pub async fn lan_peer_start(
         let config=rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_protocol_versions(&[&rustls::version::TLS13]).map_err(|_|"lan_tls_unavailable")?.with_client_cert_verifier(Arc::new(Pins{identities:request.peers.clone()})).with_single_cert(vec![certificate(&material)?],private_key(&material)?).map_err(|_|"lan_tls_unavailable")?;
         let state=Arc::new(PeerState{principal:request.principal_id,device:request.device_id,identity:request.signed_identity,peers:request.peers,port,stop:Arc::new(AtomicBool::new(false)),addresses:Arc::new(Mutex::new(BTreeMap::new())),presence:Mutex::new(Presence::default()),discovery_error:Mutex::new(None),database,material,lease,mdns});
         state.lease.check()?;
-        let mut current=PEER.get_or_init(Mutex::default).lock().map_err(|_|"lan_state_unavailable")?;if SESSION_GENERATION.load(Ordering::Acquire)!=generation{return Err("lan_session_changed".into());}if let Some(old)=current.take(){old.stop.store(true,Ordering::Release);let _=old.mdns.shutdown();}*current=Some(state.clone());drop(current);
+        let mut current = PEER.get_or_init(Mutex::default).lock().map_err(|_| "lan_state_unavailable")?;
+        if SESSION_GENERATION.load(Ordering::Acquire) != generation {
+            return Err("lan_session_changed".into());
+        }
+        if let Some(old) = current.take() {
+            old.stop.store(true, Ordering::Release);
+            let _ = old.mdns.shutdown();
+        }
+        *current = Some(state.clone());
+        drop(current);
         let discovery_state = state.clone();
         std::thread::spawn(move || {
             while !discovery_state.stop.load(Ordering::Acquire) {

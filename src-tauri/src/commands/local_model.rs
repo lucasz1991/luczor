@@ -505,7 +505,7 @@ struct LocalInferenceFailure {
     code: &'static str,
     public_message: String,
     retryable: bool,
-    diagnostic: failure_diagnostics::Diagnostic,
+    diagnostic: Box<failure_diagnostics::Diagnostic>,
 }
 
 impl LocalInferenceFailure {
@@ -548,7 +548,8 @@ impl LocalInferenceFailure {
                 diagnostic: failure_diagnostics::Diagnostic::new(
                     code,
                     failure_diagnostics::Stage::Generation,
-                ),
+                )
+                .into(),
             };
         }
         if matches!(
@@ -567,7 +568,8 @@ impl LocalInferenceFailure {
                 diagnostic: failure_diagnostics::Diagnostic::new(
                     code,
                     failure_diagnostics::Stage::Unknown,
-                ),
+                )
+                .into(),
             };
         }
         if matches!(
@@ -582,7 +584,7 @@ impl LocalInferenceFailure {
                 code: "runtime_capacity_exhausted",
                 public_message: message,
                 retryable: true,
-                diagnostic: failure_diagnostics::Diagnostic::capacity(),
+                diagnostic: failure_diagnostics::Diagnostic::capacity().into(),
             };
         }
         if message == reasoning_budget::CONTROL_UNAVAILABLE {
@@ -593,13 +595,14 @@ impl LocalInferenceFailure {
                 diagnostic: failure_diagnostics::Diagnostic::new(
                     "runtime_reasoning_control_unavailable",
                     failure_diagnostics::Stage::Unknown,
-                ),
+                )
+                .into(),
             };
         }
         Self {
             code: "runtime_stream_failed",
             retryable: true,
-            diagnostic: failure_diagnostics::Diagnostic::stream(&message),
+            diagnostic: failure_diagnostics::Diagnostic::stream(&message).into(),
             public_message: message,
         }
     }
@@ -609,7 +612,7 @@ impl LocalInferenceFailure {
             code: kind.code(),
             public_message: kind.public_message(status),
             retryable: kind.retryable(status),
-            diagnostic: failure_diagnostics::Diagnostic::http(status, kind),
+            diagnostic: failure_diagnostics::Diagnostic::http(status, kind).into(),
         }
     }
 }
@@ -1167,6 +1170,10 @@ pub async fn local_model_hardware_snapshot(
 }
 
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preserve the flat Tauri invoke payload"
+)]
 pub async fn local_model_prepare(
     window: crate::commands::CallerWebview,
     app: AppHandle,
@@ -1208,8 +1215,10 @@ pub async fn local_model_prepare(
                 catalog,
                 model,
                 cancel,
-                resident_only.unwrap_or(false),
-                true,
+                PreparePolicy {
+                    resident_only: resident_only.unwrap_or(false),
+                    installed_only: true,
+                },
             )
         })
         .await
@@ -1492,10 +1501,10 @@ pub(crate) fn shutdown_all() -> Result<bool, String> {
             .as_mut()
             .and_then(|runtime| runtime.child.as_mut())
         {
-            if !child
+            if child
                 .try_wait()
                 .map_err(|_| "local_runtime_status_failed")?
-                .is_some()
+                .is_none()
             {
                 return Ok(false);
             }
@@ -2281,12 +2290,19 @@ fn prepare_release(
         catalog,
         model,
         cancel,
-        resident_only,
-        false,
+        PreparePolicy {
+            resident_only,
+            installed_only: false,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct PreparePolicy {
+    resident_only: bool,
+    installed_only: bool,
+}
+
 fn finish_prepare_release(
     app: &AppHandle,
     operation_id: &str,
@@ -2294,24 +2310,22 @@ fn finish_prepare_release(
     catalog: VerifiedCatalog,
     model: ModelRelease,
     cancel: Arc<AtomicBool>,
-    resident_only: bool,
-    installed_only: bool,
+    policy: PreparePolicy,
 ) -> Result<NativeReadiness, String> {
     let result = prepare_release_inner(
         app,
         catalog,
         model,
-        &operation_id,
+        operation_id,
         catalog_binding,
         cancel.clone(),
-        resident_only,
-        installed_only,
+        policy,
     );
     let outcome = if cancel.load(Ordering::SeqCst) {
         RequestOutcome::Cancelled
     } else if result.is_ok() {
         RequestOutcome::Success
-    } else if resident_only
+    } else if policy.resident_only
         && result
             .as_ref()
             .err()
@@ -2348,7 +2362,7 @@ fn finish_prepare_release(
         .into_iter()
         .find(|code| *code == error)
     });
-    let mut runtime = release_operation(&operation_id, catalog_binding, outcome, failure_code);
+    let mut runtime = release_operation(operation_id, catalog_binding, outcome, failure_code);
     if let Some(runtime) = runtime.as_mut() {
         runtime.stop();
     }
@@ -2393,9 +2407,12 @@ fn prepare_release_inner(
     operation_id: &str,
     catalog_binding: &CatalogBindingInput,
     cancel: Arc<AtomicBool>,
-    resident_only: bool,
-    installed_only: bool,
+    policy: PreparePolicy,
 ) -> Result<NativeReadiness, String> {
+    let PreparePolicy {
+        resident_only,
+        installed_only,
+    } = policy;
     let artifact = model
         .artifact
         .as_ref()
@@ -3245,7 +3262,7 @@ fn infer_blocking(
             retryable: outcome != RequestOutcome::Cancelled
                 && failure.is_none_or(|error| error.retryable),
             diagnostic: (outcome != RequestOutcome::Cancelled)
-                .then(|| failure.map(|error| error.diagnostic.clone()))
+                .then(|| failure.map(|error| error.diagnostic.as_ref().clone()))
                 .flatten(),
         });
     }

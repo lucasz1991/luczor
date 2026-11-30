@@ -260,7 +260,7 @@ pub fn run() {
                     .app_handle()
                     .try_state::<commands::chat_playground::ChatPlaygroundState>()
                 {
-                    commands::chat_playground::on_window_destroyed(&window.app_handle(), &state);
+                    commands::chat_playground::on_window_destroyed(window.app_handle(), &state);
                 }
             }
             #[cfg(desktop)]

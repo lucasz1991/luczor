@@ -32,9 +32,6 @@
   "src/services/agent.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 1
-    },
-    "id-length": {
-      "count": 2
     }
   },
   "src/services/agents.ts": {
@@ -164,7 +161,7 @@
   },
   "src/services/status.ts": {
     "id-length": {
-      "count": 4
+      "count": 1
     }
   },
   "src/services/voice/bargeIn.spec.ts": {

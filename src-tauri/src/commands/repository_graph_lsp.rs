@@ -322,29 +322,6 @@ fn safe_phase(value: &str) -> Option<&str> {
     }
 }
 
-#[cfg(test)]
-mod diagnostics_tests {
-    use super::*;
-    #[test]
-    fn diagnostics_are_codes_only_and_old_states_remain_readable() {
-        assert_eq!(safe_reason("lsp_request_timeout"), "lsp_request_timeout");
-        assert_eq!(
-            safe_reason("lsp_private_path_secret"),
-            "lsp_analysis_failed"
-        );
-        assert_eq!(
-            safe_reason("C:/private/file.ts: SECRET"),
-            "lsp_analysis_failed"
-        );
-        assert_eq!(safe_phase("references"), Some("references"));
-        assert_eq!(safe_phase("PRIVATE_SOURCE"), None);
-        let old: State =
-            serde_json::from_str(r#"{"status":"ready","scanned":2,"files":2,"edges":1}"#).unwrap();
-        assert_eq!(old.failed_files, 0);
-        assert!(old.reason.is_none());
-    }
-}
-
 pub(super) fn relations(
     db: &Connection,
     bound: &BoundRepository,
@@ -384,4 +361,27 @@ pub(super) fn relations(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    #[test]
+    fn diagnostics_are_codes_only_and_old_states_remain_readable() {
+        assert_eq!(safe_reason("lsp_request_timeout"), "lsp_request_timeout");
+        assert_eq!(
+            safe_reason("lsp_private_path_secret"),
+            "lsp_analysis_failed"
+        );
+        assert_eq!(
+            safe_reason("C:/private/file.ts: SECRET"),
+            "lsp_analysis_failed"
+        );
+        assert_eq!(safe_phase("references"), Some("references"));
+        assert_eq!(safe_phase("PRIVATE_SOURCE"), None);
+        let old: State =
+            serde_json::from_str(r#"{"status":"ready","scanned":2,"files":2,"edges":1}"#).unwrap();
+        assert_eq!(old.failed_files, 0);
+        assert!(old.reason.is_none());
+    }
 }

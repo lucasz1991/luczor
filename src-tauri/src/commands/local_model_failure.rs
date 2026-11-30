@@ -323,7 +323,7 @@ pub(super) fn classify(status: u16, body: &[u8]) -> LocalInferenceFailure {
         }
     }
     let mut failure = LocalInferenceFailure::http(status, kind);
-    failure.diagnostic = diagnostic;
+    *failure.diagnostic = diagnostic;
     failure
 }
 
@@ -592,7 +592,7 @@ mod tests {
             request_id: "request-id".into(),
             code: failure.code.into(),
             retryable: failure.retryable,
-            diagnostic: Some(failure.diagnostic),
+            diagnostic: Some(*failure.diagnostic),
         };
         let value = serde_json::to_value(event).unwrap();
         assert_eq!(value["type"], "error");

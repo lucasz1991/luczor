@@ -728,6 +728,7 @@ fn walk_root(
     }
     Ok(())
 }
+#[cfg(test)]
 fn scan_root(
     root: &Path,
     cache: Option<&Path>,
@@ -1303,7 +1304,7 @@ pub async fn project_mirror_chunk_put(
     tauri::async_runtime::spawn_blocking(move || {
         let request = payload.request;
         let encoded = request.data_base64.ok_or("mirror_chunk_missing")?;
-        if encoded.len() > (CHUNK_BYTES + 2) / 3 * 4 {
+        if encoded.len() > CHUNK_BYTES.div_ceil(3) * 4 {
             return Err("mirror_chunk_too_large".into());
         }
         let bytes = base64::engine::general_purpose::STANDARD

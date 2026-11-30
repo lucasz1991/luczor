@@ -651,7 +651,7 @@ async fn capture_navigation(
                 let handler = webview2_com::NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         let mut id = 0;
-                        let mut success = windows_webview::core::BOOL::default();
+                        let mut success = windows::core::BOOL::default();
                         let mut status = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS(0);
                         args.NavigationId(&mut id)?;
                         args.IsSuccess(&mut success)?;

@@ -116,7 +116,10 @@ export function readThinkingProgress(value: unknown): ThinkingBudgetProgress | n
     )
   )
     return null
-  if (raw.generatedTokens !== null && (!Number.isSafeInteger(raw.generatedTokens) || (raw.generatedTokens as number) < 0))
+  if (
+    raw.generatedTokens !== null &&
+    (!Number.isSafeInteger(raw.generatedTokens) || (raw.generatedTokens as number) < 0)
+  )
     return null
   if (PROGRESS_BOOLEAN_FIELDS.some(key => typeof readProgressField(raw, key) !== 'boolean')) return null
   return {

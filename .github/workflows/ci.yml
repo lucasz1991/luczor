@@ -73,7 +73,8 @@ jobs:
 
   rust:
     name: Rust quality (Windows)
-    runs-on: windows-latest
+    # Whisper's pinned CMake supports Visual Studio 2022.
+    runs-on: windows-2022
     timeout-minutes: 45
 
     steps:

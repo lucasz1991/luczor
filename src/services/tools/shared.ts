@@ -32,7 +32,8 @@ export async function ensureCurrentProjectOnServer(
   config?: LuczorApiConfigSnapshot
 ): Promise<void> {
   const project = getProject(projectId)
-  if (state.projects.some(item => item.id === projectId) && !project) throw new Error('Das Projekt gehört zu einem anderen Benutzer.')
+  if (state.projects.some(item => item.id === projectId) && !project)
+    throw new Error('Das Projekt gehört zu einem anderen Benutzer.')
   signal?.throwIfAborted()
   await LuczorApi.createProject(projectId, project?.name ?? projectId, signal, config)
   signal?.throwIfAborted()

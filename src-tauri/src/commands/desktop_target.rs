@@ -164,26 +164,25 @@ impl DesktopActionGuard {
         point
             .as_ref()
             .filter(|point| {
-                point.0 == self.target().window_id
-                    && point.1 == self.observation.visible.control_revision
-                    && point.2 == self.target().process_started
-                    && point.5 == self.observation.execution
+                point.window_id == self.target().window_id
+                    && point.control_revision == self.observation.visible.control_revision
+                    && point.process_started == self.target().process_started
+                    && point.execution == self.observation.execution
             })
-            .map(|point| (point.3, point.4))
+            .map(|point| point.coordinates)
             .ok_or("desktop_control_virtual_pointer_required_move_first".into())
     }
     pub fn show_point(&self, x: i32, y: i32) -> Result<(), String> {
         self.point(x, y)?;
         *VIRTUAL_POINT
             .lock()
-            .map_err(|_| "desktop_control_pointer_unavailable")? = Some((
-            self.target().window_id,
-            self.observation.visible.control_revision,
-            self.target().process_started,
-            x,
-            y,
-            self.observation.execution.clone(),
-        ));
+            .map_err(|_| "desktop_control_pointer_unavailable")? = Some(VirtualPoint {
+            window_id: self.target().window_id,
+            control_revision: self.observation.visible.control_revision,
+            process_started: self.target().process_started,
+            coordinates: (x, y),
+            execution: self.observation.execution.clone(),
+        });
         super::desktop_control::activity(
             self.target(),
             Some((x, y)),
@@ -222,7 +221,15 @@ impl DesktopActionGuard {
     }
 }
 
-static VIRTUAL_POINT: Mutex<Option<(u64, u64, u64, i32, i32, ExecutionPermit)>> = Mutex::new(None);
+struct VirtualPoint {
+    window_id: u64,
+    control_revision: u64,
+    process_started: u64,
+    coordinates: (i32, i32),
+    execution: ExecutionPermit,
+}
+
+static VIRTUAL_POINT: Mutex<Option<VirtualPoint>> = Mutex::new(None);
 
 #[cfg(test)]
 fn validate_target(

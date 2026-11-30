@@ -264,7 +264,7 @@ pub fn open(
         CHAT_PLAYGROUND_LABEL,
         WebviewUrl::App("index.html#chat-playground".into()),
     )
-    .title(&format!("Chat Playground · {}", binding.project_name))
+    .title(format!("Chat Playground · {}", binding.project_name))
     .inner_size(1_180.0, 780.0)
     .min_inner_size(560.0, 420.0)
     .resizable(true)

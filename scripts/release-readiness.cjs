@@ -45,12 +45,10 @@ function validLocalModelPublicKey(value) {
     }
     const raw = Buffer.from(encoded, 'base64')
     if (raw.toString('base64') !== encoded) return false
-    const decoded = raw.toString('utf8')
-    const match = decoded.match(
-      /^-----BEGIN PUBLIC KEY-----\r?\n([A-Za-z0-9+/=\r\n]+)\r?\n-----END PUBLIC KEY-----(?:\r?\n)?$/
-    )
-    if (!match || decoded.includes('BEGIN RSA PUBLIC KEY')) return false
-    const pemPayload = match[1].replace(/\r?\n/g, '')
+    const decoded = raw.toString('utf8').replace(/\r\n/g, '\n')
+    const match = decoded.match(/^-----BEGIN PUBLIC KEY-----\n([A-Za-z0-9+/=\n]+)\n-----END PUBLIC KEY-----(?:\n)?$/)
+    if (!match) return false
+    const pemPayload = match[1].replace(/\n/g, '')
     if (
       !pemPayload ||
       !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(pemPayload) ||

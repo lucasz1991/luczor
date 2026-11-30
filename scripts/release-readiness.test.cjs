@@ -84,6 +84,18 @@ test('validates the public local-model trust anchor and paired absolute runtime 
   assert.ok(!result.errors.some(error => error.includes('manifest key id')))
   assert.ok(!result.errors.some(error => error.includes('manifest public key')))
 
+  const windowsPem = publicPem.replace(/\r?\n/g, '\r\n')
+  const windowsResult = inspectProject({
+    root: projectRoot,
+    mode: 'production',
+    runtimeVersion: '22.22.0',
+    environment: {
+      LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID: 'luczor-local-model-2026-01',
+      LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64: Buffer.from(windowsPem).toString('base64'),
+    },
+  })
+  assert.ok(!windowsResult.errors.some(error => error.includes('manifest public key')))
+
   const invalidPem = inspectProject({
     root: projectRoot,
     mode: 'production',

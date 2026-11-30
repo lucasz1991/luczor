@@ -381,10 +381,8 @@ pub async fn research_prepare(
                 Some(&lease),
             )?;
         }
-        for name in ["belege"] {
-            lease.check()?;
-            safe_absolute(&root.join(name), true)?;
-        }
+        lease.check()?;
+        safe_absolute(&root.join("belege"), true)?;
         let record = registry_path(&app, &binding.principal_id, &binding.run_id, true)?;
         super::project_workspace::atomic_write(&record, &bytes, None, Some(&lease))?;
     }

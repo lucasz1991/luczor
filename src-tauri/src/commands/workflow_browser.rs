@@ -166,7 +166,7 @@ pub struct BrowserFailure {
 #[serde(untagged)]
 pub enum BrowserCommandError {
     Legacy(String),
-    Detailed(BrowserFailure),
+    Detailed(Box<BrowserFailure>),
 }
 impl BrowserCommandError {
     pub fn code(&self) -> &str {
@@ -237,7 +237,7 @@ impl BrowserOperationDiagnostic {
         if !browser_code(&code) {
             return BrowserCommandError::Legacy(code);
         }
-        BrowserCommandError::Detailed(BrowserFailure {
+        BrowserCommandError::Detailed(Box::new(BrowserFailure {
             version: 1,
             code,
             phase: self.phase,
@@ -258,7 +258,7 @@ impl BrowserOperationDiagnostic {
             elapsed_ms: self.started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             outcome: self.outcome,
             last_readiness_code: self.last_readiness_code.clone(),
-        })
+        }))
     }
 }
 pub(crate) fn panel_project_id() -> Option<String> {
@@ -1126,7 +1126,7 @@ async fn install_navigation_tracking(
     app: AppHandle,
     session: Arc<Session>,
 ) -> Result<(), String> {
-    use windows_webview::core::PWSTR;
+    use windows::core::PWSTR;
     let (sender, receiver) = mpsc::sync_channel(1);
     let callback_app = app.clone();
     let callback_session = session.clone();
@@ -1160,7 +1160,7 @@ async fn install_navigation_tracking(
                         Box::new(move |_, args| {
                             if let Some(args) = args {
                                 let mut id = 0;
-                                let mut success = windows_webview::core::BOOL::default();
+                                let mut success = windows::core::BOOL::default();
                                 let mut native_status = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_ERROR_STATUS(0);
                                 args.NavigationId(&mut id)?;
                                 args.IsSuccess(&mut success)?;
@@ -1218,12 +1218,9 @@ pub(crate) fn capabilities() -> Value {
     #[cfg(windows)]
     {
         use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
-        let mut raw = windows_webview::core::PWSTR::null();
+        let mut raw = windows::core::PWSTR::null();
         let version = unsafe {
-            GetAvailableCoreWebView2BrowserVersionString(
-                windows_webview::core::PCWSTR::null(),
-                &mut raw,
-            )
+            GetAvailableCoreWebView2BrowserVersionString(windows::core::PCWSTR::null(), &mut raw)
         }
         .ok()
         .map(|_| webview2_com::take_pwstr(raw))

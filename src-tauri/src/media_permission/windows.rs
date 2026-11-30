@@ -14,7 +14,7 @@ use webview2_com::{
     CoTaskMemPWSTR, GetNonDefaultPermissionSettingsCompletedHandler,
     SetPermissionStateCompletedHandler,
 };
-use windows_webview::core::{Interface, Result as ComResult, PWSTR};
+use windows::core::{Interface, Result as ComResult, PWSTR};
 
 const UNAVAILABLE: &str = "media_permission_profile_unavailable";
 

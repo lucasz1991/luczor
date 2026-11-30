@@ -194,16 +194,16 @@ function isFeatureSupport(value: unknown): value is LocalModelFeatureSupport {
 function featureMap(value: unknown, name: string): Record<string, LocalModelFeatureSupport> {
   if (value === undefined) return {}
   const item = record(value, name)
-  const result: Record<string, LocalModelFeatureSupport> = {}
   const entries = Object.entries(item)
   if (entries.length > 64) throw new Error(`Ungültiges Manifestfeld: ${name}.`)
-  for (const [key, raw] of entries) {
-    if (!isFeatureSupport(raw) || !SAFE_ID.test(key)) {
-      throw new Error(`Ungültiges Manifestfeld: ${name}.`)
-    }
-    result[key] = raw
-  }
-  return result
+  return Object.fromEntries(
+    entries.map(([key, raw]) => {
+      if (!isFeatureSupport(raw) || !SAFE_ID.test(key)) {
+        throw new Error(`Ungültiges Manifestfeld: ${name}.`)
+      }
+      return [key, raw] as const
+    })
+  )
 }
 
 function artifact(value: unknown, modelId: string): ModelArtifactManifest | null {

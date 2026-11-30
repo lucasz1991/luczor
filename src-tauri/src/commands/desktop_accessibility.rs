@@ -6,12 +6,26 @@ use serde::{Deserialize, Serialize};
 pub(super) mod portal;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Preserve the command payload schema on every platform"
+    )
+)]
 pub struct Observe {
     application_pid: Option<u32>,
     max_nodes: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Preserve the command payload schema on every platform"
+    )
+)]
 pub struct Action {
     observation_id: String,
     node_id: String,

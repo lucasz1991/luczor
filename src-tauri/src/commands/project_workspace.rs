@@ -560,8 +560,10 @@ pub async fn project_fs_write(
             &app,
             &payload.principal_id,
             &payload.project_id,
-            &payload.expected_root_path,
-            payload.expected_workspace_updated_at,
+            ExpectedWorkspace {
+                root_path: &payload.expected_root_path,
+                updated_at: payload.expected_workspace_updated_at,
+            },
             payload.workflow_scope.as_ref(),
             &gate,
             |root, gate| {
@@ -605,8 +607,10 @@ pub async fn project_fs_create_dir(
             &app,
             &payload.principal_id,
             &payload.project_id,
-            &payload.expected_root_path,
-            payload.expected_workspace_updated_at,
+            ExpectedWorkspace {
+                root_path: &payload.expected_root_path,
+                updated_at: payload.expected_workspace_updated_at,
+            },
             payload.workflow_scope.as_ref(),
             &gate,
             |root, gate| {
@@ -640,8 +644,10 @@ pub async fn project_fs_move(
             &app,
             &payload.principal_id,
             &payload.project_id,
-            &payload.expected_root_path,
-            payload.expected_workspace_updated_at,
+            ExpectedWorkspace {
+                root_path: &payload.expected_root_path,
+                updated_at: payload.expected_workspace_updated_at,
+            },
             payload.workflow_scope.as_ref(),
             &gate,
             |root, gate| {
@@ -676,8 +682,10 @@ pub async fn project_fs_delete(
             &app,
             &payload.principal_id,
             &payload.project_id,
-            &payload.expected_root_path,
-            payload.expected_workspace_updated_at,
+            ExpectedWorkspace {
+                root_path: &payload.expected_root_path,
+                updated_at: payload.expected_workspace_updated_at,
+            },
             payload.workflow_scope.as_ref(),
             &gate,
             |root, gate| {
@@ -765,12 +773,16 @@ fn with_scoped_workspace<T>(
         )
     }
 }
+struct ExpectedWorkspace<'a> {
+    root_path: &'a str,
+    updated_at: i64,
+}
+
 fn with_scoped_workspace_mutation<T>(
     app: &AppHandle,
     principal_id: &str,
     project_id: &str,
-    expected_root_path: &str,
-    expected_workspace_updated_at: i64,
+    expected: ExpectedWorkspace<'_>,
     scope: Option<&super::workflow_artifacts::WorkflowArtifactScope>,
     gate: &ExecutionLease,
     operation: impl FnOnce(&Path, &ExecutionLease) -> Result<T, String>,
@@ -780,8 +792,8 @@ fn with_scoped_workspace_mutation<T>(
         app,
         principal_id,
         project_id,
-        expected_root_path,
-        expected_workspace_updated_at,
+        expected.root_path,
+        expected.updated_at,
         scope,
         |root| {
             let _exclusive = super::codex::acquire_workspace_lease(root, true)?;
