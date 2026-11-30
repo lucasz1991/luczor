@@ -69,7 +69,11 @@ export type DebugReport = {
   chat_trace?: Awaited<ReturnType<typeof readTrace>>
   created_at: string
   consent: { diagnostics_enabled: true }
-  runtime: { tauri_webview: boolean }
+  runtime: {
+    tauri_webview: boolean
+    platform: 'windows' | 'linux' | 'macos' | 'unknown'
+    app_version: string | null
+  }
   voice_runtime: {
     state: VoiceRuntimeStatus['state'] | 'unavailable'
     version: string | null
@@ -289,6 +293,14 @@ export async function buildDebugReport(): Promise<DebugReport> {
   }
 
   const chatTrace = await readTrace()
+  const userAgent = typeof navigator === 'undefined' ? '' : navigator.userAgent
+  const platform = /Windows/i.test(userAgent)
+    ? 'windows'
+    : /Linux/i.test(userAgent)
+      ? 'linux'
+      : /Macintosh/i.test(userAgent)
+        ? 'macos'
+        : 'unknown'
   return {
     version: chatTrace ? 'luczor-debug-v3' : 'luczor-debug-v2',
     ...(chatTrace ? { chat_trace: chatTrace } : {}),
@@ -296,6 +308,8 @@ export async function buildDebugReport(): Promise<DebugReport> {
     consent: { diagnostics_enabled: true },
     runtime: {
       tauri_webview: typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window,
+      platform,
+      app_version: safeTechnicalVersion(import.meta.env.VITE_APP_VERSION),
     },
     voice_runtime: summarizeVoiceRuntime(voice),
     app_state: summarizeAppState(),

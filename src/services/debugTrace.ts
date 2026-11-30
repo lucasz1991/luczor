@@ -423,8 +423,17 @@ function reduceLocalToolEvent(data: Record<string, unknown>): Record<string, unk
     const scalar = item === null || ['string', 'number', 'boolean'].includes(typeof item)
     return [TOOL_EVENT_METADATA.has(key) && scalar ? [key, item] : [`${key}Characters`, characterCount(item)]]
   })
-  const code = outcomeCode(data.outcome)
-  return { ...Object.fromEntries(reduced), ...(code ? { code } : {}), contentOmitted: 'local_tool' }
+  const code = outcomeCode(data.outcome) ?? (data.status === 'failed' ? 'tool_failure_unclassified' : undefined)
+  const output = isRecord(data.outcome) && isRecord(data.outcome.output) ? data.outcome.output : undefined
+  const phase = output?.phase
+  const effect = output?.effect
+  return {
+    ...Object.fromEntries(reduced),
+    ...(code ? { code } : {}),
+    ...(phase === 'preflight' || phase === 'execution' || phase === 'capture' ? { phase } : {}),
+    ...(effect === 'not_started' || effect === 'unknown' ? { effect } : {}),
+    contentOmitted: 'local_tool',
+  }
 }
 
 function reduceWireToolCall(call: unknown, isLocal: LocalToolCheck): unknown {
@@ -584,11 +593,20 @@ export async function recordTrace(kind: string, data: unknown, expectedScope?: s
     let safe = redactTrace(requestSummary ? { ...(minimized as Record<string, unknown>), requestSummary } : minimized)
     const encoded = JSON.stringify(safe)
     if (new TextEncoder().encode(encoded).length > 512 * 1024) {
-      const exchangeId = safe && typeof safe === 'object' ? (safe as Record<string, unknown>).exchangeId : undefined
+      const correlation = isRecord(safe)
+        ? Object.fromEntries(
+            Object.entries(safe).filter(
+              ([key, value]) =>
+                ['exchangeId', 'runId', 'conversationId', 'callId'].includes(key) &&
+                typeof value === 'string' &&
+                /^[a-z0-9-]{1,100}$/i.test(value)
+            )
+          )
+        : {}
       safe = {
         truncated: true,
         original_bytes: new TextEncoder().encode(encoded).length,
-        ...(typeof exchangeId === 'string' && /^[a-z0-9-]{1,100}$/i.test(exchangeId) ? { exchangeId } : {}),
+        ...correlation,
         ...(requestSummary ? { requestSummary } : {}),
         preview: encoded.slice(0, 120_000),
       }
@@ -687,10 +705,16 @@ export async function traceInference(
   )
   let partial = ''
   let checkpointAt = 0
+  let firstStreamMs: number | undefined
+  let lastStreamMs: number | undefined
   try {
     const result = await perform({
       ...request,
       onToken: text => {
+        if (text && text !== partial) {
+          lastStreamMs = performance.now() - started
+          firstStreamMs ??= lastStreamMs
+        }
         partial = text
         request.onToken?.(text)
         if (performance.now() - checkpointAt > 5000) {
@@ -708,6 +732,8 @@ export async function traceInference(
       {
         ...link,
         durationMs: performance.now() - started,
+        firstStreamMs,
+        lastStreamMs,
         result: internal ? summarizeInternalResult(result) : result,
       },
       scope
@@ -719,6 +745,8 @@ export async function traceInference(
       {
         ...link,
         durationMs: performance.now() - started,
+        firstStreamMs,
+        lastStreamMs,
         ...(internal
           ? { error: summarizeInternalError(error), partialCharacters: partial.length }
           : { error, partial }),

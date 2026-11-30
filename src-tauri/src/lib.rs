@@ -1,5 +1,4 @@
 mod commands;
-#[cfg(any(target_os = "linux", test))]
 mod media_permission;
 
 use tauri::Manager;
@@ -67,6 +66,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_quit_commit,
+            media_permission::media_permission_status,
+            media_permission::media_permission_forget,
             commands::install_state::app_install_state,
             commands::install_state::app_restart_after_update,
             commands::app_update::app_update_status,

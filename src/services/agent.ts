@@ -35,6 +35,8 @@ import {
 import { focusedTools, cleanLocalHistory, type ArchivedHistorySource } from '@/services/inference/focusedTools'
 import { fitRequestContext } from '@/services/inference/contextBudget'
 import { recordTrace, debugScope, traceEnabled } from '@/services/debugTrace'
+import { imageSourceAllowsTool, requestedImageSource, type ImageSource } from '@/services/imageSource'
+import { desktopControlCode, desktopControlError } from '@/services/desktopControl'
 import { openToolUsage, toolUsageContext, TOOL_MAP_MARKER } from '@/services/tools/usage'
 import {
   createGoalReportTool,
@@ -103,6 +105,7 @@ import { withRunResources } from '@/services/runs/resourceCoordinator'
 import { freezeAgentWorkflowScope, WORKFLOW_WORKCOPY_TOOLS } from '@/services/agents/workflowScope'
 import { toolArgumentFailure, validateToolArguments } from '@/services/tools/validateArguments'
 import { ToolRecoveryGuard } from '@/services/tools/toolRecovery'
+import { ToolPreflightError } from '@/services/tools/preflight'
 import { browserFailureOutcome, getBrowserFailure } from '@/services/browserFailure'
 import { retainToolSessionRun } from '@/services/tools/toolSessionCoordinator'
 import { isResearchProbe } from '@/services/research/probes'
@@ -150,6 +153,7 @@ function pulseForCategory(category: ToolCategory) {
 }
 
 export type RunAgentOptions = {
+  imageSource?: ImageSource
   /** Account/chat-bound historical evidence, supplied only to the local history reader. */
   archivedHistory?: ArchivedHistorySource
   /** Host-owned research tools, scoped to this invocation; never globally registered. */
@@ -469,6 +473,7 @@ type RuntimeToolScope = {
   planningDiscussion?: boolean
   reviewingGoal?: boolean
   unavailableRecoveryTool?: string
+  imageSource?: ImageSource
 }
 
 function buildRuntimeToolInstruction(
@@ -483,9 +488,13 @@ function buildRuntimeToolInstruction(
       : scope.toolAccess === 'read-only' || scope.planningDiscussion || scope.reviewingGoal
         ? ` Dieser Auftrag ist ausschließlich lesend (read-only), auch bei Vollzugriff. ${scope.reviewingGoal ? 'Es läuft eine Ergebnisprüfung.' : scope.planningDiscussion ? 'Es läuft eine Planbesprechung.' : 'Die Auftrags- oder Fortsetzungsrechte erlauben keine Änderungen.'} browser_open und Browseraktionen sind hier gesperrt. Fehlt eine Browsersitzung, den konkreten Blocker berichten; Status- oder DOM-Abfragen erzeugen keine Sitzung. Keine Umgehung über andere Werkzeuge. Ein neuer Ausführungsauftrag muss die benötigten Rechte besitzen; ungeklärte frühere Wirkungen bleiben zu prüfen.`
         : ''
-  const recoveryRestriction = scope.unavailableRecoveryTool
-    ? ` Der empfohlene Wiederherstellungsschritt ${scope.unavailableRecoveryTool} ist im erlaubten Werkzeugpool dieses Auftrags nicht verfügbar. Nicht erneut suchen oder unverändert prüfen, sondern diese fehlende Fähigkeit berichten; keine andere Anwendung als Ersatz steuern.`
-    : ''
+  const recoveryRestriction =
+    (scope.unavailableRecoveryTool
+      ? ` Der empfohlene Wiederherstellungsschritt ${scope.unavailableRecoveryTool} ist im erlaubten Werkzeugpool dieses Auftrags nicht verfügbar. Nicht erneut suchen oder unverändert prüfen, sondern diese fehlende Fähigkeit berichten; keine andere Anwendung als Ersatz steuern.`
+      : '') +
+    (scope.imageSource
+      ? ` Angefragte Bildquelle: ${scope.imageSource}. Kameraaufnahmen nur manuell über „Medien → Kamera starten“. Verwende für Bildschirm- und Browseraufnahmen ausschließlich die passende Quelle. Ein erfolgreicher Statusaufruf belegt keine Aufnahme.`
+      : '')
   if (!names) {
     return `${RUNTIME_TOOLS_MARKER} Für diese Anfrage sind keine Tools verfügbar.${restriction}${recoveryRestriction} Antworte ausschließlich textlich anhand des übergebenen Kontexts. Behaupte keine aktuelle Geräteanalyse, Erinnerungssuche oder ausgeführte Änderung. Diese Einschränkung ersetzt ältere Aussagen über verfügbare Fähigkeiten.`
   }
@@ -601,6 +610,8 @@ function outcomeMessage(toolCallId: string, toolName: string, outcome: Outcome):
 
 function redactedOutcome(outcome: Outcome): Outcome {
   if (!outcome.ok) {
+    const code = desktopControlCode(outcome.output)
+    if (code) return { ok: false, error: desktopControlError(code), output: { code } }
     return { ok: false, error: 'Lokale Tool-Details wurden aus Datenschutzgründen nicht gespeichert.' }
   }
 
@@ -776,6 +787,8 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
     [...opts.baseMessages].reverse().find(message => message.role === 'user')?.content ??
     ''
   const planningDiscussion = isPlanningDiscussion(latestUserMessage)
+  const imageSource =
+    opts.imageSource ?? (opts.workflowScope || planningDiscussion ? undefined : requestedImageSource(latestUserMessage))
   const requestedToolChoice = planningDiscussion && opts.toolChoice === 'required' ? 'auto' : opts.toolChoice
   const disabledTools = new Set(opts.disabledTools ?? [])
   const additionalTools = new Map<string, ToolDef>()
@@ -794,6 +807,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
   ].filter(
     description =>
       !disabledTools.has(description.function.name) &&
+      imageSourceAllowsTool(imageSource, description.function.name) &&
       (!opts.workflowScope || WORKFLOW_WORKCOPY_TOOLS.has(description.function.name)) &&
       (!resolveTool(description.function.name)?.workspaceOnly || !!opts.workspaceScope) &&
       opts.toolAccess !== 'none' &&
@@ -1449,12 +1463,14 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
       message => message.role === 'tool' && message.name === 'context_read_history'
     )
     const recoveryTools = toolRecovery.preferredTools()
+    const sourceStatus =
+      imageSource === 'desktop' ? 'os_control_status' : imageSource === 'browser' ? 'browser_status' : undefined
     const availableTools = focused
       ? focused.select(
           eligibleTools,
           toolStatistics,
           planningWindow <= 12_288 && retainingArchivePage ? 6 : 8,
-          recoveryTools
+          sourceStatus ? [...recoveryTools, sourceStatus] : recoveryTools
         )
       : eligibleTools
     if (!resolvedRoute.externalOneShot) {
@@ -1464,6 +1480,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
         planningDiscussion,
         reviewingGoal: reviewingGoal(),
         unavailableRecoveryTool: recoveryTools.find(name => !eligibleTools.some(tool => tool.function.name === name)),
+        imageSource,
       })
       // Replace this bounded numeric/name map every round; never accumulate history copies.
       const mappedTools = [
@@ -2133,6 +2150,20 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
             executed: false,
             access: workToolAccess ?? (reviewingGoal() ? 'read-only' : 'scoped'),
           },
+        }
+        toolFailures++
+        toolOutcomes.push({ name: call.name, outcome })
+        recordOutcome(projectId, call.id, call.name, 'rejected', outcome, dataHandling, res.requestId)
+        messages.push(outcomeMessage(call.id, call.name, outcome))
+        await emitCheckpoint(safeProgressCheckpoint())
+        continue
+      }
+
+      if (!imageSourceAllowsTool(imageSource, call.name, call.arguments)) {
+        const outcome: Outcome = {
+          ok: false,
+          error: 'Die Aufnahmequelle dieses Werkzeugs stimmt nicht mit dem Auftrag überein.',
+          output: { code: 'image_source_mismatch', phase: 'preflight', effect: 'not_started', executed: false },
         }
         toolFailures++
         toolOutcomes.push({ name: call.name, outcome })
@@ -2946,9 +2977,12 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
       } catch (e: any) {
         if (e instanceof ChatEffectJournalError || e instanceof ToolExecutionAuthorityError) throw e
         if (execution.signal.aborted) throw new DOMException('Aborted', 'AbortError')
-        const failure = call.name.startsWith('browser_')
-          ? browserFailureOutcome(e)
-          : { ok: false, error: e?.message ?? String(e) }
+        const failure =
+          e instanceof ToolPreflightError
+            ? e.outcome()
+            : call.name.startsWith('browser_')
+              ? browserFailureOutcome(e)
+              : { ok: false, error: e?.message ?? String(e) }
         const outcome = toolRecovery.record(call.name, executionArguments, failure)
         // A tool's own error text can quote device-local data as well.
         const visibleOutcome = modelOutcome(tool, outcome)

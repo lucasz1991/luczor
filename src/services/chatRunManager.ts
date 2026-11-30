@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import type { AppState } from '@/state/types'
 import { finishChatActivity } from '@/services/chatActivity'
 import { waitForRuntimeDrain, type NativeStopAcknowledgement } from '@/services/runs/drain'
+import { interruptionCode, unexpectedInferenceInterruption } from '@/services/inference/interruption'
 
 export type ChatRunState =
   'queued' | 'running' | 'waiting_resource' | 'waiting_approval' | 'interrupted' | 'completed' | 'failed' | 'cancelled'
@@ -119,8 +120,19 @@ export type ChatRunHandle = {
   readonly signal: AbortSignal
   setMessage(messageId: string): Promise<void>
   setWaiting(waiting: 'resource' | 'approval' | null): Promise<void>
-  interrupt(summary: string): Promise<void>
+  interrupt(summary: string, code?: string): Promise<void>
 }
+type TerminalState = Extract<ChatRunState, 'cancelled' | 'failed' | 'interrupted' | 'completed'>
+export type ChatRunTerminal = {
+  runId: string
+  conversationId: string
+  projectId: string
+  status: TerminalState
+  code?: string
+  durationMs: number
+  journalRevision: number
+}
+type TerminalObserver = (event: ChatRunTerminal) => Promise<void>
 type OwnedRun = {
   record: ChatRunRecord
   controller: AbortController
@@ -130,7 +142,9 @@ type OwnedRun = {
   writes: Promise<void>
   drained: Promise<void>
   drain: () => void
-  finishState?: ChatRunState
+  finishState?: TerminalState
+  finishCode?: string
+  onTerminal?: TerminalObserver
   detached?: boolean
   stoppingQueued?: boolean
   slotSequence: number
@@ -174,6 +188,25 @@ export function createChatRunManager(journal: ChatRunJournal, concurrency = 4) {
     })
     job.writes = operation.catch(() => undefined)
     return operation
+  }
+  const settle = async (job: OwnedRun, status: TerminalState, error?: unknown) => {
+    await update(job, { state: status })
+    if (job.detached || !job.onTerminal || job.record.state !== status) return
+    const code =
+      status === 'cancelled'
+        ? interruptionCode(job.controller.signal)
+        : (job.finishCode ?? unexpectedInferenceInterruption(error)?.code)
+    await job
+      .onTerminal({
+        runId: job.record.runId,
+        conversationId: job.record.conversationId,
+        projectId: job.record.projectId,
+        status,
+        ...(code ? { code } : {}),
+        durationMs: Math.max(0, job.record.updatedAt - job.record.createdAt),
+        journalRevision: job.record.revision,
+      })
+      .catch(() => undefined)
   }
   const pump = () => {
     if (admissionPaused || runningSlots.size >= concurrency) return
@@ -240,29 +273,30 @@ export function createChatRunManager(journal: ChatRunJournal, concurrency = 4) {
               if (job.detached) throw new DOMException('Lauf nicht mehr aktiv.', 'AbortError')
               await update(job, { state: 'running' })
             },
-            interrupt: async summary => {
+            interrupt: async (summary, code) => {
               job.finishState = 'interrupted'
+              job.finishCode = code
               await update(job, { checkpoint: { ...job.record.checkpoint, summary: summary.slice(0, 6000) } })
             },
           })
-          await update(job, { state: job.controller.signal.aborted ? 'cancelled' : (job.finishState ?? 'completed') })
+          await settle(job, job.controller.signal.aborted ? 'cancelled' : (job.finishState ?? 'completed'))
           job.resolve(result)
         } catch (error) {
-          await update(job, {
-            state: job.controller.signal.aborted ? 'cancelled' : (job.finishState ?? 'failed'),
-          }).catch(() => {
-            // The durable record remains recoverable on next launch. Do not keep
-            // a dead process spinning in this session when storage is unavailable.
-            if (!job.detached)
-              publish({
-                ...job.record,
-                state: 'interrupted',
-                checkpoint: {
-                  ...job.record.checkpoint,
-                  summary: 'Auftrag beendet; das lokale Laufjournal konnte nicht aktualisiert werden.',
-                },
-              })
-          })
+          await settle(job, job.controller.signal.aborted ? 'cancelled' : (job.finishState ?? 'failed'), error).catch(
+            () => {
+              // The durable record remains recoverable on next launch. Do not keep
+              // a dead process spinning in this session when storage is unavailable.
+              if (!job.detached)
+                publish({
+                  ...job.record,
+                  state: 'interrupted',
+                  checkpoint: {
+                    ...job.record.checkpoint,
+                    summary: 'Auftrag beendet; das lokale Laufjournal konnte nicht aktualisiert werden.',
+                  },
+                })
+            }
+          )
           job.reject(error)
         } finally {
           if (!job.detached) {
@@ -279,7 +313,7 @@ export function createChatRunManager(journal: ChatRunJournal, concurrency = 4) {
   const cancelQueued = (job: OwnedRun) => {
     if (executing.has(job.record.runId) || job.stoppingQueued) return
     job.stoppingQueued = true
-    void update(job, { state: 'cancelled' })
+    void settle(job, 'cancelled')
       .catch(() => undefined)
       .finally(() => {
         if (job.detached) return
@@ -335,7 +369,8 @@ export function createChatRunManager(journal: ChatRunJournal, concurrency = 4) {
     async submit<Result>(
       input: Pick<ChatRunRecord, 'principalId' | 'projectId' | 'conversationId' | 'deviceId'> & { runId?: string },
       start: (handle: ChatRunHandle) => Promise<Result>,
-      signal?: AbortSignal
+      signal?: AbortSignal,
+      onTerminal?: TerminalObserver
     ): Promise<Result> {
       if (admissionPaused) throw new Error('Chatläufe sind gestoppt. Ausführung ausdrücklich wieder erlauben.')
       signal?.throwIfAborted()
@@ -397,6 +432,7 @@ export function createChatRunManager(journal: ChatRunJournal, concurrency = 4) {
             start,
             resolve: value => resolve(value as Result),
             reject,
+            onTerminal,
             writes: Promise.resolve(),
             drained,
             drain,

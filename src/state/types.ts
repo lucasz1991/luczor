@@ -12,6 +12,8 @@ export type MessageVisibility = 'visible' | 'hidden'
 
 export type MessageMeta = {
   runId?: Id
+  /** Host-provided action for a visual prerequisite that the user can resolve. */
+  imageSourceAction?: 'camera' | 'monitor'
   /** Local reference to a durable research archive; evidence is not stored in the transcript. */
   researchRunId?: Id
   conversationId?: Id

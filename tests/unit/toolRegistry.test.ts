@@ -203,8 +203,8 @@ const TOOL_CONTRACT = [
 // memory_recall now documents host-bound local/private versus external/shared retrieval.
 // These aggregate baselines also predate repository tools and fs_read's file_ref contract.
 // Keep that drift visible; browser-only changes are verified independently below.
-const TOOL_SCHEMA_SHA256 = 'ce26128b50cf686a2b7e0a3766b4669931224e0bd007c42e2af68e0b5c06a059'
-const CORE_TOOL_SCHEMA_SHA256 = 'd21feb277dbf7115b9fc1e9efd537820cae0d84b46426691c8bfd0b8b769388b'
+const TOOL_SCHEMA_SHA256 = 'f336e4ed9ffb3c9f73c42af81992de810e970648f431734d6ac339962e663082'
+const CORE_TOOL_SCHEMA_SHA256 = '1d87534f6026d88d58894ed504e3f335904d9b21bd7e351760adbcf748e151e0'
 const PROJECT_CONTEXT = { projectId: 'project-1' }
 
 describe('tool registry contract', () => {
@@ -439,7 +439,7 @@ describe('tool registry contract', () => {
     })
   })
 
-  it('keeps the original project/desktop tools unchanged while adding six guarded workspace tools', () => {
+  it('pins the project and desktop tool contracts, including the guarded workspace tools', () => {
     const coreTools = toOpenAITools().filter(
       tool =>
         !getTool(tool.function.name)?.workspaceOnly &&
@@ -930,6 +930,8 @@ describe('tool registry contract', () => {
           { title: 'Browser', focused: false },
         ]
       if (command === 'capture_screen') return { base64: 'aW1hZ2U=', mime: 'image/png', width: 640, height: 480 }
+      if (command === 'desktop_control_status')
+        return { config: { monitor: { id: 7, name: 'Test' }, revision: 1 }, selectedAvailable: true }
       if (command === 'system_metrics') return { cpu: 4 }
       return null
     })

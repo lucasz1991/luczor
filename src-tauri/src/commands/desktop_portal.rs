@@ -490,8 +490,45 @@ pub(crate) fn pointer_ready() -> bool {
             })
         })
 }
+// PipeWire node IDs are session-local. Match the compositor's confirmed monitor geometry
+// and refuse missing or ambiguous mappings instead of using a different stream.
+fn selected_capture_stream<'a>(
+    streams: &'a [Stream],
+    monitor: &crate::commands::system::MonitorInfo,
+) -> Result<&'a Stream, &'static str> {
+    let mut matched = streams.iter().filter(|stream| {
+        stream.position == Some((monitor.x, monitor.y))
+            && stream.size.is_some_and(|(width, height)| {
+                width > 0
+                    && height > 0
+                    && monitor.width == width as u32
+                    && monitor.height == height as u32
+            })
+    });
+    let stream = matched.next().ok_or("desktop_portal_monitor_unverified")?;
+    if matched.next().is_some() {
+        return Err("desktop_portal_monitor_unverified");
+    }
+    Ok(stream)
+}
+
+pub(crate) fn capture_readiness(
+    monitor: &crate::commands::system::MonitorInfo,
+) -> Result<(), &'static str> {
+    let lock = SESSION
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| "desktop_portal_busy")?;
+    let session = lock.as_ref().ok_or("desktop_portal_consent_required")?;
+    admit(&session.execution, false)
+        .and_then(|lease| lease.check())
+        .map_err(|_| "desktop_portal_consent_required")?;
+    selected_capture_stream(&session.streams, monitor).map(|_| ())
+}
+
 pub(crate) fn capture(
-    requested: Option<u32>,
+    monitor: &crate::commands::system::MonitorInfo,
+    gate: Option<&crate::commands::execution::ExecutionLease>,
 ) -> Result<crate::commands::system::ScreenCapture, String> {
     let (connection, path, execution, stream, generation) = {
         let lock = SESSION
@@ -500,12 +537,7 @@ pub(crate) fn capture(
             .map_err(|_| "desktop_portal_busy")?;
         let session = lock.as_ref().ok_or("desktop_portal_consent_required")?;
         admit(&session.execution, false)?.check()?;
-        let stream = match requested {
-            Some(id) => session.streams.iter().find(|s| s.node == id),
-            None => session.streams.first(),
-        }
-        .cloned()
-        .ok_or("desktop_portal_stream_unavailable")?;
+        let stream = selected_capture_stream(&session.streams, monitor)?.clone();
         (
             session.connection.clone(),
             session.path.clone(),
@@ -527,7 +559,15 @@ pub(crate) fn capture(
             &(&path, HashMap::<String, Value>::new()),
         )
         .map_err(|_| "desktop_portal_pipewire_unavailable")?;
+    if let Some(gate) = gate {
+        gate.check()
+            .map_err(|_| "desktop_control_execution_interrupted")?;
+    }
     let bytes = crate::commands::desktop_pipewire::capture(fd.into(), stream.node, stream.serial)?;
+    if let Some(gate) = gate {
+        gate.check()
+            .map_err(|_| "desktop_control_execution_interrupted")?;
+    }
     admit(&execution, false)?.check()?;
     if GENERATION.load(Ordering::Acquire) != generation {
         return Err("desktop_portal_capture_session_changed".into());
@@ -555,20 +595,53 @@ pub(crate) fn capture(
         width,
         height,
         monitor: crate::commands::system::MonitorInfo {
-            id: stream.node,
-            name: "Wayland Portal".into(),
+            id: monitor.id,
+            name: monitor.name.clone(),
             x,
             y,
             width: logical_width as u32,
             height: logical_height as u32,
             scale_factor: width as f32 / logical_width as f32,
-            primary: true,
+            primary: monitor.primary,
         },
     })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_requires_one_geometry_match_and_does_not_treat_the_monitor_id_as_a_node() {
+        let monitor = crate::commands::system::MonitorInfo {
+            id: 23,
+            name: "Display".into(),
+            x: -800,
+            y: 0,
+            width: 800,
+            height: 600,
+            scale_factor: 1.0,
+            primary: false,
+        };
+        let wrong_stream = Stream {
+            node: 23,
+            serial: None,
+            position: Some((0, 0)),
+            size: Some((800, 600)),
+        };
+        let right_stream = Stream {
+            node: 77,
+            position: Some((-800, 0)),
+            ..wrong_stream.clone()
+        };
+        assert!(selected_capture_stream(&[wrong_stream.clone()], &monitor).is_err());
+        assert_eq!(
+            selected_capture_stream(&[wrong_stream, right_stream.clone()], &monitor)
+                .unwrap()
+                .node,
+            77
+        );
+        assert!(selected_capture_stream(&[right_stream.clone(), right_stream], &monitor).is_err());
+    }
     #[test]
     fn keysyms_preserve_unicode_and_supported_modifiers() {
         assert_eq!(keysym(enigo::Key::Unicode('\u{df}')).unwrap(), 0xdf);

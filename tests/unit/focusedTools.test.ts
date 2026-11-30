@@ -25,6 +25,24 @@ const pool = [
   'browser_dom_scan',
 ].map(name => ({ type: 'function' as const, function: { name, description: name, parameters: { type: 'object' } } }))
 describe('focused local tool context', () => {
+  it('reuses an equivalent empty catalog search and keeps explicit selection available', async () => {
+    const focus = focusedTools('Kamera prüfen')
+    focus.select(pool)
+    const context = { projectId: 'project' }
+    expect(await focus.selector.execute({ query: 'kamera webcam' }, context)).toMatchObject({
+      total: 0,
+      code: 'tool_catalog_no_match',
+      nextOffset: null,
+    })
+    expect(await focus.selector.execute({ query: 'camera' }, context)).toMatchObject({
+      total: 0,
+      code: 'tool_catalog_no_match',
+      reused: true,
+    })
+    expect(await focus.selector.execute({ names: ['browser_status'] }, context)).toMatchObject({
+      selected: ['browser_status'],
+    })
+  })
   it.each([6, 8])('keeps opening and scanning available for an internal browser task at budget %s', async budget => {
     const { toOpenAITools } = await import('@/services/tools/registry')
     const delegation = ['agent_assist', 'agent_assist_status', 'agent_assist_stop'].map(name => ({

@@ -25,6 +25,17 @@ const archiveText = (message: WireMessage) =>
     ? JSON.stringify({ content: message.content, tool_calls: message.tool_calls })
     : message.content
 
+function catalogQueryKey(query: string): string {
+  const words =
+    query
+      .normalize('NFKC')
+      .toLowerCase()
+      .match(/[\p{L}\p{N}_]+/gu) ?? []
+  return [...new Set(words.map(word => (/^(?:kamera|camera|webkamera|webcam)$/u.test(word) ? 'camera' : word)))]
+    .sort()
+    .join(' ')
+}
+
 /** Selection only: the caller supplies its already authorized tool pool. */
 export function focusedTools(
   objective: string,
@@ -36,6 +47,7 @@ export function focusedTools(
   let pool: Definition[] = []
   let usage: ToolUsage[] = []
   let discoveryCalls = 0
+  const catalogSearches = new Map<string, ReturnType<typeof searchToolCatalog>>()
   const selector: ToolDef = {
     name: 'tools_select',
     category: 'app',
@@ -80,13 +92,24 @@ export function focusedTools(
       const categories = toolCategoryMap(pool)
       if (category && !categories.some(node => node.id === category)) throw new Error('Kategorie nicht verfügbar.')
       if (names.length) requested = [...new Set(names as string[])]
-      const matches = searchToolCatalog(pool, String(args.query ?? ''), category)
+      const query = String(args.query ?? '')
+      const key = query.trim()
+        ? JSON.stringify([category, catalogQueryKey(query), pool.map(tool => tool.function.name)])
+        : ''
+      const cached = key ? catalogSearches.get(key) : undefined
+      const matches = cached ?? searchToolCatalog(pool, query, category)
+      if (key && !cached) {
+        if (catalogSearches.size >= 16) catalogSearches.delete(catalogSearches.keys().next().value!)
+        catalogSearches.set(key, matches)
+      }
       const page: ToolCatalogPage = {
         catalog: 'luczor-tools-v1',
         selected: requested,
         offset: Number(offset),
         total: matches.length,
         nextOffset: Number(offset) + 16 < matches.length ? Number(offset) + 16 : null,
+        ...(cached && Number(offset) === 0 && !names.length ? { reused: true } : {}),
+        ...(query.trim() && matches.length === 0 ? { code: 'tool_catalog_no_match' as const } : {}),
         available: matches.slice(Number(offset), Number(offset) + 16).map(({ tool, meta }) => ({
           name: tool.function.name,
           description: tool.function.description?.slice(0, 110),
@@ -102,11 +125,13 @@ export function focusedTools(
           : {}),
         guidance: names.length
           ? 'Selected schemas are available next round. Call the selected tool; selection itself performed no action.'
-          : Number(offset) >= matches.length && matches.length > 0
-            ? 'Offset exceeds results. Restart at offset=0; then use nextOffset exactly.'
-            : discoveryCalls >= 3
-              ? 'Repeated discovery without another tool call. Select exact available names, then call them. If no suitable tool exists, explain the missing capability; do not invent IDs.'
-              : 'Copy available names into tools_select(names), then call the selected tool. nextOffset=null ends this search.',
+          : query.trim() && matches.length === 0
+            ? 'No tool matches this request. Report the missing capability or use a known manual action. Repeating synonymous queries will not enable tools.'
+            : Number(offset) >= matches.length && matches.length > 0
+              ? 'Offset exceeds results. Restart at offset=0; then use nextOffset exactly.'
+              : discoveryCalls >= 3
+                ? 'Repeated discovery without another tool call. Select exact available names, then call them. If no suitable tool exists, explain the missing capability; do not invent IDs.'
+                : 'Copy available names into tools_select(names), then call the selected tool. nextOffset=null ends this search.',
       }
       return compactToolCatalog(page, 1500)
     },

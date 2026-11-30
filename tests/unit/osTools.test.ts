@@ -14,6 +14,12 @@ const MONITORS = [
   { id: 7, name: 'Left', x: -1920, y: 0, width: 1920, height: 1080, scale_factor: 1, primary: false },
   { id: 9, name: 'Main', x: 0, y: 0, width: 3840, height: 2160, scale_factor: 1.5, primary: true },
 ]
+const READY_CONTROL = {
+  config: { revision: 17, monitor: { id: 7, name: 'Left' } },
+  monitors: MONITORS,
+  selectedAvailable: true,
+  captureBlocker: null,
+}
 
 function execute(name: string, args: Record<string, unknown> = {}) {
   const tool = osTools.find(candidate => candidate.name === name)
@@ -132,17 +138,22 @@ describe('native computer perception and input contracts', () => {
   })
 
   it('selects an explicit monitor but keeps image bytes out of model output', async () => {
-    mocks.invoke.mockResolvedValue({
+    const screenshot = {
       base64: 'aW1hZ2U=',
       mime: 'image/png',
       width: 1920,
       height: 1080,
       monitor: MONITORS[0],
-    })
+    }
+    mocks.invoke.mockImplementation(async command =>
+      command === 'desktop_control_status' ? READY_CONTROL : command === 'capture_screen' ? screenshot : undefined
+    )
 
     const result = await execute('os_screen_capture', { monitor_id: 7 })
 
-    expect(mocks.invoke).toHaveBeenCalledWith('capture_screen', { payload: { monitorId: 7 } })
+    expect(mocks.invoke).toHaveBeenCalledWith('capture_screen', {
+      payload: { monitorId: 7, expectedRevision: 17, execution: expect.any(Object) },
+    })
     expect(result).toEqual({
       captured: true,
       width: 1920,
@@ -156,9 +167,38 @@ describe('native computer perception and input contracts', () => {
 
   it('clears an old screenshot if the selected monitor disappears', async () => {
     lastScreenshot.value = 'data:image/png;base64,older-image'
-    mocks.invoke.mockRejectedValue(new Error('Selected monitor is no longer available'))
+    mocks.invoke.mockImplementation(async command =>
+      command === 'desktop_control_status'
+        ? { ...READY_CONTROL, selectedAvailable: false, captureBlocker: 'desktop_control_monitor_unavailable' }
+        : undefined
+    )
 
-    await expect(execute('os_screen_capture', { monitor_id: 7 })).rejects.toThrow('no longer available')
+    await expect(execute('os_screen_capture', { monitor_id: 7 })).resolves.toMatchObject({
+      ok: false,
+      code: 'desktop_control_monitor_unavailable',
+      phase: 'preflight',
+      effect: 'not_started',
+    })
+    expect(mocks.invoke.mock.calls.some(([name]) => name === 'capture_screen')).toBe(false)
+    expect(lastScreenshot.value).toBeNull()
+  })
+
+  it('keeps the native preflight reason if the binding changes after the advisory status', async () => {
+    mocks.invoke.mockImplementation(async command => {
+      if (command === 'desktop_control_status') return READY_CONTROL
+      if (command === 'capture_screen')
+        throw Object.assign(new Error('Binding changed'), {
+          code: 'desktop_control_config_changed',
+          phase: 'preflight',
+          effect: 'not_started',
+        })
+    })
+    await expect(execute('os_screen_capture')).resolves.toMatchObject({
+      ok: false,
+      code: 'desktop_control_config_changed',
+      phase: 'preflight',
+      executed: false,
+    })
     expect(lastScreenshot.value).toBeNull()
   })
 

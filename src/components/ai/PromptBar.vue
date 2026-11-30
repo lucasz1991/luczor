@@ -88,7 +88,7 @@ const modeOptions = computed<DropdownOption<LuczorMode>[]>(() => [
         {
           value: 'unrestricted' as const,
           label: 'Vollzugriff',
-          description: 'Werkzeuge ohne Rückfrage – nur nach ausdrücklicher Freigabe.',
+          description: 'Freigeschaltete Werkzeuge ohne Einzelbestätigung. Auftrags- und Gerätevoraussetzungen gelten.',
           tone: 'danger' as const,
         },
       ]

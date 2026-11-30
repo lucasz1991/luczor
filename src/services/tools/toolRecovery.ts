@@ -210,8 +210,36 @@ function stableData(value: unknown): string {
   )
 }
 
+const screenBlockers = new Set([
+  'desktop_control_config_changed',
+  'desktop_control_monitor_required',
+  'desktop_control_monitor_unavailable',
+  'desktop_control_monitor_ambiguous',
+  'desktop_control_monitors_unavailable',
+  'desktop_control_capture_outside_selected_monitor',
+  'desktop_portal_consent_required',
+  'desktop_portal_monitor_unverified',
+])
+
+function prerequisiteKey(name: string, args: Record<string, unknown>): string | undefined {
+  if (name.startsWith('fs_')) return 'workspace'
+  if (name === 'os_screen_capture' || (name === 'image_analyze' && args.action === 'capture')) return 'screen'
+  if (name === 'agent_assist') return stableData(['assistance', args.target, args.device_id])
+  return undefined
+}
+
+function listingPath(args: Record<string, unknown>): string {
+  return (
+    (typeof args.path === 'string' ? args.path.trim().split(/[\\/]+/u) : [])
+      .filter(component => component && component !== '.')
+      .join('/') || '.'
+  )
+}
+
 /** Per-run recovery budget. Argument guessing does not reset a failing browser path. */
 export class ToolRecoveryGuard {
+  private readonly prerequisiteBlocks = new Map<string, Outcome>()
+  private readonly unavailableListings = new Map<string, Outcome>()
   private browserFailures = 0
   private browserRecovery?: Recovery
   private missingSessionObservations = 0
@@ -276,10 +304,23 @@ export class ToolRecoveryGuard {
     if (this.browserRecovery?.code === 'browser_observation_repeated') return []
     if (this.uncertainBrowserOutcome) return ['browser_dom_scan']
     const next = this.browserRecovery?.next_tool
-    return next && this.canOffer(next) ? [next] : []
+    const candidates = [
+      next,
+      ...[...this.prerequisiteBlocks.values()].map(outcome => details(outcome.output)?.next_tool),
+    ]
+    return [...new Set(candidates)].filter((name): name is string => typeof name === 'string' && this.canOffer(name))
   }
 
   canOffer(name: string): boolean {
+    if (this.uncertainBrowserOutcome && browserEffects.has(name) && name !== 'browser_close') return false
+    if (name.startsWith('fs_') && this.prerequisiteBlocks.has('workspace')) return false
+    if (name === 'os_screen_capture' && this.prerequisiteBlocks.has('screen')) return false
+    if (
+      !this.uncertainBrowserOutcome &&
+      this.missingSessionObservations > 0 &&
+      (name === 'browser_screenshot' || name === 'browser_dom_read')
+    )
+      return false
     if (
       !this.uncertainBrowserOutcome &&
       this.missingSessionObservations >= 3 &&
@@ -299,6 +340,22 @@ export class ToolRecoveryGuard {
   }
 
   blocked(name: string, args: Record<string, unknown>): Outcome | undefined {
+    const prerequisite = prerequisiteKey(name, args)
+    const blocker = prerequisite ? this.prerequisiteBlocks.get(prerequisite) : undefined
+    if (blocker) {
+      return {
+        ...blocker,
+        output: {
+          ...details(blocker.output),
+          repeated: true,
+          guidance: 'Die Voraussetzung fehlt weiterhin. Für diesen Lauf denselben Aufruf nicht wiederholen.',
+        },
+      }
+    }
+    if (name === 'fs_list') {
+      const previous = this.unavailableListings.get(listingPath(args))
+      if (previous) return { ...previous, output: { ...details(previous.output), executed: false, repeated: true } }
+    }
     const repeated = this.repeatedRead(name, args)
     if (repeated) return repeated
     if (name === 'fs_read' && this.fileSelectionFailures >= 2) {
@@ -370,6 +427,11 @@ export class ToolRecoveryGuard {
 
   record(name: string, args: Record<string, unknown>, outcome: Outcome, mutating = false): Outcome {
     if (outcome.ok) {
+      const readiness = details(outcome.output)
+      if (name === 'workspace_get' && readiness?.bound === true && readiness.status === 'ready')
+        this.prerequisiteBlocks.delete('workspace')
+      if (name === 'os_control_status' && readiness?.selectedAvailable === true && !readiness.code)
+        this.prerequisiteBlocks.delete('screen')
       const observation = actionObservation(name, outcome.output)
       if (['browser_dom_scan', 'browser_dom_read'].includes(name) || observation?.status === 'ok')
         this.failedBrowserObservations.clear()
@@ -384,6 +446,7 @@ export class ToolRecoveryGuard {
         if (this.browserRecovery?.code === 'workflow_browser_session_unavailable') this.browserRecovery = undefined
       }
       if (mutating || name === 'fs_read') this.reads.clear()
+      if (mutating) this.unavailableListings.clear()
       if (repeatedReads.has(name)) {
         const key = stableData([name, args])
         const signature = stableData(outcome.output)
@@ -456,6 +519,37 @@ export class ToolRecoveryGuard {
         }
       }
       return outcome
+    }
+    if (name === 'fs_list' && outcome.error === 'Project path does not exist or cannot be resolved.') {
+      const path = listingPath(args)
+      const unavailable = {
+        ok: false,
+        error: 'Dieses Verzeichnis fehlt im zugeordneten Projektordner.',
+        output: {
+          code: 'workspace_directory_unavailable',
+          phase: 'preflight',
+          effect: 'not_started',
+          ...(path !== '.' ? { next_tool: 'fs_list', next_arguments: { path: '.' } } : {}),
+        },
+      }
+      if (this.unavailableListings.size >= 16)
+        this.unavailableListings.delete(this.unavailableListings.keys().next().value!)
+      this.unavailableListings.set(path, unavailable)
+      return unavailable
+    }
+    const output = details(outcome.output)
+    const key = prerequisiteKey(name, args)
+    const code = output?.code
+    if (
+      key &&
+      output?.effect === 'not_started' &&
+      ((key === 'workspace' && (code === 'workspace_not_bound' || code === 'workspace_unavailable')) ||
+        (key === 'screen' && typeof code === 'string' && screenBlockers.has(code)) ||
+        (name === 'agent_assist' && code === 'agent_target_unavailable'))
+    ) {
+      if (this.prerequisiteBlocks.size >= 16)
+        this.prerequisiteBlocks.delete(this.prerequisiteBlocks.keys().next().value!)
+      this.prerequisiteBlocks.set(key, outcome)
     }
     const classified = recovery(name, outcome)
     if (!classified) return outcome

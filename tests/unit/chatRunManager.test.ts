@@ -8,6 +8,7 @@ import {
 import { DEFAULT_STATE } from '@/state/defaults'
 import { createChatActivity } from '@/services/chatActivity'
 import { createGoalRunState } from '@/services/goals/autonomousGoal'
+import { executionAbortReason } from '@/services/inference/interruption'
 
 function deferred() {
   let resolve!: () => void
@@ -19,6 +20,40 @@ function deferred() {
 const input = (conversationId: string) => ({ principalId: 'person', projectId: 'project', conversationId })
 
 describe('persistent chat run owner', () => {
+  it('reports a correlated user stop after the matched journal record commits', async () => {
+    const journal = createChatRunJournal(false)
+    const manager = createChatRunManager(journal)
+    const started = deferred()
+    const observer = vi.fn(async event => {
+      expect((await journal.list('person')).find(entry => entry.runId === 'camera-run')).toMatchObject({
+        state: 'cancelled',
+        revision: event.journalRevision,
+      })
+    })
+    const outcome = manager
+      .submit(
+        { ...input('camera'), runId: 'camera-run' },
+        async handle => {
+          started.resolve()
+          await new Promise<void>(resolve => handle.signal.addEventListener('abort', () => resolve(), { once: true }))
+          handle.signal.throwIfAborted()
+        },
+        undefined,
+        observer
+      )
+      .catch(() => undefined)
+    await started.promise
+    await manager.stop('camera-run', executionAbortReason('user_stop'))
+    await outcome
+    expect(observer).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        runId: 'camera-run',
+        conversationId: 'camera',
+        status: 'cancelled',
+        code: 'user_stop',
+      })
+    )
+  })
   it('does not publish a delayed recovery transition after its account boundary changed', async () => {
     const storage = createChatRunJournal(false)
     const old = {

@@ -63,9 +63,12 @@ pub async fn wf_image_action(
             window,
             Some(super::system::ScreenCapturePayload {
                 monitor_id: input.monitor_id,
+                expected_revision: None,
+                execution: Some(payload.execution),
             }),
         )
-        .await?;
+        .await
+        .map_err(|error| error.code)?;
         use base64::Engine;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(capture.base64)

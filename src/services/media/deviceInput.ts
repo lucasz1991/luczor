@@ -2,6 +2,35 @@ import { ref, shallowRef } from 'vue'
 
 type InputKind = 'video' | 'audio'
 
+export function deviceInputOptions(
+  devices: ReadonlyArray<Pick<MediaDeviceInfo, 'deviceId' | 'kind' | 'label'>>,
+  kind: 'videoinput' | 'audioinput'
+) {
+  const choices = devices
+    .filter(device => device.kind === kind && device.deviceId)
+    .map((device, index) => ({
+      deviceId: device.deviceId,
+      label: device.label.trim() || `${kind === 'videoinput' ? 'Kamera' : 'Mikrofon'} ${index + 1}`,
+    }))
+  const counts = new Map<string, number>()
+  for (const item of choices) counts.set(item.label, (counts.get(item.label) ?? 0) + 1)
+  const number = new Map<string, number>()
+  return choices.map(item => {
+    if (counts.get(item.label) === 1) return item
+    let ordinal = (number.get(item.label) ?? 0) + 1
+    while (counts.has(`${item.label} (${ordinal})`)) ordinal++
+    number.set(item.label, ordinal)
+    return { deviceId: item.deviceId, label: `${item.label} (${ordinal})` }
+  })
+}
+
+export function deviceStartLabel(kind: InputKind, permission?: PermissionState): string {
+  const device = kind === 'video' ? 'Kamera' : 'Mikrofon'
+  if (permission === 'granted') return `${device} wird gestartet · Freigabe gespeichert`
+  if (permission === 'denied') return `${device} wird angefragt · Zugriff im Profil gesperrt`
+  return `${device} wird angefragt…`
+}
+
 /** Wry 0.55.1 on macOS grants capture to every WebView origin after OS approval. */
 export function captureSupported(native: boolean, buildPlatform: string | undefined, browserPlatform: string): boolean {
   return !native || !(/^(?:darwin|macos)$/i.test(buildPlatform ?? '') || /^Mac/i.test(browserPlatform))

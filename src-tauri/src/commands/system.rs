@@ -117,6 +117,7 @@ pub async fn list_monitors(
     monitors.iter().map(monitor_info).collect()
 }
 
+#[cfg(test)]
 fn select_monitor_index(
     monitors: &[MonitorInfo],
     requested_id: Option<u32>,
@@ -137,6 +138,8 @@ fn select_monitor_index(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScreenCapturePayload {
     pub monitor_id: Option<u32>,
+    pub expected_revision: Option<u64>,
+    pub execution: Option<super::execution::ExecutionPermit>,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,33 +151,108 @@ pub struct ScreenCapture {
     pub monitor: MonitorInfo,
 }
 
-/// Capture the primary or explicitly selected monitor as a PNG (base64).
+#[derive(Debug, Serialize)]
+pub struct ScreenCaptureFailure {
+    pub code: String,
+    phase: &'static str,
+    effect: &'static str,
+}
+
+impl ScreenCaptureFailure {
+    fn blocked(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            phase: "preflight",
+            effect: "not_started",
+        }
+    }
+
+    fn failed(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            phase: "capture",
+            effect: "unknown",
+        }
+    }
+}
+
+/// Capture only the explicitly bound Luczor display from a fresh native snapshot.
 #[tauri::command]
 pub async fn capture_screen(
     window: crate::commands::CallerWebview,
     payload: Option<ScreenCapturePayload>,
-) -> Result<ScreenCapture, String> {
-    ensure_main_webview(&window)?;
-    let monitor_id = super::desktop_control::capture_monitor(payload.and_then(|p| p.monitor_id))?;
-    #[cfg(target_os = "linux")]
-    if super::desktop_linux::is_wayland() {
-        return tauri::async_runtime::spawn_blocking(move || {
-            super::desktop_accessibility::portal::capture(Some(monitor_id))
-        })
+) -> Result<ScreenCapture, ScreenCaptureFailure> {
+    ensure_main_webview(&window)
+        .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_caller_denied"))?;
+    tauri::async_runtime::spawn_blocking(move || capture_bound_screen(payload))
         .await
-        .map_err(|_| "desktop_portal_capture_worker_failed")?;
+        .map_err(|_| ScreenCaptureFailure::failed("desktop_control_capture_worker_failed"))?
+}
+
+pub(super) fn capture_bound_screen(
+    payload: Option<ScreenCapturePayload>,
+) -> Result<ScreenCapture, ScreenCaptureFailure> {
+    let action = super::desktop_target::lock_input()
+        .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_busy"))?;
+    let config = super::desktop_control::config().map_err(ScreenCaptureFailure::blocked)?;
+    let selection = config
+        .monitor
+        .as_ref()
+        .ok_or_else(|| ScreenCaptureFailure::blocked("desktop_control_monitor_required"))?;
+    if let Some(request) = &payload {
+        if request
+            .expected_revision
+            .is_some_and(|revision| revision != config.revision)
+        {
+            return Err(ScreenCaptureFailure::blocked(
+                "desktop_control_config_changed",
+            ));
+        }
+        if request.monitor_id.is_some_and(|id| id != selection.id) {
+            return Err(ScreenCaptureFailure::blocked(
+                "desktop_control_capture_outside_selected_monitor",
+            ));
+        }
     }
-    let monitors = xcap::Monitor::all().map_err(|e| format!("Monitor::all failed: {e}"))?;
+    let gate = payload
+        .as_ref()
+        .and_then(|request| request.execution.as_ref())
+        .map(|permit| admit(permit, false))
+        .transpose()
+        .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_execution_interrupted"))?;
+    let monitors = xcap::Monitor::all()
+        .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_monitors_unavailable"))?;
     let infos: Vec<_> = monitors
         .iter()
         .map(monitor_info)
-        .collect::<Result<_, _>>()?;
-    let index = select_monitor_index(&infos, Some(monitor_id))?;
+        .collect::<Result<_, _>>()
+        .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_monitors_unavailable"))?;
+    let index = super::desktop_control::bound_monitor_index(&config, &infos)
+        .map_err(ScreenCaptureFailure::blocked)?;
+    if let Some(lease) = &gate {
+        lease
+            .check()
+            .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_execution_interrupted"))?;
+    }
+    #[cfg(target_os = "linux")]
+    if super::desktop_linux::is_wayland() {
+        let portal = &infos[index];
+        super::desktop_accessibility::portal::capture_readiness(portal)
+            .map_err(ScreenCaptureFailure::blocked)?;
+        return super::desktop_accessibility::portal::capture(portal, gate.as_ref())
+            .map_err(ScreenCaptureFailure::failed);
+    }
     let monitor = &monitors[index];
 
     let img = monitor
         .capture_image()
-        .map_err(|e| format!("capture_image failed: {e}"))?;
+        .map_err(|_| ScreenCaptureFailure::failed("desktop_control_capture_failed"))?;
+    drop(action);
+    if let Some(lease) = &gate {
+        lease
+            .check()
+            .map_err(|_| ScreenCaptureFailure::failed("desktop_control_execution_interrupted"))?;
+    }
 
     let (w, h) = (img.width(), img.height());
 
@@ -185,7 +263,7 @@ pub async fn capture_screen(
         let encoder = PngEncoder::new(&mut buf);
         encoder
             .write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8)
-            .map_err(|e| format!("PNG encode failed: {e}"))?;
+            .map_err(|_| ScreenCaptureFailure::failed("desktop_control_capture_encoding_failed"))?;
     }
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);

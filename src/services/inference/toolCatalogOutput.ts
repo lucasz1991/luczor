@@ -7,6 +7,8 @@ export type ToolCatalogPage = {
   nextOffset: number | null
   categories?: { id: string; label: string; tools: number }[]
   guidance?: string
+  code?: 'tool_catalog_no_match'
+  reused?: boolean
 }
 
 /** Keep complete tool identities and a cursor for every undelivered hit.

@@ -46,6 +46,8 @@ fn workflow_source_fingerprint() -> String {
 }
 
 const APP_COMMANDS: &[&str] = &[
+    "media_permission_status",
+    "media_permission_forget",
     "research_preview",
     "research_prepare",
     "research_read",

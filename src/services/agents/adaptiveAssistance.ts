@@ -2,6 +2,7 @@ import type { ToolDef } from '@/services/tools/types'
 import type { SpecialistOutcome } from './externalSpecialists'
 import type { TokenUsage } from '@/services/tokenUsage'
 import { assistanceCompletionIssue } from './researchHarness'
+import { ToolPreflightError } from '@/services/tools/preflight'
 
 export type AssistanceTask = {
   task: string
@@ -18,6 +19,7 @@ type Job = {
   controller: AbortController
   output?: unknown
   error?: string
+  code?: string
   delivered: boolean
   promise: Promise<void>
 }
@@ -46,6 +48,7 @@ export function createAdaptiveAssistance(input: {
     status: job.status,
     output: job.output,
     error: job.error,
+    ...(job.code ? { code: job.code, phase: 'execution' } : {}),
     verification:
       'Parent must verify findings and evidence; completed means a nonempty result, not factual validation.',
   })
@@ -93,7 +96,10 @@ export function createAdaptiveAssistance(input: {
         if (input.resolveTarget) task = await input.resolveTarget(task)
         signal.throwIfAborted()
         if (task.target === 'auto' || (task.target === 'device' && !task.device_id))
-          throw new Error('Kein einsatzbereites Zielgerät verfügbar. agent_assist_status zeigt die verfügbaren Ziele.')
+          throw new ToolPreflightError(
+            'agent_target_unavailable',
+            'Kein einsatzbereites Zielgerät verfügbar. agent_assist_status zeigt die verfügbaren Ziele.'
+          )
         if (jobs.size >= 4) throw new Error('Maximal vier gezielte Teilaufträge pro Anfrage.')
         if (task.target === 'external' && !input.externalAllowed())
           throw new Error('Dieser Kontext ist nicht für externe Agenten freigegeben. Bearbeite den Auftrag lokal.')
@@ -139,6 +145,7 @@ export function createAdaptiveAssistance(input: {
             const issue = assistanceCompletionIssue(output)
             if (issue) {
               job.status = 'failed'
+              job.code = issue
               job.error = `${issue}: Teilauftrag nicht vollständig; vorhandenen Zwischenstand prüfen.`
             }
             if (
@@ -152,6 +159,12 @@ export function createAdaptiveAssistance(input: {
           })
           .catch(error => {
             job.status = job.controller.signal.aborted ? 'cancelled' : 'failed'
+            job.code =
+              job.status === 'cancelled'
+                ? 'agent_job_cancelled'
+                : timeout.aborted
+                  ? 'agent_job_timeout'
+                  : 'agent_job_failed'
             job.error = job.controller.signal.aborted
               ? 'agent_job_cancelled'
               : error instanceof Error

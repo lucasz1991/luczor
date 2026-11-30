@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-media-permission-status"
+description = "Enables the media_permission_status command without any pre-configured scope."
+commands.allow = ["media_permission_status"]
+
+[[permission]]
+identifier = "deny-media-permission-status"
+description = "Denies the media_permission_status command without any pre-configured scope."
+commands.deny = ["media_permission_status"]

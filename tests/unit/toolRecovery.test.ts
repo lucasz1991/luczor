@@ -23,6 +23,58 @@ const observedPage = {
 }
 
 describe('tool failure recovery', () => {
+  it('reuses a confirmed missing-directory result without blocking a different workspace path', () => {
+    const guard = new ToolRecoveryGuard()
+    const result = guard.record(
+      'fs_list',
+      { path: './assets/' },
+      {
+        ok: false,
+        error: 'Project path does not exist or cannot be resolved.',
+      }
+    )
+    expect(result).toMatchObject({ output: { code: 'workspace_directory_unavailable' } })
+    expect(guard.blocked('fs_list', { path: 'assets', max_depth: 4 })).toMatchObject({
+      output: { repeated: true, next_tool: 'fs_list', next_arguments: { path: '.' } },
+    })
+    expect(guard.blocked('fs_list', { path: '.' })).toBeUndefined()
+    guard.record('fs_mkdir', { path: 'assets' }, { ok: true }, true)
+    expect(guard.blocked('fs_list', { path: 'assets' })).toBeUndefined()
+  })
+  it('pauses stable prerequisites while keeping distinct tool targets available', () => {
+    const guard = new ToolRecoveryGuard()
+    const missingWorkspace = {
+      ok: false,
+      output: { code: 'workspace_not_bound', effect: 'not_started', next_tool: 'workspace_get' },
+    }
+    guard.record('fs_list', { path: '.' }, missingWorkspace)
+    expect(guard.blocked('fs_list', { path: 'different' })).toMatchObject({
+      output: { code: 'workspace_not_bound', repeated: true },
+    })
+    expect(guard.preferredTools()).toEqual(['workspace_get'])
+    guard.record('workspace_get', {}, { ok: true, output: { bound: true, status: 'ready' } })
+    expect(guard.blocked('fs_list', { path: '.' })).toBeUndefined()
+
+    guard.record(
+      'agent_assist',
+      { target: 'device', device_id: 'offline' },
+      {
+        ok: false,
+        output: { code: 'agent_target_unavailable', effect: 'not_started', next_tool: 'agent_assist_status' },
+      }
+    )
+    expect(
+      guard.blocked('agent_assist', { target: 'device', device_id: 'offline', task: 'different wording' })
+    ).toBeDefined()
+    expect(guard.blocked('agent_assist', { target: 'local' })).toBeUndefined()
+  })
+
+  it('keeps screenshots blocked as soon as the current browser session is known missing', () => {
+    const guard = new ToolRecoveryGuard()
+    guard.record('browser_status', {}, { ok: true, output: { surface: 'luczor_internal_browser', session: null } })
+    expect(guard.blocked('browser_screenshot', {})).toMatchObject({ output: { next_tool: 'browser_open' } })
+    expect(guard.blocked('browser_open', {})).toBeUndefined()
+  })
   it('keeps the missing-session prerequisite available and bounds status/read loops', () => {
     const guard = new ToolRecoveryGuard()
     const status = { ok: true, output: { surface: 'luczor_internal_browser', session: null } }
@@ -60,6 +112,10 @@ describe('tool failure recovery', () => {
   it('keeps unknown effects observation-first even after missing-session reports', () => {
     const guard = new ToolRecoveryGuard()
     guard.record('browser_click', {}, browserFailureOutcome('workflow_browser_action_failed_outcome_unknown'))
+    expect(guard.blocked('browser_click', { ref: 'a-different-ref' })).toMatchObject({
+      output: { code: 'tool_recovery_required', next_tool: 'browser_dom_scan' },
+    })
+    expect(guard.canOffer('browser_open')).toBe(false)
     for (let index = 0; index < 4; index++) {
       guard.record('browser_status', {}, { ok: true, output: { surface: 'luczor_internal_browser', session: null } })
       guard.record('browser_dom_scan', {}, browserFailureOutcome('workflow_browser_session_unavailable'))

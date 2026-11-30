@@ -7,6 +7,8 @@ commands.allow = ["chat_playground_window_open", "chat_playground_respond"]
 identifier = "chat-playground-client"
 description = "Detached Playground may request bounded actions through the main host and control its own window."
 commands.allow = [
+    "media_permission_status",
+    "media_permission_forget",
     "chat_playground_snapshot",
     "chat_playground_action",
     "chat_playground_window_close",

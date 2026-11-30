@@ -3,6 +3,12 @@ import { ref } from 'vue'
 import { asString } from './shared'
 import type { ToolDef } from './types'
 import { executionGate, invokeGuarded, onExecutionInvalidated } from '@/services/executionGate'
+import {
+  desktopCaptureBlocker,
+  desktopCaptureFailure,
+  loadDesktopControl,
+  type DesktopControlStatus,
+} from '@/services/desktopControl'
 
 /* Public coordinate schemas and command payloads intentionally use x/y. */
 /* eslint id-length: ['error', { exceptions: ['x', 'y'] }] */
@@ -46,7 +52,9 @@ export const osTools: ToolDef[] = [
     effects: ['read'],
     parameters: { type: 'object', additionalProperties: false, properties: {} },
     async execute() {
-      return invoke('desktop_control_status')
+      const status = await loadDesktopControl()
+      const code = desktopCaptureBlocker(status)
+      return { ...status, ...(code ? { code } : {}) }
     },
   },
   {
@@ -146,7 +154,7 @@ export const osTools: ToolDef[] = [
     name: 'os_screen_capture',
     category: 'os',
     description:
-      'Capture only the Luczor monitor selected in Settings > Bildschirmsteuerung. Omit monitor_id to use that monitor. An explicit different ID is rejected. Returns dimensions and geometry; image stays in the app, without automatic model vision. Internal browser screenshots use browser_screenshot.',
+      'Capture the monitor explicitly selected in Bildschirmsteuerung for a desktop screenshot request. Checks the binding before taking any pixels. Returns geometry only; camera capture needs the manual Media view, and browser screenshots use browser_screenshot.',
     mutating: false,
     requiresApproval: true,
     dataHandling: 'ephemeral',
@@ -171,7 +179,7 @@ export const osTools: ToolDef[] = [
       },
       required: [],
     },
-    async execute(args) {
+    async execute(args, ctx) {
       if (args.monitor !== undefined && args.monitor !== 'primary') throw new Error('monitor must be primary.')
       const monitorId = args.monitor_id
       if (
@@ -183,17 +191,41 @@ export const osTools: ToolDef[] = [
       if (args.monitor !== undefined && monitorId !== undefined) {
         throw new Error('Choose either monitor or monitor_id.')
       }
-      const ticket = executionGate.capture()
+      const ticket = ctx.execution ?? executionGate.capture(ctx.signal)
+      executionGate.assert(ticket)
       const sequence = ++captureSequence
       // A failed fresh capture must not leave an older image looking current.
       lastScreenshot.value = null
-      const shot = await invoke<{
+      let status: DesktopControlStatus
+      try {
+        status = await loadDesktopControl()
+      } catch (error) {
+        executionGate.assert(ticket)
+        return desktopCaptureFailure(error, true)
+      }
+      executionGate.assert(ticket)
+      const blocker = desktopCaptureBlocker(status, monitorId)
+      if (blocker) return desktopCaptureFailure(blocker, true)
+      if (sequence !== captureSequence)
+        throw new Error('Die Bildschirmaufnahme wurde durch eine neuere Anfrage ersetzt.')
+      let shot: {
         base64: string
         mime: string
         width: number
         height: number
         monitor?: MonitorInfo
-      }>('capture_screen', monitorId === undefined ? undefined : { payload: { monitorId } })
+      }
+      try {
+        shot = await invokeGuarded<typeof shot>(
+          'capture_screen',
+          { expectedRevision: status.config.revision, ...(monitorId === undefined ? {} : { monitorId }) },
+          ticket,
+          false
+        )
+      } catch (error) {
+        executionGate.assert(ticket)
+        return desktopCaptureFailure(error, false)
+      }
       // Publish the image for the UI, but only return metadata to the model
       // (a full base64 screenshot would flood the context window).
       executionGate.assert(ticket)

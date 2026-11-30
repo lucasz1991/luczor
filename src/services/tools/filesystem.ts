@@ -5,6 +5,7 @@ import type { ToolContext, ToolDef } from './types'
 import { executionGate, invokeGuarded } from '@/services/executionGate'
 import { freezeAgentWorkflowScope } from '@/services/agents/workflowScope'
 import { FileReferences } from './fileReferences'
+import { ToolPreflightError } from './preflight'
 
 type EphemeralToolDef = ToolDef & { dataHandling?: 'ephemeral' }
 
@@ -46,8 +47,10 @@ function mutableTargetPath(value: unknown, label = 'path'): string {
 async function workspacePayload(projectId: string, workflowScope?: ToolContext['workflowScope']) {
   const principalId = await resolveWorkspacePrincipalId()
   const workspace = await getProjectWorkspace(projectId, principalId)
-  if (!workspace || workspace.status !== 'ready' || !Number.isSafeInteger(workspace.updatedAt))
-    throw new Error('Die lokale Projektzuordnung ist nicht mehr ausführbar.')
+  if (!workspace)
+    throw new ToolPreflightError('workspace_not_bound', 'Dem aktiven Projekt ist kein lokaler Ordner zugeordnet.')
+  if (workspace.status !== 'ready' || !Number.isSafeInteger(workspace.updatedAt))
+    throw new ToolPreflightError('workspace_unavailable', 'Der zugeordnete Projektordner ist derzeit nicht verfügbar.')
   const captured = freezeAgentWorkflowScope(workflowScope, {
     principalId,
     projectId,

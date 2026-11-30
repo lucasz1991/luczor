@@ -89,18 +89,42 @@ pub fn monitors() -> Result<Vec<MonitorInfo>, String> {
     xcap::Monitor::all()
         .map_err(|_| "desktop_control_monitors_unavailable")?
         .iter()
-        .map(super::system::monitor_info)
+        .map(|monitor| {
+            super::system::monitor_info(monitor)
+                .map_err(|_| "desktop_control_monitors_unavailable".into())
+        })
         .collect()
 }
 
-pub fn selected_monitor() -> Result<MonitorInfo, String> {
-    let selection = config()?
+pub(super) fn bound_monitor_index(
+    config: &DesktopControlConfig,
+    monitors: &[MonitorInfo],
+) -> Result<usize, &'static str> {
+    let selection = config
         .monitor
+        .as_ref()
         .ok_or("desktop_control_monitor_required")?;
-    monitors()?
-        .into_iter()
-        .find(|monitor| monitor.id == selection.id && monitor.name == selection.name)
-        .ok_or("desktop_control_monitor_unavailable".into())
+    let mut matches = monitors
+        .iter()
+        .enumerate()
+        .filter(|(_, monitor)| monitor.id == selection.id && monitor.name == selection.name);
+    let (index, _) = matches
+        .next()
+        .ok_or("desktop_control_monitor_unavailable")?;
+    if matches.next().is_some() {
+        return Err("desktop_control_monitor_ambiguous");
+    }
+    Ok(index)
+}
+
+pub fn selected_monitor() -> Result<MonitorInfo, String> {
+    let config = config()?;
+    if config.monitor.is_none() {
+        return Err("desktop_control_monitor_required".into());
+    }
+    let monitors = monitors()?;
+    let index = bound_monitor_index(&config, &monitors)?;
+    Ok(monitors[index].clone())
 }
 
 pub fn contains_rect(monitor: &MonitorInfo, x: i32, y: i32, width: u32, height: u32) -> bool {
@@ -149,14 +173,25 @@ pub fn activity(
 pub fn desktop_control_status(window: super::CallerWebview) -> Result<serde_json::Value, String> {
     super::ensure_main_webview(&window)?;
     let config = config()?;
-    let monitors = monitors()?;
-    let selected = config.monitor.as_ref().is_some_and(|selection| {
-        monitors
-            .iter()
-            .any(|monitor| monitor.id == selection.id && monitor.name == selection.name)
+    let enumeration = monitors();
+    let enumeration_failed = enumeration.is_err();
+    let monitors = enumeration.unwrap_or_default();
+    let binding = if enumeration_failed && config.monitor.is_some() {
+        Err("desktop_control_monitors_unavailable")
+    } else {
+        bound_monitor_index(&config, &monitors)
+    };
+    let capture_readiness = binding.and_then(|index| {
+        #[cfg(target_os = "linux")]
+        if super::desktop_linux::is_wayland() {
+            return super::desktop_accessibility::portal::capture_readiness(&monitors[index]);
+        }
+        let _ = index;
+        Ok(())
     });
     Ok(
-        serde_json::json!({"config":config,"monitors":monitors,"selectedAvailable":selected,
+        serde_json::json!({"config":config,"monitors":monitors,"selectedAvailable":binding.is_ok(),
+        "monitorEnumerationAvailable":!enumeration_failed,"captureBlocker":capture_readiness.err(),
         "isolatedBackend": if cfg!(windows) { "win32_window_messages" } else if cfg!(target_os="linux") { "at_spi" } else { "internal_browser_only" },
         "systemInputIndependent":false,"internalBrowserIndependent":true,
         "guidance":"Interner Browser: eigene DOM-Eingaben. Getrennte Fenstereingaben: unterstützte klassische Windows-Steuerelemente. Systemeingaben teilen Maus und Tastatur mit dem Benutzer; kein automatischer Rückfall."}),
@@ -171,13 +206,8 @@ pub fn desktop_control_save(
 ) -> Result<DesktopControlConfig, String> {
     super::ensure_main_webview(&window)?;
     let _input = super::desktop_target::lock_input()?;
-    if let Some(selection) = &payload.monitor {
-        if !monitors()?
-            .iter()
-            .any(|monitor| monitor.id == selection.id && monitor.name == selection.name)
-        {
-            return Err("desktop_control_monitor_unavailable".into());
-        }
+    if payload.monitor.is_some() {
+        bound_monitor_index(&payload, &monitors()?)?;
     }
     let mut current = CONFIG
         .get_or_init(|| Mutex::new(DesktopControlConfig::default()))
@@ -258,5 +288,95 @@ mod tests {
         assert_eq!(config.input_mode, InputMode::Isolated);
         assert!(config.monitor.is_none());
         assert!(config.prefer_internal_browser && config.show_cursor);
+    }
+
+    #[test]
+    fn a_reconnected_or_ambiguous_display_requires_a_new_binding() {
+        let display = |id, name: &str| MonitorInfo {
+            id,
+            name: name.into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            primary: true,
+        };
+        let config = DesktopControlConfig {
+            monitor: Some(MonitorSelection {
+                id: 7,
+                name: "Main".into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(bound_monitor_index(&config, &[display(7, "Main")]), Ok(0));
+        assert_eq!(
+            bound_monitor_index(&config, &[display(9, "Main"), display(7, "Other")]),
+            Err("desktop_control_monitor_unavailable")
+        );
+        assert_eq!(
+            bound_monitor_index(&config, &[display(7, "Main"), display(7, "Main")]),
+            Err("desktop_control_monitor_ambiguous")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live display or an isolated virtual display"]
+    fn native_capture_display_contract() {
+        use super::super::system::{capture_bound_screen, ScreenCapturePayload};
+
+        let displays = monitors().expect("native display enumeration");
+        let selected = displays
+            .iter()
+            .find(|monitor| monitor.primary)
+            .or_else(|| match displays.as_slice() {
+                [only] => Some(only), // Xvfb can expose a single output without an XRandR primary.
+                _ => None,
+            })
+            .expect("primary or single test display");
+        let stale_id = (0..=u32::MAX)
+            .find(|id| !displays.iter().any(|monitor| monitor.id == *id))
+            .expect("unused test monitor ID");
+        let set = |id, revision| {
+            *CONFIG.get_or_init(Mutex::default).lock().unwrap() = DesktopControlConfig {
+                revision,
+                monitor: Some(MonitorSelection {
+                    id,
+                    name: selected.name.clone(),
+                }),
+                ..Default::default()
+            };
+        };
+        let request = |revision| {
+            Some(ScreenCapturePayload {
+                monitor_id: None,
+                expected_revision: Some(revision),
+                execution: None,
+            })
+        };
+        set(stale_id, 1);
+        let missing = capture_bound_screen(request(1))
+            .err()
+            .expect("stale monitor rejected");
+        assert_eq!(missing.code, "desktop_control_monitor_unavailable");
+        set(selected.id, 2);
+        let changed = capture_bound_screen(request(1))
+            .err()
+            .expect("changed binding rejected");
+        assert_eq!(changed.code, "desktop_control_config_changed");
+        let shot = capture_bound_screen(request(2))
+            .expect("capture after test display was explicitly selected");
+        assert_eq!(shot.monitor.id, selected.id);
+        assert!(shot.width > 0 && shot.height > 0 && !shot.base64.is_empty());
+        println!(
+            "LUCZOR_NATIVE_CAPTURE_REPORT {}",
+            serde_json::json!({
+                "platform": std::env::consts::OS,
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "stale": missing,
+                "changed": changed,
+                "capture": { "verified": true, "width": shot.width, "height": shot.height }
+            })
+        );
     }
 }

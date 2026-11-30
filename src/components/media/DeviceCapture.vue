@@ -1,19 +1,29 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { isTauri } from '@tauri-apps/api/core'
-import { captureSupported, useDeviceInput } from '@/services/media/deviceInput'
+import { captureSupported, deviceInputOptions, deviceStartLabel, useDeviceInput } from '@/services/media/deviceInput'
+import { useDevicePermissions, type DevicePermissionKind } from '@/services/media/devicePermissions'
 import { recordDevices, RECORDING_MINUTES, type DeviceRecording } from '@/services/media/deviceRecording'
 
 const props = defineProps<{ disabled?: boolean; onClipReady: (file: File) => void }>()
 const emit = defineEmits<{ snapshot: [file: File] }>()
+const native = typeof window !== 'undefined' && isTauri()
 const supported = captureSupported(
-  typeof window !== 'undefined' && isTauri(),
+  native,
   import.meta.env.TAURI_ENV_PLATFORM,
   typeof navigator === 'undefined' ? '' : navigator.platform
 )
 const devices = () => (supported ? navigator.mediaDevices : undefined)
 const camera = useDeviceInput('video', devices)
 const mic = useDeviceInput('audio', devices)
+const permissions = useDevicePermissions(kind => (kind === 'camera' ? camera : mic).stop())
+const permissionKinds: DevicePermissionKind[] = ['camera', 'microphone']
+const permissionLabels = { camera: 'Kamera', microphone: 'Mikrofon' }
+const decisionLabels = {
+  prompt: 'Keine Entscheidung gespeichert',
+  granted: 'Zugriff erlaubt',
+  denied: 'Zugriff gesperrt',
+}
 const preview = ref<HTMLVideoElement | null>(null)
 const frameReady = ref(false)
 const meter = ref(0)
@@ -23,8 +33,8 @@ const deviceListError = ref('')
 const mediaError = ref('')
 const recording = shallowRef<DeviceRecording | null>(null)
 const finishing = ref(false)
-const cameras = computed(() => available.value.filter(device => device.kind === 'videoinput' && device.deviceId))
-const mics = computed(() => available.value.filter(device => device.kind === 'audioinput' && device.deviceId))
+const cameras = computed(() => deviceInputOptions(available.value, 'videoinput'))
+const mics = computed(() => deviceInputOptions(available.value, 'audioinput'))
 const recordable = typeof MediaRecorder !== 'undefined'
 let listVersion = 0
 let alive = true
@@ -42,10 +52,12 @@ async function refreshDevices() {
 }
 
 async function start(input: typeof camera) {
-  if (props.disabled || document.hidden || recording.value) return
+  if (props.disabled || document.hidden || recording.value || permissions.forgetting.value) return
   mediaError.value = ''
   await input.start()
-  if (alive && input.stream.value) await refreshDevices()
+  if (!alive) return
+  if (native) void permissions.refresh()
+  if (input.stream.value) await refreshDevices()
 }
 
 watch(
@@ -166,12 +178,18 @@ watch(
 )
 onMounted(() => {
   void refreshDevices()
+  if (native && supported) {
+    void permissions.observe()
+    window.addEventListener('focus', permissions.refresh)
+  }
   devices()?.addEventListener?.('devicechange', refreshDevices)
   document.addEventListener('visibilitychange', visibilityChanged)
   window.addEventListener('pagehide', stopAll)
 })
 onBeforeUnmount(() => {
   alive = false
+  permissions.dispose()
+  window.removeEventListener('focus', permissions.refresh)
   devices()?.removeEventListener?.('devicechange', refreshDevices)
   document.removeEventListener('visibilitychange', visibilityChanged)
   window.removeEventListener('pagehide', stopAll)
@@ -193,10 +211,16 @@ onBeforeUnmount(() => {
         autoplay
         playsinline
         aria-label="Livebild der gewählten Kamera"
-        @loadeddata="frameReady = true"
+        @loadeddata="
+          frameReady = !!preview?.videoWidth && !!preview?.videoHeight && preview.srcObject === camera.stream.value
+        "
       />
-      <span v-if="!camera.stream.value">{{ camera.pending.value ? 'Kamerafreigabe ausstehend' : 'Kamera aus' }}</span>
-      <span v-if="camera.stream.value" class="signal">{{ camera.muted.value ? 'Kamerasignal pausiert' : 'Live' }}</span>
+      <span v-if="!camera.stream.value" role="status">{{
+        camera.pending.value ? deviceStartLabel('video', permissions.decisions.value?.camera) : 'Kamera aus'
+      }}</span>
+      <span v-else class="signal" role="status">{{
+        camera.muted.value ? 'Kamerasignal pausiert' : frameReady ? 'Live' : 'Warte auf das erste Kamerabild…'
+      }}</span>
     </div>
     <div class="controls">
       <div class="row">
@@ -208,15 +232,22 @@ onBeforeUnmount(() => {
             @change="camera.stream.value && start(camera)"
           >
             <option value="">Systemstandard</option>
-            <option v-for="(device, index) in cameras" :key="device.deviceId" :value="device.deviceId">
-              {{ device.label || 'Kamera ' + (index + 1) }}
+            <option v-for="device in cameras" :key="device.deviceId" :value="device.deviceId">
+              {{ device.label }}
             </option>
           </select>
         </label>
         <button v-if="camera.stream.value || camera.pending.value" type="button" @click="camera.stop">
           {{ camera.pending.value ? 'Abbrechen' : 'Kamera stoppen' }}
         </button>
-        <button v-else type="button" :disabled="disabled || !!recording" @click="start(camera)">Kamera starten</button>
+        <button
+          v-else
+          type="button"
+          :disabled="disabled || !!recording || !!permissions.forgetting.value"
+          @click="start(camera)"
+        >
+          Kamera starten
+        </button>
       </div>
       <p v-if="camera.error.value" role="status">{{ camera.error.value }}</p>
       <div class="row">
@@ -228,16 +259,26 @@ onBeforeUnmount(() => {
             @change="mic.stream.value && start(mic)"
           >
             <option value="">Systemstandard</option>
-            <option v-for="(device, index) in mics" :key="device.deviceId" :value="device.deviceId">
-              {{ device.label || 'Mikrofon ' + (index + 1) }}
+            <option v-for="device in mics" :key="device.deviceId" :value="device.deviceId">
+              {{ device.label }}
             </option>
           </select>
         </label>
         <button v-if="mic.stream.value || mic.pending.value" type="button" @click="mic.stop">
           {{ mic.pending.value ? 'Abbrechen' : 'Mikrofon stoppen' }}
         </button>
-        <button v-else type="button" :disabled="disabled || !!recording" @click="start(mic)">Mikrofon starten</button>
+        <button
+          v-else
+          type="button"
+          :disabled="disabled || !!recording || !!permissions.forgetting.value"
+          @click="start(mic)"
+        >
+          Mikrofon starten
+        </button>
       </div>
+      <small v-if="mic.pending.value" role="status">{{
+        deviceStartLabel('audio', permissions.decisions.value?.microphone)
+      }}</small>
       <p v-if="mic.error.value" role="status">{{ mic.error.value }}</p>
       <div v-if="mic.stream.value" class="level">
         <span>{{
@@ -282,6 +323,33 @@ onBeforeUnmount(() => {
       >
       <small v-else-if="!recordable">Aufnahmen werden von dieser WebView nicht unterstützt.</small>
       <p v-if="deviceListError || mediaError" role="status">{{ mediaError || deviceListError }}</p>
+      <details
+        v-if="native"
+        class="permissions"
+        @toggle="($event.currentTarget as HTMLDetailsElement).open && permissions.refresh()"
+      >
+        <summary>Gerätefreigaben</summary>
+        <small
+          >Gespeicherte Entscheidungen in diesem Luczor-Profil. Beim Gerätestart kann das Betriebssystem zusätzlich
+          nachfragen.</small
+        >
+        <div v-for="kind in permissionKinds" :key="kind" class="permissions__row">
+          <span
+            >{{ permissionLabels[kind] }} ·
+            {{ permissions.decisions.value ? decisionLabels[permissions.decisions.value[kind]] : 'Unbekannt' }}</span
+          >
+          <button
+            v-if="permissions.decisions.value && permissions.decisions.value[kind] !== 'prompt'"
+            type="button"
+            :aria-label="permissionLabels[kind] + '-Freigabe zurücksetzen'"
+            :disabled="!!permissions.forgetting.value"
+            @click="permissions.forget(kind)"
+          >
+            Zurücksetzen
+          </button>
+        </div>
+        <p v-if="permissions.error.value" role="status">{{ permissions.error.value }}</p>
+      </details>
     </div>
   </section>
 </template>
@@ -381,6 +449,22 @@ button {
 .capture small,
 .level {
   color: var(--ai-muted);
+}
+.permissions summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.permissions small {
+  display: block;
+  margin: 5px 0;
+}
+.permissions__row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
 }
 @media (max-width: 720px) {
   .capture {

@@ -134,7 +134,10 @@ import MiniChatSurface from './components/mini/MiniChatSurface.vue'
 import ToolCenterPanel from './components/tools/ToolCenterPanel.vue'
 import ProjectSettingsModal from './components/ProjectSettingsModal.vue'
 import BrowserPanel from './components/browser/BrowserPanel.vue'
-import { browserPanel } from '@/services/browserPanel'
+import { browserPanel, revealCameraPanel } from '@/services/browserPanel'
+import { desktopCaptureBlocker, desktopControlError, loadDesktopControl } from '@/services/desktopControl'
+import { manualCameraMessage, requestedImageSource } from '@/services/imageSource'
+import { debugScope, recordTrace, traceEnabled } from '@/services/debugTrace'
 import { useChatPlaygroundHost } from '@/composables/useChatPlaygroundHost'
 import { openPlaygroundNative } from '@/services/chatPlaygroundNative'
 import { clearPlaygroundMedia } from '@/services/chatPlayground'
@@ -262,7 +265,7 @@ import {
 /* -------------------------------------------------
  * Local UI state
  * ------------------------------------------------- */
-type SettingsStartTab = 'server' | 'notifications' | 'execution' | 'chat'
+type SettingsStartTab = 'server' | 'notifications' | 'execution' | 'chat' | 'computer'
 const showSettings = ref(false)
 const showDeviceCluster = ref(false)
 const settingsStartTab = ref<SettingsStartTab>('server')
@@ -1098,7 +1101,9 @@ const activeConversationId = computed(() => mutations.getActiveConversationId(ac
 const activeConversation = computed(() => state.conversations?.find(chat => chat.id === activeConversationId.value))
 const interruptedRun = computed(() => {
   const latest = [...chatRuns.records.value].reverse().find(run => run.conversationId === activeConversationId.value)
-  return latest?.state === 'interrupted' ? latest : undefined
+  if (latest?.state !== 'interrupted') return undefined
+  const message = mutations.getProjectMessages(latest.projectId).find(item => item.id === latest.checkpoint?.messageId)
+  return message?.meta.imageSourceAction ? undefined : latest
 })
 const recoveryReviewDraft = ref<{ conversationId: string; text: string } | null>(null)
 function prepareInterruptedReview() {
@@ -2261,6 +2266,7 @@ async function restoreWorkingContexts(
   }
 }
 type CapturedChatTurn = {
+  diagnosticsScope?: string
   readOnlyReview: boolean
   pid: string
   conversationId: string
@@ -2762,6 +2768,11 @@ async function send(
     }
     void nextTick(autoGrow)
     void playSfx('submit')
+    const diagnosticsScope = await traceEnabled()
+      .then(enabled => (enabled ? debugScope() : undefined))
+      .catch(() => undefined)
+    captured.diagnosticsScope = diagnosticsScope
+    executionGate.assert(execution)
     const result = chatRuns.submit(
       { principalId: captured.principalId, projectId: pid, conversationId, runId },
       async handle => {
@@ -2781,7 +2792,8 @@ async function send(
         }
         return executeChatTurn(captured, handle, resume, goalInput)
       },
-      execution.signal
+      execution.signal,
+      diagnosticsScope ? event => recordTrace('run.terminal', event, diagnosticsScope) : undefined
     )
     // A second message may be queued for this conversation; it cannot execute concurrently.
     if (admissionEpoch === agentStopEpoch)
@@ -2825,6 +2837,7 @@ async function executeChatTurn(
   const externalFallbackAllowed = turnRouteMode !== 'local'
   const turnTeamPreset = teamPresetForRouteMode(turnRouteMode)
   const taskType = inferTaskType(text)
+  const imageSource = resume || goalInput || captured.readOnlyReview ? undefined : requestedImageSource(text)
   const turnSpeechGeneration = speechGeneration
   const turnStopEpoch = agentStopEpoch
   const isVisible = () => turnStopEpoch === agentStopEpoch && activeConversationId.value === conversationId
@@ -2888,6 +2901,30 @@ async function executeChatTurn(
     if (isVisible()) await forceScroll('auto')
     await nextTick()
     executionGate.assert(turnExecution)
+    const monitorBlocker =
+      imageSource === 'desktop' && isTauri()
+        ? await loadDesktopControl()
+            .then(status => desktopCaptureBlocker(status))
+            .catch(() => 'desktop_control_monitors_unavailable' as const)
+        : undefined
+    executionGate.assert(turnExecution)
+    if (imageSource === 'camera' || monitorBlocker) {
+      const answer = monitorBlocker ? desktopControlError(monitorBlocker) : manualCameraMessage
+      await handle.interrupt(answer, monitorBlocker ?? 'camera_user_action_required')
+      executionGate.assert(turnExecution)
+      mutations.patchMessage(pid, assistant.id, {
+        content: answer,
+        raw: answer,
+        meta: {
+          isLoading: false,
+          activity: undefined,
+          retentionPolicy: 'local_only',
+          imageSourceAction: monitorBlocker ? 'monitor' : 'camera',
+        },
+      })
+      await saveAppStateStrict(state)
+      return
+    }
     startAssistantLoading(pid, assistant.id)
     if (
       captured.routeMode !== 'external' &&
@@ -3053,6 +3090,7 @@ async function executeChatTurn(
     let reportedGoal: Omit<GoalStepResult, 'messageId' | 'fingerprint'> | undefined
 
     let streamStarted = false
+    let firstVisibleOutputRecorded = false
     executionGate.assert(turnExecution)
     turnExecution.signal.throwIfAborted()
     if (isVisible()) void playSfx('loading')
@@ -3142,6 +3180,7 @@ async function executeChatTurn(
       progressEvidenceFingerprint,
     } = await runTurn({
       ...turnThinking,
+      imageSource,
       ephemeralContextUsed: turnRouteMode !== 'external' && localHistory.ephemeralDataUsed,
       contextDataPolicy,
       onDataPolicy: policy => {
@@ -3329,6 +3368,14 @@ async function executeChatTurn(
       // Render public answer content as soon as each transport chunk arrives.
       onToken: raw => {
         if (turnExecution.signal.aborted) return
+        if (raw && !firstVisibleOutputRecorded && captured.diagnosticsScope) {
+          firstVisibleOutputRecorded = true
+          void recordTrace(
+            'run.visible_output',
+            { runId: handle.runId, conversationId, projectId: pid },
+            captured.diagnosticsScope
+          )
+        }
         if (!streamStarted) {
           streamStarted = true
           stopAssistantLoading()
@@ -3369,7 +3416,7 @@ async function executeChatTurn(
       if (goalInput && reference) goalWorkingContexts.set(conversationId, reference)
     }
     if (continuation || interrupted)
-      await handle.interrupt('Fortschritt gesichert. Aktuellen Zustand prüfen und weiterarbeiten.')
+      await handle.interrupt('Fortschritt gesichert. Aktuellen Zustand prüfen und weiterarbeiten.', interrupted?.code)
     applyStreamedContent(pid, assistant.id, finalText, true)
     finishChatActivity(chatActivities.value[assistant.id]!, interrupted ? 'failed' : 'done')
     // Attach the server-reported routing metadata to the assistant message.
@@ -4326,6 +4373,19 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
                 :tools="messageTools(m)"
                 :active="messageRunActive(m)"
               />
+              <button
+                v-if="m.meta.imageSourceAction"
+                type="button"
+                class="ai-button"
+                :disabled="hud.killSwitch"
+                @click="
+                  m.meta.imageSourceAction === 'camera'
+                    ? revealCameraPanel(activeProjectId, activeConversationId)
+                    : openSettings('computer')
+                "
+              >
+                {{ m.meta.imageSourceAction === 'camera' ? 'Kamera in Medien öffnen' : 'Bildschirm auswählen' }}
+              </button>
               <WorkflowChatCards
                 :workflows="messageWorkflows(m)"
                 :project-id="activeProjectId"

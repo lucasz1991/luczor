@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
+  desktopCaptureBlocker,
   desktopControlError,
   loadDesktopControl,
   previewDesktopControl,
@@ -15,6 +16,13 @@ const busy = ref(false)
 const error = ref('')
 const saved = ref(false)
 const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(status.value?.config))
+const blocker = computed(() => (status.value ? desktopCaptureBlocker(status.value) : undefined))
+const monitorOption = computed(() => {
+  const bound = draft.value?.monitor
+  return bound && status.value?.monitors.some(monitor => monitor.id === bound.id && monitor.name === bound.name)
+    ? String(bound.id)
+    : ''
+})
 async function load() {
   busy.value = true
   error.value = ''
@@ -43,9 +51,21 @@ async function save() {
   saved.value = false
   try {
     const config = await saveDesktopControl(JSON.parse(JSON.stringify(draft.value)) as DesktopControlConfig)
-    status.value = { ...status.value, config }
+    status.value = {
+      ...status.value,
+      config,
+      selectedAvailable: !!config.monitor,
+      captureBlocker: null,
+    }
     draft.value = structuredClone(config)
     saved.value = true
+    try {
+      const updated = await loadDesktopControl()
+      status.value = updated
+      draft.value = structuredClone(updated.config)
+    } catch (cause) {
+      error.value = desktopControlError(cause)
+    }
   } catch (cause) {
     error.value = desktopControlError(cause)
   } finally {
@@ -75,18 +95,21 @@ onMounted(load)
       <fieldset :disabled="busy">
         <legend>01 · Luczors Bildschirm</legend>
         <label for="control-monitor">Bildschirm für Aufnahme und native Eingaben</label>
-        <select id="control-monitor" :value="draft.monitor?.id ?? ''" @change="selectMonitor">
+        <select id="control-monitor" :value="monitorOption" @change="selectMonitor">
           <option value="">Keiner – nur interner Browser</option>
           <option v-for="(monitor, index) in status.monitors" :key="monitor.id" :value="monitor.id">
             {{ index + 1 }} · {{ monitor.name }} · {{ monitor.width }} × {{ monitor.height
             }}{{ monitor.primary ? ' · Hauptbildschirm' : '' }}
           </option>
         </select>
+        <p v-if="blocker" role="status">{{ desktopControlError(blocker) }}</p>
         <p>
           Das Zielfenster muss vollständig auf diesem Bildschirm liegen. Während der Bedienung erscheint ein blauer
           Rand; nach 30 Sekunden ohne Aktion verschwindet er.
         </p>
-        <button type="button" :disabled="dirty || !draft.monitor" @click="preview">Bildschirm markieren</button>
+        <button type="button" :disabled="dirty || !status.selectedAvailable" @click="preview">
+          Bildschirm markieren
+        </button>
       </fieldset>
       <fieldset :disabled="busy">
         <legend>02 · Maus und Tastatur</legend>

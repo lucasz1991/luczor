@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { captureSupported, useDeviceInput } from './deviceInput'
+import { captureSupported, deviceInputOptions, deviceStartLabel, useDeviceInput } from './deviceInput'
 
 function fixture(kind: 'audio' | 'video') {
   const track = Object.assign(new EventTarget(), { kind, readyState: 'live', muted: false, stop: vi.fn() })
@@ -8,6 +8,33 @@ function fixture(kind: 'audio' | 'video') {
 }
 
 describe('local device input ownership', () => {
+  it('labels pending access without claiming a prompt or a live image', () => {
+    expect(deviceStartLabel('video')).toBe('Kamera wird angefragt…')
+    expect(deviceStartLabel('video', 'prompt')).toBe(deviceStartLabel('video'))
+    expect(deviceStartLabel('video', 'granted')).toBe('Kamera wird gestartet · Freigabe gespeichert')
+    expect(deviceStartLabel('audio', 'denied')).toContain('Zugriff im Profil gesperrt')
+  })
+  it('distinguishes duplicate camera and microphone names without changing source IDs', () => {
+    const devices = [
+      { deviceId: 'a', label: 'USB', kind: 'videoinput' },
+      { deviceId: 'b', label: 'USB', kind: 'videoinput' },
+      { deviceId: 'c', label: 'USB (1)', kind: 'videoinput' },
+      { deviceId: '', label: '', kind: 'videoinput' },
+      { deviceId: 'd', label: '', kind: 'videoinput' },
+      { deviceId: 'e', label: 'USB', kind: 'audioinput' },
+      { deviceId: 'f', label: 'USB', kind: 'audioinput' },
+    ] as const
+    expect(deviceInputOptions(devices, 'videoinput')).toEqual([
+      { deviceId: 'a', label: 'USB (2)' },
+      { deviceId: 'b', label: 'USB (3)' },
+      { deviceId: 'c', label: 'USB (1)' },
+      { deviceId: 'd', label: 'Kamera 4' },
+    ])
+    expect(deviceInputOptions(devices, 'audioinput')).toEqual([
+      { deviceId: 'e', label: 'USB (1)' },
+      { deviceId: 'f', label: 'USB (2)' },
+    ])
+  })
   it('withholds native macOS capture in packaged and development builds while allowing supported hosts', () => {
     expect(captureSupported(true, 'macos', '')).toBe(false)
     expect(captureSupported(true, undefined, 'MacIntel')).toBe(false)

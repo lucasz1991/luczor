@@ -3,6 +3,7 @@ import { runWorkflowImage, type WorkflowImageInput } from '@/services/workflows/
 import type { ToolDef } from './types'
 import { getToolSession } from './toolSessionCoordinator'
 import { validateToolArguments } from './validateArguments'
+import { ToolPreflightError } from './preflight'
 
 const schema = {
   type: 'object',
@@ -41,7 +42,7 @@ export const visionTools: ToolDef[] = [
     name: 'image_analyze',
     category: 'app',
     description:
-      'Zuerst capabilities für verfügbare lokale Bildfunktionen abfragen. capture erstellt ein temporäres Bild, ocr liest Text, compare vergleicht Pixel. vision benötigt eine separat eingerichtete externe Vision-Route und deren Freigaben; ein lokales Textmodell bietet keine Bildanalyse.',
+      'capabilities für lokale Bildfunktionen abfragen. capture erstellt nur bei angefragter Bildschirmaufnahme ein temporäres Bild vom gewählten Monitor. ocr liest Text, compare vergleicht Pixel. Szenenverständnis (vision) braucht eine eingerichtete und freigegebene externe Vision-Route. Kameraaufnahmen erfolgen manuell unter Medien.',
     parameters: schema,
     mutating: false,
     requiresApproval: true,
@@ -67,7 +68,11 @@ export const visionTools: ToolDef[] = [
         }
       }
       const account = await getVerifiedAccountSnapshot()
-      if (!account) throw new Error('Für Bildanalyse ist eine verifizierte Serververbindung erforderlich.')
+      if (!account)
+        throw new ToolPreflightError(
+          'image_account_required',
+          'Für Bildanalyse ist eine verifizierte Serververbindung erforderlich.'
+        )
       const session = await getToolSession(ctx, 'vision')
       return runWorkflowImage(input(args), {
         scope: session.scope,
