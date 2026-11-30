@@ -568,8 +568,15 @@ mod tests {
             .is_err());
     }
 
+    #[cfg(any(windows, unix))]
     #[test]
     fn revoking_generation_stops_a_running_native_process() {
+        use std::{
+            process::Command,
+            thread,
+            time::{Duration, Instant},
+        };
+
         let session = uuid::Uuid::new_v4().to_string();
         GATE.get_or_init(Mutex::default)
             .lock()
@@ -584,26 +591,55 @@ mod tests {
             scope_generation: None,
         };
         let lease = admit(&permit, true).unwrap();
-        let worker = std::thread::spawn(move || {
-            let mut command = std::process::Command::new("cmd.exe");
-            command.args(["/D", "/S", "/C", "ping 127.0.0.1 -n 20 >NUL"]);
+        let ready = std::env::temp_dir().join(format!("luczor-process-ready-{session}"));
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[IO.File]::WriteAllText($env:LUCZOR_PROCESS_READY, 'ready'); Start-Sleep -Seconds 60",
+            ]);
+            command
+        };
+        #[cfg(unix)]
+        let mut command = {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "printf ready > \"$LUCZOR_PROCESS_READY\"; exec sleep 60",
+            ]);
+            command
+        };
+        command.env("LUCZOR_PROCESS_READY", &ready);
+        let worker = thread::spawn(move || {
             super::super::process::run_bounded_command_guarded(
                 command,
                 None,
-                std::time::Duration::from_secs(5),
+                Duration::from_secs(20),
                 64,
                 Some(lease),
             )
         });
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let stopped = std::time::Instant::now();
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.is_file() && !worker.is_finished() && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let was_running = ready.is_file() && !worker.is_finished();
+        let stopped = Instant::now();
         GATE.get_or_init(Mutex::default)
             .lock()
             .unwrap()
             .update(policy(&session, 2, ExecutionMode::Observe, true))
             .unwrap();
-        assert!(worker.join().unwrap().is_err());
-        assert!(stopped.elapsed() < std::time::Duration::from_secs(2));
+        let result = worker.join();
+        let stop_duration = stopped.elapsed();
+        let _ = std::fs::remove_file(ready);
+        assert!(was_running, "the process did not signal startup");
+        let error = result.unwrap().err().expect("the process must be revoked");
+        assert_eq!(error, "Execution policy changed; local process stopped.");
+        assert!(stop_duration < Duration::from_secs(2), "{stop_duration:?}");
     }
 
     #[test]
