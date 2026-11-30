@@ -5921,8 +5921,6 @@ mod tests {
     use std::net::TcpListener;
     #[cfg(windows)]
     use std::path::Path;
-    #[cfg(windows)]
-    use std::process::Command;
     use std::time::Duration;
     #[cfg(windows)]
     use std::time::Instant;
