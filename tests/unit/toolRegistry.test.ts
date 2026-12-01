@@ -152,6 +152,8 @@ const TOOL_CONTRACT = [
   { name: 'browser_fill', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_select', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_download', category: 'app', mutating: true, requiresApproval: true },
+  { name: 'camera_status', category: 'app', mutating: false, requiresApproval: false },
+  { name: 'camera_capture', category: 'app', mutating: false, requiresApproval: true },
   { name: 'image_analyze', category: 'app', mutating: false, requiresApproval: true },
   { name: 'project_terminal_run', category: 'project', mutating: true, requiresApproval: true },
   { name: 'model_capabilities', category: 'app', mutating: false, requiresApproval: false },
@@ -199,12 +201,9 @@ const TOOL_CONTRACT = [
   { name: 'workspace_agent_cancel', category: 'app', mutating: true, requiresApproval: false },
 ] as const
 
-// Reviewed recovery contract: owned browser status/close, image capabilities and exact goal updates.
-// memory_recall now documents host-bound local/private versus external/shared retrieval.
-// These aggregate baselines also predate repository tools and fs_read's file_ref contract.
-// Keep that drift visible; browser-only changes are verified independently below.
-const TOOL_SCHEMA_SHA256 = 'f336e4ed9ffb3c9f73c42af81992de810e970648f431734d6ac339962e663082'
-const CORE_TOOL_SCHEMA_SHA256 = '1d87534f6026d88d58894ed504e3f335904d9b21bd7e351760adbcf748e151e0'
+// Model-facing contracts include the chat camera and the local analysis paths for captured images.
+const TOOL_SCHEMA_SHA256 = '2fd096c9190b3d150e21d5cef74a90f54132e61698b4783babeca5d409b5346d'
+const CORE_TOOL_SCHEMA_SHA256 = '879ca66d264ee2ce0e90fcf94bade01049768d037612f926b6b3d179b665a20d'
 const PROJECT_CONTEXT = { projectId: 'project-1' }
 
 describe('tool registry contract', () => {
@@ -401,18 +400,24 @@ describe('tool registry contract', () => {
 
   it('preserves every model-facing description and parameter schema', () => {
     const fingerprint = createHash('sha256').update(JSON.stringify(toOpenAITools())).digest('hex')
+    const noArgumentTools = [
+      'local_model_status',
+      'model_capabilities',
+      'device_list',
+      'browser_status',
+      'os_control_status',
+      'camera_status',
+      'camera_capture',
+    ]
 
     expect(fingerprint).toBe(TOOL_SCHEMA_SHA256)
-    for (const tool of toOpenAITools().filter(
-      item =>
-        !['local_model_status', 'model_capabilities', 'device_list', 'browser_status', 'os_control_status'].includes(
-          item.function.name
-        )
-    )) {
+    for (const tool of toOpenAITools().filter(item => !noArgumentTools.includes(item.function.name))) {
       const parameters = tool.function.parameters as { properties?: Record<string, unknown> }
       expect(Object.keys(parameters.properties ?? {})).not.toHaveLength(0)
     }
-    expect(getTool('local_model_status')!.parameters).toMatchObject({ properties: {}, additionalProperties: false })
+    for (const name of ['local_model_status', 'camera_status', 'camera_capture']) {
+      expect(getTool(name)!.parameters).toMatchObject({ properties: {}, additionalProperties: false })
+    }
   })
 
   it('avoids the b10809 grammar repetition boundary across the offered tool schemas', () => {

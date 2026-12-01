@@ -9,7 +9,7 @@ import {
   type GoalStepResult,
 } from '@/services/goals/autonomousGoal'
 
-const app = readFileSync('src/App.vue', 'utf8')
+const app = readFileSync('src/App.vue', 'utf8').replaceAll('\r\n', '\n')
 const javascript = (source: string) =>
   ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
@@ -94,6 +94,26 @@ describe('App goal admission integration', () => {
     await admittedTurn(context)(handle)
     expect(executeChatTurn).toHaveBeenCalledExactlyOnceWith(context.captured, handle, undefined, undefined)
     expect(runAttached).toHaveBeenCalledTimes(race ? 1 : 0)
+  })
+
+  it('handles a selected image without attaching the active goal', async () => {
+    const handle = { runId: 'image-run' }
+    const captured = { selectedImage: new File(['pixels'], 'image.png', { type: 'image/png' }) }
+    const executeChatTurn = vi.fn(async () => undefined)
+    const runAttached = vi.fn()
+    const context = {
+      responseStarted: false,
+      goalInput: undefined,
+      conversationId: 'chat',
+      captured,
+      resume: undefined,
+      mutations: { getConversation: () => ({ autonomousGoal: { active: true } }) },
+      autonomousGoal: { runAttached },
+      executeChatTurn,
+    }
+    await admittedTurn(context)(handle)
+    expect(executeChatTurn).toHaveBeenCalledExactlyOnceWith(captured, handle, undefined, undefined)
+    expect(runAttached).not.toHaveBeenCalled()
   })
 
   it('does not start or fall through to a normal answer when its handle is canceled during goal admission', async () => {

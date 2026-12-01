@@ -2791,7 +2791,11 @@ async function send(
       { principalId: captured.principalId, projectId: pid, conversationId, runId },
       async handle => {
         responseStarted = true
-        if (!selectedImage && !goalInput && mutations.getConversation(conversationId)?.autonomousGoal?.active) {
+        if (
+          !captured.selectedImage &&
+          !goalInput &&
+          mutations.getConversation(conversationId)?.autonomousGoal?.active
+        ) {
           let invoked = false
           let outcome: GoalStepResult | undefined
           await autonomousGoal.runAttached(conversationId, async (goal, signal) => {

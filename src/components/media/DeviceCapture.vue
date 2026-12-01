@@ -154,6 +154,7 @@ function currentFrame() {
   if (
     !alive ||
     props.disabled ||
+    typeof document === 'undefined' ||
     document.hidden ||
     !frameReady.value ||
     !video ||
