@@ -236,9 +236,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
                     @blur="commitName"
                     @keydown.enter.prevent="commitName"
                   />
-                  <p class="lz-hint">
-                    Der Name erscheint in der Kopfzeile, im Bildschirmrand-Nudge und in Kontextpaketen.
-                  </p>
+                  <p class="lz-hint">Der Name erscheint in der Kopfzeile, im Mini-Fenster und in Kontextpaketen.</p>
                 </div>
                 <div class="lz-card">
                   <div class="lz-card__head">

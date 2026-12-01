@@ -472,6 +472,10 @@ details[open] > summary .disclosure-arrow {
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
 }
+.system-status-panel[data-mode='tabs'],
+.system-status-panel[data-mode='dashboard'] {
+  z-index: 45;
+}
 .system-status-panel[data-mode='dashboard'] {
   inset: 0;
   width: 100vw;

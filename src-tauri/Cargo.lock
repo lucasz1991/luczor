@@ -6013,7 +6013,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-app"
-version = "2.9.9"
+version = "2.9.10"
 dependencies = [
  "arboard",
  "base64 0.22.1",

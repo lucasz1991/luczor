@@ -72,7 +72,6 @@ declare module 'vue' {
     MiniChatPopover: typeof import('./src/components/mini/MiniChatPopover.vue')['default']
     MiniChatSurface: typeof import('./src/components/mini/MiniChatSurface.vue')['default']
     MiniChatWindow: typeof import('./src/components/mini/MiniChatWindow.vue')['default']
-    MiniSystemPane: typeof import('./src/components/mini/MiniSystemPane.vue')['default']
     ModelControlPanel: typeof import('./src/components/tools/ModelControlPanel.vue')['default']
     ModelSelector: typeof import('./src/components/ai/ModelSelector.vue')['default']
     ModelUsageSettings: typeof import('./src/components/settings/ModelUsageSettings.vue')['default']

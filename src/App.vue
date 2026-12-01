@@ -27,8 +27,6 @@ import HandoffNotice from './components/ai/HandoffNotice.vue'
 import SystemStatusPanel from './components/SystemStatusPanel.vue'
 import MemoryExplorerPage from '@/features/memory/MemoryExplorerPage.vue'
 import { hasLiveWork, liveWork, setModelPhase } from '@/services/memory/modelActivity'
-import { createSystemStatusMonitor } from '@/services/systemStatusMonitor'
-import { lastLocalModelStatus, readLocalModelStatus } from '@/services/localModelStatus'
 import { useMemoryObservatoryHost } from '@/features/memory/observatory'
 import ToastHost from './components/ai/ToastHost.vue'
 import ContextInspector from './components/ContextInspector.vue'
@@ -161,9 +159,6 @@ import ResourceRecoveryDialog from '@/components/ai/ResourceRecoveryDialog.vue'
 import { localInferenceCoordinator } from '@/services/inference/coordinator'
 import { useIdleOptimization } from '@/composables/useIdleOptimization'
 import { miniStatus } from '@/services/miniChat/presentation'
-import type { MiniSnapshot } from '@/services/miniChat/types'
-import { snapshotMemoryActivity } from '@/services/memory/activity'
-import { snapshotNetworkActivity } from '@/services/networkActivity'
 import {
   activityLabel,
   createChatActivity,
@@ -3609,48 +3604,6 @@ watch(
   () => scheduleSave(state),
   { deep: true }
 )
-// Metrics for the nudge's Systemstatus pane: sampled every 2 s only while the pane is visible.
-const miniSystemMonitor = createSystemStatusMonitor({ intervalMs: 2_000, maxHistory: 24 })
-/** Same counters the main window's activity charts sample; the nudge cannot measure them itself. */
-function miniSystemActivity(): NonNullable<MiniSnapshot['system']>['activity'] {
-  const network = snapshotNetworkActivity()
-  const native = miniSystemMonitor.state.availability === 'live' ? miniSystemMonitor.state.sample?.network_local : null
-  const counters = (value: typeof network.external) => ({
-    sentBytes: value.sentBytes,
-    receivedBytes: value.receivedBytes,
-    requests: value.requests,
-    activeRequests: value.activeRequests,
-    failedRequests: value.failedRequests,
-  })
-  const memory = snapshotMemoryActivity()
-  return {
-    at: Date.now(),
-    memory: {
-      reads: memory.reads,
-      writes: memory.writes,
-      activeReads: memory.activeReads,
-      activeWrites: memory.activeWrites,
-      failedReads: memory.failedReads,
-      failedWrites: memory.failedWrites,
-    },
-    external: counters(network.external),
-    local: native
-      ? {
-          sentBytes: network.local.sentBytes + native.sent_bytes,
-          receivedBytes: network.local.receivedBytes + native.received_bytes,
-          requests: network.local.requests + native.requests,
-          activeRequests: network.local.activeRequests + native.active_requests,
-          failedRequests: network.local.failedRequests + native.failed_requests,
-        }
-      : null,
-  }
-}
-const miniSystemWatchers = ref(0)
-let miniSystemTimeout: ReturnType<typeof setTimeout> | undefined
-onBeforeUnmount(() => {
-  if (miniSystemTimeout) clearTimeout(miniSystemTimeout)
-  miniSystemMonitor.dispose()
-})
 const miniChat = useMiniChatHost({
   thinkingTier: () => thinkingTier.value,
   thinkingBudget: () => visibleThinkingBudget.value,
@@ -3724,49 +3677,6 @@ const miniChat = useMiniChatHost({
   togglePushToTalk,
   toggleWakeWord: toggleListening,
   appearance: () => ({ accent: appearanceAccentColor(), assistantName: appearance.assistantName }),
-  system: () =>
-    miniSystemWatchers.value > 0 && miniSystemMonitor.state.availability !== 'idle'
-      ? {
-          sample: miniSystemMonitor.state.sample,
-          history: miniSystemMonitor.state.history,
-          availability: miniSystemMonitor.state.availability,
-          lastUpdatedAt: miniSystemMonitor.state.lastUpdatedAt,
-          model: {
-            name: lastLocalModelStatus.value?.modelName ?? 'Lokales Modell',
-            label: lastLocalModelStatus.value?.label ?? 'Status noch nicht gelesen',
-            state: lastLocalModelStatus.value?.state ?? 'unavailable',
-            running: miniSystemMonitor.state.sample?.model_running ?? null,
-          },
-          activity: miniSystemActivity(),
-          tools: {
-            channels: (
-              [
-                ['audio', 'Audio'],
-                ['network', 'Netz'],
-                ['file', 'Datei'],
-                ['os', 'System'],
-              ] as const
-            )
-              // Keys are the closed activity-channel union above, not external input.
-              // eslint-disable-next-line security/detect-object-injection
-              .map(([key, label]) => ({ key, label, level: Math.min(1, Math.max(0, hud.activity[key])) })),
-            lastTool: hud.lastTool,
-          },
-        }
-      : null,
-  watchSystem: active => {
-    // The nudge samples only while its Systemstatus pane is open; a stale watcher expires on its own.
-    miniSystemWatchers.value = active ? 1 : 0
-    if (miniSystemTimeout) clearTimeout(miniSystemTimeout)
-    if (active) {
-      miniSystemMonitor.setActive(true)
-      void readLocalModelStatus().catch(() => undefined)
-      miniSystemTimeout = setTimeout(() => {
-        miniSystemWatchers.value = 0
-        miniSystemMonitor.setActive(false)
-      }, 600_000)
-    } else miniSystemMonitor.setActive(false)
-  },
   context: () => ({
     project: activeProject.value ? { id: activeProject.value.id, name: activeProject.value.name } : null,
     mode: mode.value,
@@ -4215,6 +4125,12 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
             />
           </button>
           <div class="header__workspace">{{ activeConversation?.title ?? 'Chat' }}</div>
+          <span
+            class="header__run-state"
+            :data-state="pendingApprovals.length ? 'waiting' : conversationBusy ? 'running' : 'ready'"
+            role="status"
+            >{{ pendingApprovals.length ? 'Freigabe offen' : conversationBusy ? activeChatLabel : 'Bereit' }}</span
+          >
         </div>
 
         <WorkspaceHeaderActions
@@ -4230,42 +4146,381 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
           @action="headerAction"
         />
       </div>
-      <p v-if="modeConfirmationError" class="repo-graph-message" role="alert">{{ modeConfirmationError }}</p>
-      <p v-if="miniChat.error.value" class="ai-muted" role="alert">{{ miniChat.error.value }}</p>
+      <div class="ai-chat-workarea" :class="{ 'is-docked': browserPanel.expanded && browserPanel.viewMode === 'mini' }">
+        <div class="ai-chat-workarea__conversation">
+          <p v-if="modeConfirmationError" class="repo-graph-message" role="alert">{{ modeConfirmationError }}</p>
+          <p v-if="miniChat.error.value" class="ai-muted" role="alert">{{ miniChat.error.value }}</p>
 
-      <!-- Overlay stays anchored above the independently scrolling conversation. -->
-      <ChatComposer scroll-id="messages" :follow="hasConversation" :flush-workspace="browserPanel.expanded">
-        <template #overlay>
-          <ChatProjectOverlay
-            v-model:context-expanded="showContext"
-            v-model:checklist-expanded="showChecklist"
-            :project-id="activeProjectId"
-            :has-checklist="!!activePlanningSession || activeChecklist.steps.length > 0"
-          >
-            <template #checklist>
-              <section v-if="activePlanningSession" class="planning-status" aria-label="Aktueller Planungsstand">
-                <div aria-live="polite">
-                  <strong>{{ planningStatusLabel }}</strong>
-                  <span v-if="activePlanningSession.plan"
-                    >{{ activePlanningSession.plan.steps.length }} Schritte · Revision
-                    {{ activePlanningSession.revision }}</span
-                  >
-                </div>
-                <button type="button" @click="openPlanning()">Planungsfenster öffnen</button>
-                <button v-if="planningBusy" type="button" @click="planningHub.cancel(activeProjectId)">
-                  Abbrechen
-                </button>
-              </section>
-              <PlanPanel
+          <!-- Overlay stays anchored above the independently scrolling conversation. -->
+          <ChatComposer scroll-id="messages" :follow="hasConversation" :flush-workspace="browserPanel.expanded">
+            <template #overlay>
+              <ChatProjectOverlay
+                v-model:context-expanded="showContext"
+                v-model:checklist-expanded="showChecklist"
                 :project-id="activeProjectId"
-                :collapsed="false"
-                @toggle="showChecklist = false"
-                @planning="planFromChecklist"
-              />
+                :has-checklist="!!activePlanningSession || activeChecklist.steps.length > 0"
+              >
+                <template #checklist>
+                  <section v-if="activePlanningSession" class="planning-status" aria-label="Aktueller Planungsstand">
+                    <div aria-live="polite">
+                      <strong>{{ planningStatusLabel }}</strong>
+                      <span v-if="activePlanningSession.plan"
+                        >{{ activePlanningSession.plan.steps.length }} Schritte · Revision
+                        {{ activePlanningSession.revision }}</span
+                      >
+                    </div>
+                    <button type="button" @click="openPlanning()">Planungsfenster öffnen</button>
+                    <button v-if="planningBusy" type="button" @click="planningHub.cancel(activeProjectId)">
+                      Abbrechen
+                    </button>
+                  </section>
+                  <PlanPanel
+                    :project-id="activeProjectId"
+                    :collapsed="false"
+                    @toggle="showChecklist = false"
+                    @planning="planFromChecklist"
+                  />
+                </template>
+              </ChatProjectOverlay>
             </template>
-          </ChatProjectOverlay>
-        </template>
-        <template #workspace>
+            <div v-if="!hasConversation" class="ai-welcome">
+              <span class="ai-welcome__mark" aria-hidden="true">
+                <picture>
+                  <source
+                    media="(prefers-reduced-motion: reduce)"
+                    srcset="/brand/luczor-icon.svg"
+                    type="image/svg+xml"
+                  />
+                  <img src="/brand/luczor-animated.gif" width="56" height="56" alt="" />
+                </picture>
+              </span>
+              <span class="ai-eyebrow">DEIN PERSÖNLICHER WORKSPACE</span>
+              <h1>Woran arbeiten wir heute?</h1>
+              <p v-if="standaloneChat">
+                Platz für deine Fragen und Ideen.<br />Einfach mit {{ appearance.assistantName }} loslegen.
+              </p>
+              <p v-else>
+                Von der ersten Idee bis zum letzten Schritt.<br />Mit deinem Projekt, deinem Kontext und
+                {{ appearance.assistantName }}.
+              </p>
+              <div class="ai-starters">
+                <button type="button" @click="handlePromptCommand('plan')">
+                  <AiIcon name="check" /><span
+                    >Gemeinsam planen<small>Ziele, Fragen und Schritte im Chat besprechen</small></span
+                  ><AiIcon name="arrow" /></button
+                ><button
+                  v-if="standaloneChat"
+                  type="button"
+                  @click="editSelection('Hilf mir,', 'eine Idee weiterzuentwickeln.')"
+                >
+                  <AiIcon name="spark" /><span
+                    >Eine Idee entwickeln<small>Gedanken sortieren und Neues entdecken</small></span
+                  ><AiIcon name="arrow" /></button
+                ><button
+                  v-else
+                  type="button"
+                  @click="
+                    editSelection('Analysiere', 'den aktuellen Projektzustand und die nächsten sinnvollen Schritte.')
+                  "
+                >
+                  <AiIcon name="code" /><span>Ein Projekt verstehen<small>Zusammenhänge sichtbar machen</small></span
+                  ><AiIcon name="arrow" />
+                </button>
+              </div>
+            </div>
+            <template v-for="m in messages" :key="m.id">
+              <article
+                v-if="!isWelcomeMessage(m)"
+                class="ai-message"
+                :class="[
+                  m.role === 'user' ? 'ai-message--user' : 'ai-message--assistant',
+                  { 'is-running': messageRunActive(m) },
+                ]"
+              >
+                <button
+                  type="button"
+                  class="ai-message__copy"
+                  :aria-label="m.role === 'user' ? 'Nachricht kopieren' : 'Antwort kopieren'"
+                  @click="copyMessageText(m)"
+                >
+                  <AiIcon name="copy" :size="11" />{{ copiedMessageId === m.id ? 'Kopiert' : 'Kopieren' }}
+                </button>
+                <header>
+                  <strong>{{ m.role === 'user' ? 'Du' : appearance.assistantName }}</strong
+                  ><time>{{ formatChatTime(m.ts) }}</time
+                  ><span v-if="m.meta.inputSource && m.meta.inputSource !== 'keyboard'" class="ai-badge"
+                    >Gesprochen</span
+                  ><span
+                    v-if="messageRouteLabel(m.meta)"
+                    class="ai-message__model"
+                    :title="m.meta.provider || (m.meta.inferenceTarget === 'local_llama_cpp' ? 'Lokales Modell' : '')"
+                    >{{ messageRouteLabel(m.meta) }}</span
+                  >
+                </header>
+                <template v-if="m.role === 'assistant'">
+                  <ResearchRunCard
+                    v-for="research in messageResearch(m)"
+                    :key="research.id"
+                    :run="research"
+                    @pause="researchAction(() => pauseResearch(research.id))"
+                    @resume="note => researchAction(() => resumeResearch(research.id, mode, thinkingTier, note))"
+                    @stop="researchAction(() => stopResearch(research.id))"
+                    @open-report="researchAction(() => openResearch(research.id, mode, true))"
+                    @open-folder="researchAction(() => openResearch(research.id, mode))"
+                  />
+                  <ChatTurnTimeline
+                    :activity="chatActivities[m.id]"
+                    :commentary="m.meta.commentary ?? []"
+                    :tools="messageTools(m)"
+                    :active="messageRunActive(m)"
+                  />
+                  <button
+                    v-if="m.meta.imageSourceAction"
+                    type="button"
+                    class="ai-button"
+                    :disabled="hud.killSwitch"
+                    @click="
+                      m.meta.imageSourceAction === 'camera'
+                        ? revealCameraPanel(activeProjectId, activeConversationId)
+                        : openSettings('computer')
+                    "
+                  >
+                    {{ m.meta.imageSourceAction === 'camera' ? 'Kamera in Medien öffnen' : 'Bildschirm auswählen' }}
+                  </button>
+                  <WorkflowChatCards
+                    :workflows="messageWorkflows(m)"
+                    :project-id="activeProjectId"
+                    :disabled="sending || hud.killSwitch"
+                    :read-only="mode === 'observe'"
+                    @open="openWorkflows"
+                    @discuss="improveWorkflow"
+                  />
+                  <SelectionActions :disabled="sending" @action="editSelection" @speak="speakSelectedText">
+                    <StreamingText
+                      v-if="m.content || m.meta.question || m.meta.bullets?.length || !chatActivities[m.id]"
+                      :content="m.content"
+                      :streaming="messageRunActive(m)"
+                      :show-stream-status="!chatActivities[m.id]"
+                      :animate="false"
+                      :question="m.meta.question"
+                      :follow-ups="m.meta.bullets"
+                      :disabled="sending"
+                      :speech-key="`${m.id}:answer`"
+                      :speech-disabled="!serverSpeechText(m, { allowLocalContent: localSpeechAllowed })"
+                      speech-disabled-reason="Lokale oder unvollständige Inhalte werden nicht an den Sprachserver gesendet."
+                      @speak="speakMessage(m)"
+                      @follow-up="sendSuggestion"
+                    >
+                      <template #actions
+                        ><button
+                          v-if="m.meta.llmRequestId"
+                          type="button"
+                          class="ai-icon-button"
+                          aria-label="Antwort als hilfreich bewerten"
+                          title="Hilfreich"
+                          @click="rateAssistantMessage(m, 1)"
+                        >
+                          <AiIcon name="thumb-up" :size="14" /></button
+                        ><button
+                          v-if="m.meta.llmRequestId"
+                          type="button"
+                          class="ai-icon-button"
+                          aria-label="Antwort als nicht hilfreich bewerten"
+                          title="Nicht hilfreich"
+                          @click="rateAssistantMessage(m, -1)"
+                        >
+                          <AiIcon name="thumb-down" :size="14" /></button
+                      ></template>
+                    </StreamingText>
+                  </SelectionActions>
+                  <AssistantResponseFooter
+                    :message-id="m.id"
+                    :active-message-id="activeThinkingBudget?.messageId"
+                    :usage="m.meta.tokenUsage"
+                    :active="chatActivities[m.id]?.status === 'running'"
+                    :budget="visibleThinkingBudget"
+                    :control="controlChatThinking"
+                    @stop="stopGenerating"
+                  />
+                  <AgentTeamResults v-if="m.meta.specialistOutcomes?.length" :outcomes="m.meta.specialistOutcomes" />
+                  <HandoffNotice
+                    v-if="m.meta.handoff"
+                    :handoff="m.meta.handoff"
+                    :local-available="localChatModelAvailable()"
+                    :busy="conversationBusy"
+                    :can-switch-mode="selectedRouteModeFor(activeConversationId) === 'claude'"
+                    @accept="acceptHandoff(m)"
+                    @decline="declineHandoff(m)"
+                    @switch-mode="switchModeAndAcceptHandoff(m)"
+                  />
+                  <div v-if="canAnswerLocally(m)" class="ai-continuation">
+                    <button
+                      class="ai-model-button"
+                      type="button"
+                      :disabled="conversationBusy || !localChatModelAvailable()"
+                      title="Dieselbe Anfrage vom lokalen Modell bearbeiten lassen. Diese Runde wird nicht an Claude gesendet."
+                      @click="answerLocally(m)"
+                    >
+                      Lokal neu beantworten
+                    </button>
+                  </div>
+                  <div v-if="continuations[m.id]" class="ai-continuation">
+                    <button
+                      class="ai-model-button"
+                      type="button"
+                      :disabled="conversationBusy"
+                      title="Mit dem erhaltenen Arbeitskontext fortsetzen. Es wird keine neue Nutzernachricht angelegt."
+                      @click="resumeWork(m.id)"
+                    >
+                      Weiterarbeiten
+                    </button>
+                    <span>{{
+                      continuations[m.id]?.gaps.length
+                        ? 'Temporäre Quellen müssen erneut gelesen werden'
+                        : 'Arbeitsstand gesichert'
+                    }}</span>
+                  </div>
+                </template>
+                <p v-else class="ai-message__user-text">{{ m.content }}</p>
+              </article>
+            </template>
+            <ChatWorkingIndicator v-if="activeChatMessage" :label="activeChatLabel" />
+          </ChatComposer>
+
+          <!-- Tool audit log -->
+          <div v-if="showAudit" class="audit">
+            <span class="tac-label audit__title">Tool-Protokoll</span>
+            <div v-if="toolAudit.length" class="audit-list">
+              <div v-for="a in toolAudit" :key="a.id" class="audit-row" :class="a.ok ? 'is-ok' : 'is-fail'">
+                <span class="audit-row__status" />
+                <span class="audit-row__tool"
+                  >{{ a.name }}<template v-if="a.error"> — {{ a.error }}</template
+                  ><template v-else-if="a.result"> — {{ a.result }}</template></span
+                >
+                <span class="audit-row__verdict">{{ a.ok ? 'OK' : 'FAIL' }}</span>
+                <span class="audit-row__time">{{ formatChatTime(a.ts, true) }}</span>
+              </div>
+            </div>
+            <div v-else class="empty">Noch keine Tool-Ausführungen.</div>
+          </div>
+
+          <div v-if="pendingApprovals.length" class="ai-approvals">
+            <ApprovalCard
+              v-for="call in pendingApprovals"
+              :key="call.id"
+              :title="call.name"
+              :description="`Luczor möchte dieses Tool ausführen${call.category ? ' · ' + call.category : ''}.`"
+              :detail="previewToolArguments(call.args, 12000)"
+              :notice="approvalDataNotice(call)"
+              @approve="approveTool(call.id)"
+              @reject="rejectTool(call.id)"
+            />
+          </div>
+
+          <!-- Only gated dictation reaches the composer; ambient speech is never shown. A one-off
+           notice/error left once dictation has actually stopped becomes a toast instead (see the
+           voiceInputView watcher above) — this bar only ever shows a still-active session now. -->
+          <div
+            v-if="voiceInputView.mode"
+            class="voice-input-status"
+            :class="{ 'is-error': !!voiceInputView.error }"
+            role="status"
+            aria-live="polite"
+          >
+            <div>
+              <strong>{{ voiceInputLabel }}</strong>
+              <span>{{ voiceInputView.error || voiceInputView.notice }}</span>
+            </div>
+            <button
+              type="button"
+              @click="voiceInputSession.stop('Aufnahme gestoppt. Der bisherige Text bleibt zum Prüfen stehen.')"
+            >
+              Aufnahme abbrechen
+            </button>
+          </div>
+
+          <!-- A read-aloud failure becomes a toast too (see the speechError watcher above); this bar
+           only ever shows while playback is actually running. -->
+          <div v-if="speechPending" class="speech-output" aria-live="polite">
+            <ReadAloudText
+              v-if="
+                readAlongState &&
+                (!readAlongState.key || readAlongState.key === 'context' || readAlongState.key.startsWith('phase:'))
+              "
+              :playback="readAlongState"
+            />
+            <span v-else>{{ speechOutputLabel }}</span>
+            <button type="button" @click="stopVoiceOutput">Vorlesen stoppen</button>
+          </div>
+
+          <div ref="composerShell" class="ai-main-composer">
+            <div
+              v-if="interruptedRun && !sending"
+              class="ai-muted"
+              role="status"
+              style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px"
+            >
+              <span>Unterbrochener Auftrag · Fortschritt bleibt erhalten.</span>
+              <button type="button" class="ai-button" @click="prepareInterruptedReview">Stand zuerst prüfen</button>
+            </div>
+            <div
+              v-if="sending && input.trim()"
+              class="ai-muted"
+              style="display: flex; justify-content: flex-end; margin-bottom: 6px"
+            >
+              <button type="button" class="ai-button" :disabled="sendAdmission" @click="send()">
+                Nachricht nach diesem Auftrag senden
+              </button>
+            </div>
+            <PromptBar
+              ref="promptBar"
+              v-model="input"
+              v-model:thinking-tier="thinkingTier"
+              v-model:route-mode="chatRouteMode"
+              v-model:claude-model="claudeModel"
+              :claude-available="claudeModesUsable"
+              :claude-models="claudeMainPolicy.models"
+              :model-info="composerModelInfo"
+              :local-continuation="localContinuation"
+              :external-allowed="modelUsageSettings.externalEnabled"
+              :mode="mode"
+              :mode-title="modeTitle"
+              :mode-busy="modeConfirmationPending"
+              :allow-unrestricted="allowUnrestricted"
+              :busy="conversationBusy"
+              :recording="isRecording"
+              :listening="listening"
+              :voice-busy="voiceInputView.starting || voiceInputView.finishing"
+              :context-label="standaloneChat ? undefined : activeWorkspace?.displayName || activeProject?.name"
+              :commands="promptCommands"
+              @input="setComposerInput(input, 'keyboard')"
+              @send="send"
+              @stop="sending ? stopGenerating() : planningBusy ? planningHub.cancel(activeProjectId) : stopGenerating()"
+              @record="togglePushToTalk"
+              @listen="toggleListening"
+              @voice-start="startConfiguredVoice"
+              @voice-stop="voiceInputSession.stop()"
+              @context="showContext = !showContext"
+              @command="handlePromptCommand"
+              @update:mode="selectMode"
+              @resume-claude="resumeClaude"
+            >
+              <template #heading-start>
+                <span v-if="parseResearchEntry(input)" class="ai-badge">Deep-Recherche · mit Quellen und Bericht</span>
+                <AutonomousGoalControl
+                  :key="activeConversationId"
+                  :model="autonomousGoal.model.value"
+                  :busy="conversationBusy"
+                  compact
+                  @save="autonomousGoal.save"
+                  @toggle="autonomousGoal.toggle"
+                />
+              </template>
+            </PromptBar>
+            <p v-if="autonomousGoal.error.value" role="alert">{{ autonomousGoal.error.value }}</p>
+          </div>
+        </div>
+        <aside v-if="browserPanel.expanded" class="ai-playground-dock" aria-label="Chat Playground">
           <BrowserPanel
             v-if="browserPanel.expanded"
             :project-id="activeProjectId"
@@ -4275,6 +4530,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
             :workspace-ready="activeWorkspace?.status === 'ready'"
             :mode="mode"
             :kill-switch="hud.killSwitch"
+            :docked="browserPanel.viewMode === 'mini'"
             :suspended="
               showSettings ||
               showCreateProject ||
@@ -4288,335 +4544,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
             "
             @bind-folder="activeWorkspace ? changeProjectWorkspace() : bindCurrentProjectWorkspace()"
           />
-        </template>
-        <div v-if="!hasConversation" class="ai-welcome">
-          <span class="ai-welcome__mark" aria-hidden="true">
-            <picture>
-              <source media="(prefers-reduced-motion: reduce)" srcset="/brand/luczor-icon.svg" type="image/svg+xml" />
-              <img src="/brand/luczor-animated.gif" width="56" height="56" alt="" />
-            </picture>
-          </span>
-          <span class="ai-eyebrow">DEIN PERSÖNLICHER WORKSPACE</span>
-          <h1>Woran arbeiten wir heute?</h1>
-          <p v-if="standaloneChat">
-            Platz für deine Fragen und Ideen.<br />Einfach mit {{ appearance.assistantName }} loslegen.
-          </p>
-          <p v-else>
-            Von der ersten Idee bis zum letzten Schritt.<br />Mit deinem Projekt, deinem Kontext und
-            {{ appearance.assistantName }}.
-          </p>
-          <div class="ai-starters">
-            <button type="button" @click="handlePromptCommand('plan')">
-              <AiIcon name="check" /><span
-                >Gemeinsam planen<small>Ziele, Fragen und Schritte im Chat besprechen</small></span
-              ><AiIcon name="arrow" /></button
-            ><button
-              v-if="standaloneChat"
-              type="button"
-              @click="editSelection('Hilf mir,', 'eine Idee weiterzuentwickeln.')"
-            >
-              <AiIcon name="spark" /><span
-                >Eine Idee entwickeln<small>Gedanken sortieren und Neues entdecken</small></span
-              ><AiIcon name="arrow" /></button
-            ><button
-              v-else
-              type="button"
-              @click="editSelection('Analysiere', 'den aktuellen Projektzustand und die nächsten sinnvollen Schritte.')"
-            >
-              <AiIcon name="code" /><span>Ein Projekt verstehen<small>Zusammenhänge sichtbar machen</small></span
-              ><AiIcon name="arrow" />
-            </button>
-          </div>
-        </div>
-        <template v-for="m in messages" :key="m.id">
-          <article
-            v-if="!isWelcomeMessage(m)"
-            class="ai-message"
-            :class="[
-              m.role === 'user' ? 'ai-message--user' : 'ai-message--assistant',
-              { 'is-running': messageRunActive(m) },
-            ]"
-          >
-            <button
-              type="button"
-              class="ai-message__copy"
-              :aria-label="m.role === 'user' ? 'Nachricht kopieren' : 'Antwort kopieren'"
-              @click="copyMessageText(m)"
-            >
-              <AiIcon name="copy" :size="11" />{{ copiedMessageId === m.id ? 'Kopiert' : 'Kopieren' }}
-            </button>
-            <header>
-              <strong>{{ m.role === 'user' ? 'Du' : appearance.assistantName }}</strong
-              ><time>{{ formatChatTime(m.ts) }}</time
-              ><span v-if="m.meta.inputSource && m.meta.inputSource !== 'keyboard'" class="ai-badge">Gesprochen</span
-              ><span
-                v-if="messageRouteLabel(m.meta)"
-                class="ai-message__model"
-                :title="m.meta.provider || (m.meta.inferenceTarget === 'local_llama_cpp' ? 'Lokales Modell' : '')"
-                >{{ messageRouteLabel(m.meta) }}</span
-              >
-            </header>
-            <template v-if="m.role === 'assistant'">
-              <ResearchRunCard
-                v-for="research in messageResearch(m)"
-                :key="research.id"
-                :run="research"
-                @pause="researchAction(() => pauseResearch(research.id))"
-                @resume="note => researchAction(() => resumeResearch(research.id, mode, thinkingTier, note))"
-                @stop="researchAction(() => stopResearch(research.id))"
-                @open-report="researchAction(() => openResearch(research.id, mode, true))"
-                @open-folder="researchAction(() => openResearch(research.id, mode))"
-              />
-              <ChatTurnTimeline
-                :activity="chatActivities[m.id]"
-                :commentary="m.meta.commentary ?? []"
-                :tools="messageTools(m)"
-                :active="messageRunActive(m)"
-              />
-              <button
-                v-if="m.meta.imageSourceAction"
-                type="button"
-                class="ai-button"
-                :disabled="hud.killSwitch"
-                @click="
-                  m.meta.imageSourceAction === 'camera'
-                    ? revealCameraPanel(activeProjectId, activeConversationId)
-                    : openSettings('computer')
-                "
-              >
-                {{ m.meta.imageSourceAction === 'camera' ? 'Kamera in Medien öffnen' : 'Bildschirm auswählen' }}
-              </button>
-              <WorkflowChatCards
-                :workflows="messageWorkflows(m)"
-                :project-id="activeProjectId"
-                :disabled="sending || hud.killSwitch"
-                :read-only="mode === 'observe'"
-                @open="openWorkflows"
-                @discuss="improveWorkflow"
-              />
-              <SelectionActions :disabled="sending" @action="editSelection" @speak="speakSelectedText">
-                <StreamingText
-                  v-if="m.content || m.meta.question || m.meta.bullets?.length || !chatActivities[m.id]"
-                  :content="m.content"
-                  :streaming="messageRunActive(m)"
-                  :show-stream-status="!chatActivities[m.id]"
-                  :animate="false"
-                  :question="m.meta.question"
-                  :follow-ups="m.meta.bullets"
-                  :disabled="sending"
-                  :speech-key="`${m.id}:answer`"
-                  :speech-disabled="!serverSpeechText(m, { allowLocalContent: localSpeechAllowed })"
-                  speech-disabled-reason="Lokale oder unvollständige Inhalte werden nicht an den Sprachserver gesendet."
-                  @speak="speakMessage(m)"
-                  @follow-up="sendSuggestion"
-                >
-                  <template #actions
-                    ><button
-                      v-if="m.meta.llmRequestId"
-                      type="button"
-                      class="ai-icon-button"
-                      aria-label="Antwort als hilfreich bewerten"
-                      title="Hilfreich"
-                      @click="rateAssistantMessage(m, 1)"
-                    >
-                      <AiIcon name="thumb-up" :size="14" /></button
-                    ><button
-                      v-if="m.meta.llmRequestId"
-                      type="button"
-                      class="ai-icon-button"
-                      aria-label="Antwort als nicht hilfreich bewerten"
-                      title="Nicht hilfreich"
-                      @click="rateAssistantMessage(m, -1)"
-                    >
-                      <AiIcon name="thumb-down" :size="14" /></button
-                  ></template>
-                </StreamingText>
-              </SelectionActions>
-              <AssistantResponseFooter
-                :message-id="m.id"
-                :active-message-id="activeThinkingBudget?.messageId"
-                :usage="m.meta.tokenUsage"
-                :active="chatActivities[m.id]?.status === 'running'"
-                :budget="visibleThinkingBudget"
-                :control="controlChatThinking"
-                @stop="stopGenerating"
-              />
-              <AgentTeamResults v-if="m.meta.specialistOutcomes?.length" :outcomes="m.meta.specialistOutcomes" />
-              <HandoffNotice
-                v-if="m.meta.handoff"
-                :handoff="m.meta.handoff"
-                :local-available="localChatModelAvailable()"
-                :busy="conversationBusy"
-                :can-switch-mode="selectedRouteModeFor(activeConversationId) === 'claude'"
-                @accept="acceptHandoff(m)"
-                @decline="declineHandoff(m)"
-                @switch-mode="switchModeAndAcceptHandoff(m)"
-              />
-              <div v-if="canAnswerLocally(m)" class="ai-continuation">
-                <button
-                  class="ai-model-button"
-                  type="button"
-                  :disabled="conversationBusy || !localChatModelAvailable()"
-                  title="Dieselbe Anfrage vom lokalen Modell bearbeiten lassen. Diese Runde wird nicht an Claude gesendet."
-                  @click="answerLocally(m)"
-                >
-                  Lokal neu beantworten
-                </button>
-              </div>
-              <div v-if="continuations[m.id]" class="ai-continuation">
-                <button
-                  class="ai-model-button"
-                  type="button"
-                  :disabled="conversationBusy"
-                  title="Mit dem erhaltenen Arbeitskontext fortsetzen. Es wird keine neue Nutzernachricht angelegt."
-                  @click="resumeWork(m.id)"
-                >
-                  Weiterarbeiten
-                </button>
-                <span>{{
-                  continuations[m.id]?.gaps.length
-                    ? 'Temporäre Quellen müssen erneut gelesen werden'
-                    : 'Arbeitsstand gesichert'
-                }}</span>
-              </div>
-            </template>
-            <p v-else class="ai-message__user-text">{{ m.content }}</p>
-          </article>
-        </template>
-        <ChatWorkingIndicator v-if="activeChatMessage" :label="activeChatLabel" />
-      </ChatComposer>
-
-      <!-- Tool audit log -->
-      <div v-if="showAudit" class="audit">
-        <span class="tac-label audit__title">Tool-Protokoll</span>
-        <div v-if="toolAudit.length" class="audit-list">
-          <div v-for="a in toolAudit" :key="a.id" class="audit-row" :class="a.ok ? 'is-ok' : 'is-fail'">
-            <span class="audit-row__status" />
-            <span class="audit-row__tool"
-              >{{ a.name }}<template v-if="a.error"> — {{ a.error }}</template
-              ><template v-else-if="a.result"> — {{ a.result }}</template></span
-            >
-            <span class="audit-row__verdict">{{ a.ok ? 'OK' : 'FAIL' }}</span>
-            <span class="audit-row__time">{{ formatChatTime(a.ts, true) }}</span>
-          </div>
-        </div>
-        <div v-else class="empty">Noch keine Tool-Ausführungen.</div>
-      </div>
-
-      <div v-if="pendingApprovals.length" class="ai-approvals">
-        <ApprovalCard
-          v-for="call in pendingApprovals"
-          :key="call.id"
-          :title="call.name"
-          :description="`Luczor möchte dieses Tool ausführen${call.category ? ' · ' + call.category : ''}.`"
-          :detail="previewToolArguments(call.args, 12000)"
-          :notice="approvalDataNotice(call)"
-          @approve="approveTool(call.id)"
-          @reject="rejectTool(call.id)"
-        />
-      </div>
-
-      <!-- Only gated dictation reaches the composer; ambient speech is never shown. A one-off
-           notice/error left once dictation has actually stopped becomes a toast instead (see the
-           voiceInputView watcher above) — this bar only ever shows a still-active session now. -->
-      <div
-        v-if="voiceInputView.mode"
-        class="voice-input-status"
-        :class="{ 'is-error': !!voiceInputView.error }"
-        role="status"
-        aria-live="polite"
-      >
-        <div>
-          <strong>{{ voiceInputLabel }}</strong>
-          <span>{{ voiceInputView.error || voiceInputView.notice }}</span>
-        </div>
-        <button
-          type="button"
-          @click="voiceInputSession.stop('Aufnahme gestoppt. Der bisherige Text bleibt zum Prüfen stehen.')"
-        >
-          Aufnahme abbrechen
-        </button>
-      </div>
-
-      <!-- A read-aloud failure becomes a toast too (see the speechError watcher above); this bar
-           only ever shows while playback is actually running. -->
-      <div v-if="speechPending" class="speech-output" aria-live="polite">
-        <ReadAloudText
-          v-if="
-            readAlongState &&
-            (!readAlongState.key || readAlongState.key === 'context' || readAlongState.key.startsWith('phase:'))
-          "
-          :playback="readAlongState"
-        />
-        <span v-else>{{ speechOutputLabel }}</span>
-        <button type="button" @click="stopVoiceOutput">Vorlesen stoppen</button>
-      </div>
-
-      <div ref="composerShell" class="ai-main-composer">
-        <div
-          v-if="interruptedRun && !sending"
-          class="ai-muted"
-          role="status"
-          style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px"
-        >
-          <span>Unterbrochener Auftrag · Fortschritt bleibt erhalten.</span>
-          <button type="button" class="ai-button" @click="prepareInterruptedReview">Stand zuerst prüfen</button>
-        </div>
-        <div
-          v-if="sending && input.trim()"
-          class="ai-muted"
-          style="display: flex; justify-content: flex-end; margin-bottom: 6px"
-        >
-          <button type="button" class="ai-button" :disabled="sendAdmission" @click="send()">
-            Nachricht nach diesem Auftrag senden
-          </button>
-        </div>
-        <PromptBar
-          ref="promptBar"
-          v-model="input"
-          v-model:thinking-tier="thinkingTier"
-          v-model:route-mode="chatRouteMode"
-          v-model:claude-model="claudeModel"
-          :claude-available="claudeModesUsable"
-          :claude-models="claudeMainPolicy.models"
-          :model-info="composerModelInfo"
-          :local-continuation="localContinuation"
-          :external-allowed="modelUsageSettings.externalEnabled"
-          :mode="mode"
-          :mode-title="modeTitle"
-          :mode-busy="modeConfirmationPending"
-          :allow-unrestricted="allowUnrestricted"
-          :busy="conversationBusy"
-          :recording="isRecording"
-          :listening="listening"
-          :voice-busy="voiceInputView.starting || voiceInputView.finishing"
-          :context-label="standaloneChat ? undefined : activeWorkspace?.displayName || activeProject?.name"
-          :commands="promptCommands"
-          @input="setComposerInput(input, 'keyboard')"
-          @send="send"
-          @stop="sending ? stopGenerating() : planningBusy ? planningHub.cancel(activeProjectId) : stopGenerating()"
-          @record="togglePushToTalk"
-          @listen="toggleListening"
-          @voice-start="startConfiguredVoice"
-          @voice-stop="voiceInputSession.stop()"
-          @context="showContext = !showContext"
-          @command="handlePromptCommand"
-          @update:mode="selectMode"
-          @resume-claude="resumeClaude"
-        >
-          <template #heading-start>
-            <span v-if="parseResearchEntry(input)" class="ai-badge">Deep-Recherche · mit Quellen und Bericht</span>
-            <AutonomousGoalControl
-              :key="activeConversationId"
-              :model="autonomousGoal.model.value"
-              :busy="conversationBusy"
-              compact
-              @save="autonomousGoal.save"
-              @toggle="autonomousGoal.toggle"
-            />
-          </template>
-        </PromptBar>
-        <p v-if="autonomousGoal.error.value" role="alert">{{ autonomousGoal.error.value }}</p>
+        </aside>
       </div>
     </main>
 

@@ -106,8 +106,6 @@ pub fn run() {
             commands::mini_chat::mini_chat_publish,
             commands::mini_chat::mini_chat_snapshot,
             commands::mini_chat::mini_chat_drag,
-            commands::mini_chat::mini_chat_drag_by,
-            commands::mini_chat::mini_chat_snap,
             commands::mini_chat::mini_chat_window,
             commands::chat_playground::chat_playground_window_open,
             commands::chat_playground::chat_playground_snapshot,

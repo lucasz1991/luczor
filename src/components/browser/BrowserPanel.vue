@@ -35,6 +35,7 @@ const props = defineProps<{
   mediaStopped?: boolean
   suspended?: boolean
   detached?: boolean
+  docked?: boolean
 }>()
 defineEmits<{ bindFolder: [] }>()
 const viewport = ref<HTMLElement | null>(null)
@@ -555,6 +556,7 @@ onBeforeUnmount(() => {
         'is-resizing': resizing || !!floatingResize,
         'is-window': isFloating,
         'is-flush': !isFloating,
+        'is-docked': docked && !isFloating,
       }"
       :style="panelStyle"
       aria-label="Chat Playground"
@@ -824,6 +826,14 @@ onBeforeUnmount(() => {
   border-radius: 0;
   background: var(--ai-page);
   box-shadow: none;
+}
+.browser-panel.is-docked {
+  height: 100%;
+  min-height: 0;
+  border-bottom: 0;
+}
+.browser-panel.is-docked .browser-panel__resize {
+  display: none;
 }
 .browser-panel__header {
   display: flex;

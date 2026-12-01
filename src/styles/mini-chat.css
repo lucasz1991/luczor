@@ -1,4 +1,4 @@
-/* Mini chat shares the workspace palette in both the native window and browser overlay. */
+/* The mini chat is a free-floating conversation window, shared with the main chat. */
 html.mini-window,
 html.mini-window body,
 html.mini-window #app {
@@ -16,21 +16,18 @@ html.mini-window #app {
   --text-faint: var(--ai-faint);
   --border-soft: var(--ai-line);
   --surface-1: var(--ai-surface);
-  --mini-chat-w: min(380px, calc(100vw - 24px));
-  --mini-pad-v: 12px;
-  --mini-room-h: calc(100vh - var(--mini-bottom, 0px) - var(--mini-pad-v));
-  --mini-chat-h: min(540px, var(--mini-room-h));
+  --mini-chat-w: 100%;
+  --mini-chat-h: 100%;
   position: fixed;
   z-index: 800;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  width: max-content;
-  height: max-content;
-  max-width: 100vw;
-  min-width: 40px;
-  min-height: 146px;
-  pointer-events: none;
+  width: min(420px, calc(100vw - 24px));
+  height: min(620px, calc(100vh - 24px));
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid var(--ai-line-strong);
+  border-radius: 14px;
+  background: var(--ai-page);
+  box-shadow: 0 18px 48px -16px #0008;
   font: 13px/1.5 var(--ai-font);
   color: var(--ai-ink);
   letter-spacing: -0.015em;
@@ -38,20 +35,73 @@ html.mini-window #app {
 }
 .mini-surface.is-native {
   inset: 0;
-  width: 100% !important;
-  height: 100% !important;
-  padding: 10px;
-  --mini-pad-v: 20px;
-  --mini-chat-w: calc(100vw - 20px);
-  --mini-chat-h: calc(100vh - 20px);
-  box-sizing: border-box;
-  justify-content: flex-end;
+  width: 100%;
+  height: 100%;
+  box-shadow: none;
 }
-.mini-surface[data-side='left'] {
-  align-items: flex-start;
+.mini-surface .mini-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
-.mini-surface.has-peek {
-  width: min(380px, 100vw);
+.mini-chat-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 54px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--ai-line);
+}
+.mini-chat-header__drag {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+  cursor: grab;
+  touch-action: none;
+  border-radius: 8px;
+}
+.mini-chat-header__drag:active {
+  cursor: grabbing;
+}
+.mini-chat-header__orb {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+}
+.mini-chat-header__identity {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.mini-chat-header__identity strong {
+  font-size: 13px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini-chat-header__identity > span {
+  color: var(--ai-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mini-chat-header__identity > span[data-phase='waiting'] {
+  color: var(--ai-orange);
+}
+.mini-chat-header__identity > span[data-phase='error'],
+.mini-chat-header__identity > span[data-phase='stopped'] {
+  color: var(--ai-red);
+}
+.mini-chat-more {
+  font-size: 11px;
+  letter-spacing: 2px;
 }
 .mini-surface button:where(:not(.ai-button)) {
   font: inherit;
@@ -448,466 +498,6 @@ html.mini-window #app {
   flex-shrink: 0;
 }
 
-/* The nudge is ONE box flush to the screen edge — the icon column sits on the edge, the panel
-   unrolls out of it toward the screen, exactly the design board's .nudge (.gcol + .npanel).
-   Square on the docked side, rounded on the inner side. */
-.mini-orb-dock {
-  --mini-grip-h: 146px;
-  position: relative;
-  display: flex;
-  flex-direction: row-reverse;
-  max-width: 100%;
-  border-radius: 18px 0 0 18px;
-  background: var(--ai-canvas);
-  border: 1px solid var(--ai-line-strong);
-  border-right-width: 0;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    0 14px 30px -18px rgba(0, 0, 0, 0.8);
-  overflow: hidden;
-  /* Grows around a fixed bottom edge; the icon column never moves. Opening a pane (including on
-     hover, before a drag even starts) must not shift the box — see the Vue component's `bottom`. */
-  align-items: flex-end;
-  transition:
-    border-radius 0.4s var(--ease, ease),
-    box-shadow 0.5s var(--ease, ease),
-    border-color 0.5s var(--ease, ease);
-}
-[data-side='left'] .mini-orb-dock {
-  flex-direction: row;
-  border-radius: 0 18px 18px 0;
-  border-right-width: 1px;
-  border-left-width: 0;
-}
-.mini-orb-dock.is-chat-open {
-  border-radius: 22px 0 0 22px;
-}
-[data-side='left'] .mini-orb-dock.is-chat-open {
-  border-radius: 0 22px 22px 0;
-}
-/* The nudge glows toward the screen while Luczor is actively working, same idea as the design
-   board's "work" mood — no separate status text needed. */
-.mini-orb-dock:has(.mini-grip[data-phase='thinking']),
-.mini-orb-dock:has(.mini-grip[data-phase='executing']),
-.mini-orb-dock:has(.mini-grip[data-phase='listening']),
-.mini-orb-dock:has(.mini-grip[data-phase='speaking']) {
-  border-color: color-mix(in srgb, var(--ai-accent) 40%, var(--ai-line-strong));
-}
-/* Icon column: a slim stack of icon pills on the edge; any icon drags the nudge. */
-.mini-grip {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  flex: none;
-  width: 40px;
-  height: var(--mini-grip-h);
-  padding: 8px 0;
-  box-sizing: border-box;
-  cursor: grab;
-  touch-action: none;
-}
-.mini-grip__icon {
-  position: relative;
-  width: 28px;
-  height: 28px;
-  padding: 0 !important;
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-  border-radius: 999px;
-  color: var(--ai-faint);
-  background: var(--ai-inset);
-  border: 1px solid var(--ai-line);
-  transition:
-    color 0.24s,
-    background 0.24s;
-}
-.mini-grip__icon[data-state='running'],
-.mini-grip__icon[data-state='waiting'] {
-  color: var(--ai-accent);
-  border-color: color-mix(in srgb, var(--ai-accent) 40%, transparent);
-  animation: mini-pulse 1.4s ease-in-out infinite;
-}
-.mini-grip__icon[data-state='unread'],
-.mini-grip__icon[data-state='ok'] {
-  color: var(--ai-green);
-}
-.mini-grip__icon.is-active {
-  background: var(--ai-hover);
-}
-.mini-grip__icon.is-pinned {
-  box-shadow: 0 0 0 1.5px var(--ai-accent);
-}
-.mini-grip__icon[data-state='error'] {
-  color: var(--ai-red);
-  border-color: color-mix(in srgb, var(--ai-red) 40%, transparent);
-}
-/* The panel unrolls inside the same box: its width grows, and its own overflow:hidden reveals
-   the fixed-width content — the content never resizes itself, so nothing reflows mid-animation. */
-.mini-grip-panel {
-  width: 0;
-  min-width: 0;
-  height: var(--mini-grip-h);
-  overflow: hidden;
-  pointer-events: none;
-  border-right: 0 solid var(--ai-line);
-  transition:
-    width 0.52s var(--ease, ease),
-    height 0.52s var(--ease, ease),
-    border-width 0.3s;
-  text-align: left;
-}
-[data-side='left'] .mini-grip-panel {
-  border-right: 0;
-  border-left: 0 solid var(--ai-line);
-}
-.mini-orb-dock:hover .mini-grip-panel:not(.is-chat-open),
-.mini-orb-dock:focus-within .mini-grip-panel:not(.is-chat-open),
-.mini-orb-dock.has-pin .mini-grip-panel:not(.is-chat-open) {
-  width: 240px;
-  height: auto;
-  min-height: var(--mini-grip-h);
-  max-height: var(--mini-room-h);
-  border-right-width: 1px;
-  pointer-events: auto;
-}
-[data-side='left'] .mini-orb-dock:hover .mini-grip-panel:not(.is-chat-open),
-[data-side='left'] .mini-orb-dock:focus-within .mini-grip-panel:not(.is-chat-open),
-[data-side='left'] .mini-orb-dock.has-pin .mini-grip-panel:not(.is-chat-open) {
-  border-right-width: 0;
-  border-left-width: 1px;
-}
-/* Chats open: the panel becomes the full chat page — no separate "Mini window" mode anymore. */
-.mini-grip-panel.is-chat-open {
-  width: var(--mini-chat-w);
-  height: var(--mini-chat-h);
-  border-right-width: 1px;
-  pointer-events: auto;
-}
-[data-side='left'] .mini-grip-panel.is-chat-open {
-  border-right-width: 0;
-  border-left-width: 1px;
-}
-/* Inside the shared box the chat page needs no frame of its own. */
-.mini-orb-dock .mini-panel {
-  border: 0;
-  border-radius: 0;
-  box-shadow: none;
-  background: transparent;
-}
-.mini-grip-panel__reveal {
-  opacity: 0;
-  transform: translateX(10px);
-  transition:
-    opacity 0.16s var(--ease, ease),
-    transform 0.3s var(--ease, ease);
-}
-[data-side='left'] .mini-grip-panel__reveal {
-  transform: translateX(-10px);
-}
-/* The chat page mounts with the open state, so it animates in via keyframes rather than a transition. */
-.mini-orb-dock .mini-panel {
-  animation: mini-panel-in 0.42s var(--ease, ease) 0.08s backwards;
-  transition: opacity 0.18s var(--ease, ease);
-}
-.mini-orb-dock:not(.is-chat-open) .mini-panel {
-  opacity: 0;
-  pointer-events: none;
-}
-[data-side='left'] .mini-orb-dock .mini-panel {
-  animation-name: mini-panel-in-left;
-}
-@keyframes mini-panel-in {
-  from {
-    opacity: 0;
-    transform: translateX(10px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-@keyframes mini-panel-in-left {
-  from {
-    opacity: 0;
-    transform: translateX(-10px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.mini-grip-panel__reveal {
-  width: 240px;
-  padding: 12px 14px;
-}
-.mini-orb-dock:hover .mini-grip-panel__reveal,
-.mini-orb-dock:focus-within .mini-grip-panel__reveal,
-.mini-orb-dock.has-pin .mini-grip-panel__reveal {
-  opacity: 1;
-  transform: none;
-  transition:
-    opacity 0.26s var(--ease, ease) 0.12s,
-    transform 0.42s var(--ease, ease) 0.08s;
-}
-@media (prefers-reduced-motion: reduce) {
-  .mini-orb-dock,
-  .mini-orb-dock .mini-grip-panel,
-  .mini-orb-dock .mini-grip-panel__reveal,
-  .mini-orb-dock:hover .mini-grip-panel__reveal,
-  .mini-orb-dock:focus-within .mini-grip-panel__reveal,
-  .mini-orb-dock.has-pin .mini-grip-panel__reveal {
-    transition: none;
-    transform: none;
-  }
-  .mini-orb-dock .mini-panel {
-    animation: none;
-    transition: none;
-  }
-  .mini-grip__icon[data-state='running'],
-  .mini-grip__icon[data-state='waiting'] {
-    animation: none;
-  }
-}
-.mini-grip-panel__head {
-  display: grid;
-  gap: 2px;
-  margin-bottom: 8px;
-}
-.mini-grip-panel__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-}
-.mini-grip-panel__head strong {
-  font-size: 10px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--ai-muted);
-}
-.mini-grip-panel__pin {
-  font: 10px var(--font-mono, monospace);
-  color: var(--ai-accent);
-}
-.mini-grip-panel__kv {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 4px 12px;
-  margin: 0;
-  font-size: 11.5px;
-  color: var(--ai-muted);
-}
-.mini-grip-panel__kv dt {
-  color: var(--ai-faint);
-}
-.mini-grip-panel__kv dd {
-  margin: 0;
-  color: var(--ai-ink);
-  font-family: var(--font-mono, monospace);
-  font-size: 11px;
-  text-align: right;
-  overflow-wrap: anywhere;
-}
-.mini-grip-panel__kv dd.is-ok {
-  color: var(--ai-green);
-}
-.mini-grip-panel__kv dd.is-error {
-  color: var(--ai-red);
-}
-.mini-grip-panel__divider {
-  margin-top: 4px;
-  padding-top: 6px;
-  border-top: 1px solid var(--ai-line);
-  font-size: 9.5px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--ai-faint);
-}
-.mini-grip-panel__text,
-.mini-grip-panel__empty {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ai-muted);
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-}
-.mini-grip-panel__text strong {
-  display: block;
-  color: var(--ai-ink);
-}
-.mini-grip-panel__empty {
-  color: var(--ai-faint);
-}
-.mini-grip-panel__caption {
-  margin: 10px 0 4px;
-  color: var(--ai-faint);
-  font-size: 9.5px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
-.mini-grip-panel__detail {
-  margin: 0 0 8px;
-  color: var(--ai-muted);
-  font: 10.5px var(--font-mono, monospace);
-  overflow-wrap: anywhere;
-}
-.mini-grip-panel__actions {
-  display: flex;
-  gap: 6px;
-}
-.mini-grip-panel__actions button {
-  flex: 1;
-  padding: 6px 8px;
-  border: 1px solid var(--ai-line);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ai-ink);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-}
-.mini-grip-panel__actions button.is-primary {
-  border-color: transparent;
-  background: var(--ai-accent);
-  color: var(--ai-canvas);
-}
-.mini-grip-panel__actions button:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-.mini-grip-panel__chats li[data-status='failed'] i {
-  background: var(--ai-red);
-}
-.mini-grip-panel__chats li[data-status='done'] i {
-  background: var(--ai-green);
-}
-.mini-grip-panel__chats {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 2px;
-}
-.mini-grip-panel__chats li {
-  display: grid;
-  grid-template-columns: 8px 1fr auto;
-  gap: 8px;
-  align-items: center;
-  padding: 5px 6px;
-  border-radius: 8px;
-  font-size: 11.5px;
-  color: var(--ai-muted);
-}
-.mini-grip-panel__chats li i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ai-faint);
-}
-.mini-grip-panel__chats li.is-busy {
-  color: var(--ai-ink);
-}
-.mini-grip-panel__chats li.is-busy i {
-  background: var(--ai-accent);
-  animation: mini-pulse 1.4s ease-in-out infinite;
-}
-.mini-grip-panel__chats li span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.mini-grip-panel__chats li small {
-  font-size: 10px;
-  color: var(--ai-accent);
-}
-
-.mini-grip:active {
-  cursor: grabbing;
-}
-.mini-unread {
-  position: absolute;
-  right: -2px;
-  top: -2px;
-  display: grid;
-  place-items: center;
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  background: var(--ai-accent);
-  color: var(--ai-page);
-  font-size: 8.5px;
-  border: 1.5px solid var(--ai-page);
-}
-@keyframes mini-pulse {
-  0%,
-  100% {
-    opacity: 0.5;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-.mini-peek,
-.mini-orb-dock {
-  pointer-events: auto;
-}
-.mini-peek {
-  width: 100%;
-  max-height: 192px;
-  overflow: auto;
-  box-sizing: border-box;
-  margin-bottom: 4px;
-  padding: 12px;
-  border: 1px solid var(--ai-line-strong);
-  border-radius: 14px 14px 3px 14px;
-  background: var(--ai-page);
-  box-shadow: 0 8px 20px #0003;
-  user-select: text;
-}
-.mini-peek > header {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 11px;
-}
-.mini-peek > p {
-  font-size: 12px;
-  line-height: 1.55;
-  margin: 8px 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  white-space: pre-wrap;
-}
-.mini-read {
-  font-size: 10px !important;
-  color: var(--ai-accent) !important;
-}
-.mini-disconnected {
-  font-size: 9px;
-  color: var(--ai-red);
-  background: var(--ai-surface);
-}
-@media (max-height: 540px) {
-  .mini-panel .mini-status-strip {
-    display: none;
-  }
-  .mini-panel .mini-welcome {
-    padding: 0;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .mini-surface * {
-    scroll-behavior: auto !important;
-  }
-}
-
 .mini-surface .ai-approval__details {
   font-size: 10px;
   margin-top: 5px;
@@ -935,41 +525,13 @@ html.mini-window #app {
   animation: none !important;
   scroll-behavior: auto !important;
 }
-
-/* Expanded chat is one quiet window; the edge controls remain available when collapsed. */
-.mini-surface .mini-orb-dock.is-chat-open,
-html[data-theme] .mini-surface .mini-orb-dock.is-chat-open {
-  margin-inline: 10px;
-  border: 1px solid var(--ai-line-strong);
-  border-radius: 16px;
-  background: var(--ai-page);
-  backdrop-filter: none;
-  box-shadow: 0 10px 32px -12px #0004;
-}
-.mini-surface.is-native .mini-orb-dock.is-chat-open {
-  margin-inline: 0;
-}
-.mini-orb-dock.is-chat-open > .mini-grip {
-  display: none;
-}
-.mini-grip-panel.is-chat-open {
-  border: 0;
-}
-.mini-surface[data-reduce-motion='true'] * {
-  transition: none !important;
-}
-@media (max-height: 480px) {
-  .mini-chat-header {
-    flex-basis: 42px;
+@media (max-height: 540px) {
+  .mini-panel .mini-welcome {
+    padding: 0;
   }
-  .mini-welcome {
-    padding-block: 0;
-  }
-  .mini-welcome > svg,
-  .mini-welcome > div {
-    display: none;
-  }
-  .mini-chat-composer textarea {
-    min-height: 32px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .mini-surface * {
+    scroll-behavior: auto !important;
   }
 }
