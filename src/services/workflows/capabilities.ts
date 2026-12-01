@@ -9,7 +9,14 @@ import type { AgentCapabilityCatalog } from '@/services/agents/effort'
 type NativeProbe = {
   runtimes: Array<{ runtime: string; available: boolean }>
   browser: { available: boolean }
-  image: { capture: boolean; compare: boolean; ocr: boolean; prepareVision?: boolean }
+  image: {
+    capture: boolean
+    compare: boolean
+    ocr: boolean
+    prepareVision?: boolean
+    vision?: boolean
+    visionReason?: string
+  }
   build: { appVersion: string; platform: string; arch: string; contractFingerprint: string }
   runtimeFingerprint: string
 }
@@ -51,7 +58,7 @@ async function probe(config?: LuczorApiConfigSnapshot, signal?: AbortSignal) {
     catalog: local?.catalogVersion ?? null,
     policy: local?.policyVersion ?? null,
     resources: local?.resourceConfig?.appliedRevision ?? null,
-    vision: vision?.revision ?? null,
+    vision: { local: native.image.vision === true, externalRevision: vision?.revision ?? null },
     agents: {
       codex: {
         available: codex.available,
@@ -161,8 +168,8 @@ export async function refreshWorkflowCapabilities(
   add(
     ['image.vision'],
     'desktop.image',
-    native.image.prepareVision === true && vision?.ready === true,
-    vision?.reason_code ?? 'multimodal_runtime_unavailable'
+    native.image.vision === true || (native.image.prepareVision === true && vision?.ready === true),
+    vision?.reason_code ?? native.image.visionReason ?? 'multimodal_runtime_unavailable'
   )
   signal?.throwIfAborted()
   const current = await getVerifiedAccountSnapshot()

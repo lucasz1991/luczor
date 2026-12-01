@@ -35,6 +35,11 @@ export const TOOL_BRANCHES: Branch[] = [
   branch('files/cloud', 'Cloud project files', 'cloud server global synchronisieren sync dateipool'),
   branch('computer', 'Computer', 'computer desktop bildschirm screen bedienung control'),
   branch(
+    'computer/camera',
+    'Camera and media',
+    'camera kamera webcam webkamera andock kamerabild livebild standbild snapshot photo foto aufnahme videoinput'
+  ),
+  branch(
     'computer/browser',
     'Luczor browser',
     'browser web internet website seite webpage intern internal dom formular form surfen'
@@ -156,6 +161,7 @@ function branchFor(name: string): string {
   if (name === 'project_terminal_run') return 'computer/terminal'
   if (name === 'os_open_url') return 'computer/external-browser'
   if (name.startsWith('browser_')) return 'computer/browser'
+  if (name.startsWith('camera_')) return 'computer/camera'
   if (/^os_(move_mouse|click|type_text|press_key|scroll|hotkey)$/.test(name)) return 'computer/input'
   if (/^os_(environment|system_diagnostics|control_status)$/.test(name)) return 'computer/system'
   if (name.startsWith('os_') || name === 'image_analyze') return 'computer/observation'

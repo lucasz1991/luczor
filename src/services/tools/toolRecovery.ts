@@ -190,6 +190,7 @@ const repeatedReads = new Set([
   'workspace_get',
   'context_read_history',
   'repository_search',
+  'camera_status',
 ])
 const browserEffects = new Set([
   'browser_open',
@@ -572,7 +573,16 @@ export class ToolRecoveryGuard {
     }
     if (name === 'browser_close') this.closeFailures++
     else if (name.startsWith('browser_') && name !== 'browser_status') this.browserFailures++
-    if (next.code === 'workflow_vision_multimodal_runtime_unavailable' && args.inference !== 'external')
+    if (
+      args.inference !== 'external' &&
+      [
+        'workflow_vision_multimodal_runtime_unavailable',
+        'local_vision_model_unsupported',
+        'local_vision_runtime_unavailable',
+        'local_vision_resources_unavailable',
+        'local_vision_projector_unavailable',
+      ].includes(next.code)
+    )
       this.localVisionUnavailable = true
     const blockedOutput = this.blocked(name, args)?.output as object | undefined
     const preserveBrowserFailure = name.startsWith('browser_') && this.uncertainBrowserOutcome

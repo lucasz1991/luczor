@@ -7,6 +7,7 @@ import { browserPanel, revealBrowserPanel } from '@/services/browserPanel'
 import { browserFailureError, getBrowserFailure } from '@/services/browserFailure'
 import { loadDesktopControl } from '@/services/desktopControl'
 import { browserNavigationUrl } from '@/services/browserNavigation'
+import { analyzeWorkflowArtifact } from '@/services/workflows/localVision'
 
 const localFileGuidance =
   'For a project file, prefer project_path with the exact relative path returned by fs_write or fs_list once; the workspace root is resolved internally. Alternatively pass an absolute local path or file URL as url. Do not guess the root or duplicate path segments. Supply url or project_path, never both.'
@@ -88,7 +89,7 @@ async function browser(ctx: ToolContext, action: string, args: Record<string, un
       navigation: 'all_http_https_domains_and_local_files',
       control: 'dom_first',
       native_readiness: 'not_checked',
-      vision: 'explicit_browser_screenshot_then_image_analyze',
+      vision: 'explicit_browser_screenshot_with_optional_local_analysis',
       session: existing
         ? {
             id: existing.meta.id,
@@ -217,7 +218,27 @@ function define(
       try {
         // Reserve ownership before entering the operation FIFO; existing owners can still close while others wait.
         if (action === 'open') await acquireBrowserToolSession(ctx)
-        return await researchBrowserQueue.run(() => browser(ctx, action, args), ctx.signal ?? ctx.execution?.signal)
+        const result = await researchBrowserQueue.run(
+          () => browser(ctx, action, args),
+          ctx.signal ?? ctx.execution?.signal
+        )
+        if (action !== 'screenshot' || ctx.inferenceTarget !== 'local' || !ctx.imageQuestion) return result
+        const data = 'data' in result ? result.data : undefined
+        if (!data || typeof data !== 'object' || !('artifactId' in data) || typeof data.artifactId !== 'string')
+          return result
+
+        const session = findToolSession(ctx, 'browser')
+        if (!session) return result
+        const vision = await analyzeWorkflowArtifact(
+          { artifactId: data.artifactId, instruction: ctx.imageQuestion },
+          {
+            scope: session.scope,
+            ticket: session.ticket,
+            workflowExecutionId: session.scope.runId,
+            gateway: ctx.localVision,
+          }
+        )
+        return { ...result, vision }
       } catch (error) {
         const failure = browserFailureError(error)
         browserPanel.error = failure.message
@@ -278,7 +299,7 @@ export const browserTools: ToolDef[] = [
   ),
   define(
     'browser_screenshot',
-    'Explicit visual fallback: capture a private temporary screenshot artifact. Does not invoke a vision model. Use image_analyze with this artifact only when DOM data is insufficient or visual inspection was requested.',
+    'Explicit visual fallback: capture a private temporary screenshot artifact. Includes local image analysis for a direct visual question when the active model supports it. Use image_analyze only if further visual inspection of this artifact is needed.',
     'screenshot',
     sessionSchema(['name']),
     false,

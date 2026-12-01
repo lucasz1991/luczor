@@ -341,10 +341,13 @@ export function focusedTools(
       const matched = searchToolCatalog(pool, objective)
         .filter(item => item.score > 0)
         .map(item => item.tool.function.name)
-      // Host recovery state can request a schema, never widen the eligible pool
-      // or perform an action. Keep hints temporary, bounded and browser-specific.
+      // Source and recovery hints can prioritize schemas within the eligible pool.
       const recoveryPriority = [...new Set(recoveryToolNames)]
-        .filter(name => name.startsWith('browser_') && pool.some(tool => tool.function.name === name))
+        .filter(
+          name =>
+            (name.startsWith('browser_') || ['camera_status', 'camera_capture', 'os_control_status'].includes(name)) &&
+            pool.some(tool => tool.function.name === name)
+        )
         .slice(0, 2)
       const order = [
         ...new Set([

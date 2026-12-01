@@ -23,6 +23,13 @@ export type ModelRuntimeManifest = {
   files?: Array<{ name: string; sha256: string }>
 }
 
+export type LocalVisionManifest = {
+  projector: { url: string; sha256: string; sizeBytes: number }
+  minAvailableRamBytes: number
+  maxImageTokens: number
+  evaluationReportHash: string
+}
+
 export type LocalModelCapacityPolicy = {
   acceleratorMemoryScope?: 'single_device' | 'compatible_group'
   minTotalRamBytes: number | null
@@ -54,6 +61,7 @@ export type LocalModelReleaseManifest = {
   contextLimit: number | null
   artifact: ModelArtifactManifest | null
   runtime: ModelRuntimeManifest | null
+  vision?: LocalVisionManifest
   capacityPolicy: LocalModelCapacityPolicy
   healthPolicy: { cooldownMs: number; maxConsecutiveFailures: number }
   chatTemplateHash: string | null
@@ -79,7 +87,7 @@ export type LocalModelRoutingPolicy = {
 }
 
 export type LocalModelManifestPayload = {
-  schemaVersion: 1 | 2
+  schemaVersion: 1 | 2 | 3
   catalogVersion: number
   policyVersion: number
   generatedAt: string
@@ -340,7 +348,38 @@ function capacityPolicy(value: unknown, modelId: string, tierCatalog = false): L
   }
 }
 
-function parseModel(value: unknown, tierCatalog = false): LocalModelReleaseManifest {
+function visionManifest(value: unknown, id: string): LocalVisionManifest {
+  const field = `${id}.vision`
+  const item = record(value, field)
+  exactKeys(item, ['projector', 'min_available_ram_bytes', 'max_image_tokens', 'evaluation_report_hash'], field)
+  const projector = record(item.projector, `${field}.projector`)
+  exactKeys(projector, ['url', 'sha256', 'size_bytes'], `${field}.projector`)
+  const url = new URL(requiredString(projector.url, `${field}.projector.url`))
+  const sizeBytes = integer(projector.size_bytes, `${field}.projector.size_bytes`, 1)
+  const minAvailableRamBytes = integer(item.min_available_ram_bytes, `${field}.min_available_ram_bytes`, sizeBytes)
+  const maxImageTokens = integer(item.max_image_tokens, `${field}.max_image_tokens`, 128)
+  if (
+    url.protocol !== 'https:' ||
+    !url.hostname ||
+    url.username ||
+    url.password ||
+    url.href.length > 2048 ||
+    sizeBytes > 2 * 1024 ** 3 ||
+    minAvailableRamBytes > 32 * 1024 ** 3 ||
+    maxImageTokens > 2048
+  ) {
+    throw new Error(`Ungültiger lokaler Bildvertrag für ${id}.`)
+  }
+  return {
+    projector: { url: url.href, sha256: hash(projector.sha256, `${field}.projector.sha256`), sizeBytes },
+    minAvailableRamBytes,
+    maxImageTokens,
+    evaluationReportHash: hash(item.evaluation_report_hash, `${field}.evaluation_report_hash`),
+  }
+}
+
+function parseModel(value: unknown, schemaVersion: 1 | 2 | 3): LocalModelReleaseManifest {
+  const tierCatalog = schemaVersion !== 1
   const item = record(value, 'model')
   exactKeys(
     item,
@@ -357,6 +396,7 @@ function parseModel(value: unknown, tierCatalog = false): LocalModelReleaseManif
       'context_limit',
       'artifact',
       'runtime',
+      ...(schemaVersion === 3 && 'vision' in item ? ['vision'] : []),
       'capacity_policy',
       'health_policy',
       'chat_template_hash',
@@ -391,6 +431,7 @@ function parseModel(value: unknown, tierCatalog = false): LocalModelReleaseManif
     contextLimit: nullableInteger(item.context_limit, `${id}.context_limit`),
     artifact: artifact(item.artifact, id),
     runtime: runtime(item.runtime, id),
+    ...('vision' in item ? { vision: visionManifest(item.vision, id) } : {}),
     capacityPolicy: capacityPolicy(item.capacity_policy, id, tierCatalog),
     healthPolicy: {
       cooldownMs: integer(health.cooldown_ms, `${id}.health_policy.cooldown_ms`, 1_000),
@@ -407,6 +448,8 @@ function parseModel(value: unknown, tierCatalog = false): LocalModelReleaseManif
   if (parsed.enabled && !isExecutableLocalModel(parsed)) {
     throw new Error(`Aktives lokales Modell ${id} besitzt keine vollständigen verifizierbaren Metadaten.`)
   }
+  if (parsed.vision && !parsed.enabled)
+    throw new Error(`Inaktives Modell ${id} darf keine lokale Bildanalyse anbieten.`)
   return parsed
 }
 
@@ -503,17 +546,18 @@ function decodeEnvelope(input: unknown): {
   )
   if (!Array.isArray(payloadWire.models)) throw new Error('Ungültiger Modellkatalog.')
   const schemaVersion = integer(payloadWire.schema_version, 'schema_version', 1)
-  if (schemaVersion !== 1 && schemaVersion !== 2) throw new Error('Nicht unterstützte Manifest-Schemaversion.')
-  const models = payloadWire.models.map(model => parseModel(model, schemaVersion === 2))
+  if (schemaVersion !== 1 && schemaVersion !== 2 && schemaVersion !== 3)
+    throw new Error('Nicht unterstützte Manifest-Schemaversion.')
+  const models = payloadWire.models.map(model => parseModel(model, schemaVersion))
   const expectedCount = schemaVersion === 1 ? 2 : models.length
   if (
-    (schemaVersion === 2 && (models.length < 1 || models.length > 20)) ||
+    (schemaVersion !== 1 && (models.length < 1 || models.length > 20)) ||
     (schemaVersion === 1 && models.length !== 2) ||
     new Set(models.map(item => item.id)).size !== expectedCount
   ) {
     throw new Error('Der lokale Modellkatalog ist unvollständig oder mehrdeutig.')
   }
-  const routing = parseRouting(payloadWire.routing, schemaVersion === 2 ? models : undefined)
+  const routing = parseRouting(payloadWire.routing, schemaVersion !== 1 ? models : undefined)
   const flash = models.find(item => item.id === FLASH_NEXT_MODEL_ID)
   const fallback = models.find(item => item.id === ORCAROUTER_FALLBACK_MODEL_ID)
   if (

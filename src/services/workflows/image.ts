@@ -1,5 +1,7 @@
 import type { WorkflowArtifactScope, WorkflowNativeInvoke } from './browser'
 import type { ExecutionTicket } from '@/services/executionGate'
+import type { LocalVisionGateway } from '@/services/inference/types'
+import { analyzeWorkflowArtifact } from './localVision'
 import { runWorkflowVision, type WorkflowVisionInput } from './vision'
 
 export type WorkflowImageInput = WorkflowVisionInput &
@@ -19,16 +21,18 @@ export async function runWorkflowImage(
     invokeTask: WorkflowNativeInvoke
     ticket?: ExecutionTicket
     workflowExecutionId?: string
+    gateway?: LocalVisionGateway
+    resolveWorkflowModel?: boolean
   }
 ): Promise<Record<string, unknown>> {
   if (input.action === 'vision') {
-    if (input.inference !== 'external') throw new Error('workflow_vision_multimodal_runtime_unavailable')
     if (!context.ticket || !context.workflowExecutionId) throw new Error('workflow_execution_identity_required')
-    return runWorkflowVision(input, {
+    const bound = {
       ...context,
       ticket: context.ticket,
       workflowExecutionId: context.workflowExecutionId,
-    })
+    }
+    return input.inference === 'external' ? runWorkflowVision(input, bound) : analyzeWorkflowArtifact(input, bound)
   }
   const { action, artifactId, otherArtifactId, language, monitorId, maxChars } = input
   const options = Object.fromEntries(

@@ -134,11 +134,12 @@ import ProjectSettingsModal from './components/ProjectSettingsModal.vue'
 import BrowserPanel from './components/browser/BrowserPanel.vue'
 import { browserPanel, revealCameraPanel } from '@/services/browserPanel'
 import { desktopCaptureBlocker, desktopControlError, loadDesktopControl } from '@/services/desktopControl'
-import { manualCameraMessage, requestedImageSource } from '@/services/imageSource'
+import { requestedImageSource } from '@/services/imageSource'
+import { cameraStatusMessage } from '@/services/media/cameraPreview'
 import { debugScope, recordTrace, traceEnabled } from '@/services/debugTrace'
 import { useChatPlaygroundHost } from '@/composables/useChatPlaygroundHost'
 import { openPlaygroundNative } from '@/services/chatPlaygroundNative'
-import { clearPlaygroundMedia } from '@/services/chatPlayground'
+import { cameraForChat, clearPlaygroundMedia, getChatPlaygroundState } from '@/services/chatPlayground'
 import { announceMediaIdentityChange, publishMediaStop } from '@/services/media/windowControls'
 import { useMiniChatHost } from '@/composables/useMiniChatHost'
 import AssistantResponseFooter from '@/components/ai/AssistantResponseFooter.vue'
@@ -1676,11 +1677,13 @@ function testSelectedVoice(text: string, signal?: AbortSignal, voiceId?: string)
 const pendingApprovals = computed(() => {
   const pid = activeProjectId.value
   const bucket = getSafeRecordValue(state.pending?.toolCallsByProject ?? {}, pid) ?? []
-  return mode.value === 'unrestricted'
-    ? []
-    : bucket.filter(
-        c => c.conversationId === activeConversationId.value && c.status === 'proposed' && c.requiresApproval
-      )
+  return bucket.filter(
+    c =>
+      c.conversationId === activeConversationId.value &&
+      c.status === 'proposed' &&
+      c.requiresApproval &&
+      (mode.value !== 'unrestricted' || getTool(c.name)?.requiresHumanApproval === true)
+  )
 })
 
 function approveTool(id: string) {
@@ -2281,6 +2284,17 @@ type CapturedChatTurn = {
   handoff?: { reason: 'refusal' | 'manual'; category?: string }
   expectedLocalModelId: string | null
   inputSource: ComposerInputSource
+  selectedImage?: File
+}
+const composerImage = computed(() =>
+  activeProjectId.value && activeConversationId.value
+    ? getChatPlaygroundState(activeProjectId.value, activeConversationId.value).mediaFiles?.chatImage
+    : undefined
+)
+const attachedChatImage = computed(() => composerImage.value?.value)
+function clearAttachedChatImage() {
+  const slot = composerImage.value
+  if (slot) slot.value = null
 }
 /** Everything a turn hands to the model besides the chat history itself — shared by send() and by
  * the context inspector's preview, so what the panel shows before sending is what actually goes out. */
@@ -2604,8 +2618,10 @@ async function send(
   // A goal round targets its own chat even while another chat or project is shown.
   const conversationId = miniInput?.conversationId ?? mutations.getActiveConversationId(pid)
   if (mutations.getConversation(conversationId)?.projectId !== pid) return
+  const selectedImageSlot = !resume && !goalInput && !miniInput ? composerImage.value : undefined
+  const selectedImage = selectedImageSlot?.value ?? undefined
   const submittedText = miniInput?.text ?? input.value
-  const research = !resume && !goalInput ? parseResearchEntry(submittedText) : null
+  const research = !selectedImage && !resume && !goalInput ? parseResearchEntry(submittedText) : null
   if (research) {
     await researchAction(() => submitResearch(research.topic, pid, conversationId, submittedText))
     return
@@ -2620,7 +2636,7 @@ async function send(
   })
   const rawText = submission.text
   if (!rawText || admittingConversations.value.has(conversationId)) return
-  const command = planningCommandObjective(rawText)
+  const command = selectedImage ? null : planningCommandObjective(rawText)
   const text = command === null ? rawText : planningDiscussionMessage(command)
   const runId = crypto.randomUUID()
   let workspace: ProjectWorkspaceBinding | null =
@@ -2651,7 +2667,7 @@ async function send(
   const handoff = !resume && !goalInput ? pendingHandoffs.get(conversationId) : undefined
   pendingHandoffs.delete(conversationId)
   // Goal rounds, continuations and repeated hand-over requests always run on the local model.
-  const admittedRouteMode: ChatRouteMode = resume || handoff ? 'local' : routeModeFor(conversationId)
+  const admittedRouteMode: ChatRouteMode = selectedImage || resume || handoff ? 'local' : routeModeFor(conversationId)
   const claudeRouteMode = !goalInput && isClaudeRouteMode(admittedRouteMode) ? admittedRouteMode : undefined
   const captured: CapturedChatTurn = {
     readOnlyReview:
@@ -2676,6 +2692,7 @@ async function send(
     handoff,
     expectedLocalModelId: modelUsageSettings.value.localModelId,
     inputSource: miniInput || !submission.consumesDraft ? 'keyboard' : consumeInputSource(),
+    selectedImage,
   }
   admittingConversations.value = new Set([...admittingConversations.value, conversationId])
   let responseStarted = false
@@ -2703,6 +2720,7 @@ async function send(
         conversationId,
         inputSource: captured.inputSource,
         thinkingTier: captured.thinking.thinkingTier,
+        ...(selectedImage ? { dataHandling: 'ephemeral', retentionPolicy: 'ephemeral' } : {}),
       }
       captured.userMessageId = userMsg.id
       mutations.addMessage(userMsg)
@@ -2714,7 +2732,7 @@ async function send(
       const user = mutations
         .getConversationMessages(pid, conversationId)
         .find(item => item.id === captured.userMessageId)
-      if (user)
+      if (user && !selectedImage)
         void captureAutomaticChatMemory(
           {
             projectId: pid,
@@ -2768,11 +2786,12 @@ async function send(
       .catch(() => undefined)
     captured.diagnosticsScope = diagnosticsScope
     executionGate.assert(execution)
+    if (selectedImage && selectedImageSlot?.value === selectedImage) selectedImageSlot.value = null
     const result = chatRuns.submit(
       { principalId: captured.principalId, projectId: pid, conversationId, runId },
       async handle => {
         responseStarted = true
-        if (!goalInput && mutations.getConversation(conversationId)?.autonomousGoal?.active) {
+        if (!selectedImage && !goalInput && mutations.getConversation(conversationId)?.autonomousGoal?.active) {
           let invoked = false
           let outcome: GoalStepResult | undefined
           await autonomousGoal.runAttached(conversationId, async (goal, signal) => {
@@ -2824,18 +2843,25 @@ async function executeChatTurn(
     signal: AbortSignal.any([captured.execution.signal, handle.signal, ...(goalInput ? [goalInput.signal] : [])]),
   }
   const turnThinking = captured.thinking
+  const imageSource =
+    captured.selectedImage || resume || goalInput || captured.readOnlyReview ? undefined : requestedImageSource(text)
   // A Claude-led turn is prepared exactly like a local-only turn, so a hand-over to the
   // local specialist needs nothing rebuilt; the Claude run itself gets its own options.
   const turnRouteMode: 'local' | 'auto' | 'external' = isClaudeRouteMode(captured.routeMode)
     ? 'local'
-    : captured.routeMode
+    : imageSource === 'camera' && captured.routeMode === 'auto'
+      ? 'local'
+      : captured.routeMode
   const externalFallbackAllowed = turnRouteMode !== 'local'
   const turnTeamPreset = teamPresetForRouteMode(turnRouteMode)
   const taskType = inferTaskType(text)
-  const imageSource = resume || goalInput || captured.readOnlyReview ? undefined : requestedImageSource(text)
   const turnSpeechGeneration = speechGeneration
   const turnStopEpoch = agentStopEpoch
   const isVisible = () => turnStopEpoch === agentStopEpoch && activeConversationId.value === conversationId
+  const camera =
+    imageSource === 'camera'
+      ? cameraForChat(pid, conversationId, () => isVisible() && activeProjectId.value === pid && !hud.killSwitch)
+      : undefined
   const assistant = mutations.makeMsg('assistant', '', pid, conversationId)
   assistant.raw = ''
   assistant.parsed = null
@@ -2903,8 +2929,15 @@ async function executeChatTurn(
             .catch(() => 'desktop_control_monitors_unavailable' as const)
         : undefined
     executionGate.assert(turnExecution)
-    if (imageSource === 'camera' || monitorBlocker) {
-      const answer = monitorBlocker ? desktopControlError(monitorBlocker) : manualCameraMessage
+    const cameraStatus = camera?.status()
+    const cameraBlocker =
+      cameraStatus && (captured.claude || turnRouteMode !== 'local')
+        ? 'Wähle für den Kamerazugriff im Chat „Lokal“. Die Medienvorschau kannst du direkt öffnen.'
+        : cameraStatus && cameraStatus.state !== 'live'
+          ? cameraStatusMessage(cameraStatus)
+          : undefined
+    if (cameraBlocker || monitorBlocker) {
+      const answer = monitorBlocker ? desktopControlError(monitorBlocker) : cameraBlocker!
       await handle.interrupt(answer, monitorBlocker ?? 'camera_user_action_required')
       executionGate.assert(turnExecution)
       mutations.patchMessage(pid, assistant.id, {
@@ -3139,8 +3172,9 @@ async function executeChatTurn(
       return outcome.result
     }
     // An earlier answer that stayed on this device keeps the next one local, not volatile.
-    const contextDataPolicy =
-      turnRouteMode === 'external'
+    const contextDataPolicy = captured.selectedImage
+      ? 'ephemeral'
+      : turnRouteMode === 'external'
         ? 'syncable'
         : strictestDataPolicy(
             ...fullHistory
@@ -3176,7 +3210,10 @@ async function executeChatTurn(
     } = await runTurn({
       ...turnThinking,
       imageSource,
-      ephemeralContextUsed: turnRouteMode !== 'external' && localHistory.ephemeralDataUsed,
+      camera,
+      selectedImage: captured.selectedImage,
+      ephemeralContextUsed:
+        !!captured.selectedImage || (turnRouteMode !== 'external' && localHistory.ephemeralDataUsed),
       contextDataPolicy,
       onDataPolicy: policy => {
         turnDataPolicy = strictestDataPolicy(turnDataPolicy ?? 'syncable', policy)
@@ -3277,7 +3314,7 @@ async function executeChatTurn(
         ),
       mode: captured.mode,
       getMode: () => modeFor(conversationId),
-      toolChoice: goalInput ? 'auto' : shouldRequireToolCall(text) ? 'required' : 'auto',
+      toolChoice: goalInput ? 'auto' : imageSource === 'camera' || shouldRequireToolCall(text) ? 'required' : 'auto',
       taskType: promptContext.taskType,
       // The composer is a chat contract. The task type stays a context-retrieval
       // hint; it must not decide the signed capability, which used to change with
@@ -3431,7 +3468,8 @@ async function executeChatTurn(
           dataHandling: ephemeralDataUsed ? 'ephemeral' : 'syncable',
           // Without a run policy the flag only says "not for a provider": keep the answer on this device.
           retentionPolicy:
-            (continuation ?? workingContext)?.dataPolicy ?? (ephemeralDataUsed ? 'local_only' : 'syncable'),
+            (continuation ?? workingContext)?.dataPolicy ??
+            (captured.selectedImage ? 'ephemeral' : ephemeralDataUsed ? 'local_only' : 'syncable'),
         },
       })
       turnSettled = true
@@ -3491,7 +3529,7 @@ async function executeChatTurn(
     if (isVisible()) setStatus('idle')
     if (isSilentLocalResponseFailure(interrupted?.code)) progressiveSpeech.cancel()
     else if (isVisible() && turnSpeechGeneration === speechGeneration) progressiveSpeech.completeAnswer()
-    if (!interrupted && turnHandoff?.state !== 'offered')
+    if (!captured.selectedImage && !interrupted && turnHandoff?.state !== 'offered')
       void rememberExchange(
         pid,
         conversationId,
@@ -3693,7 +3731,7 @@ const miniChat = useMiniChatHost({
     reduceMotion: appearance.reduceMotion,
   }),
   mainDecision: () => {
-    const call = pendingApprovals.value.find(item => hasPendingApproval(item.id))
+    const call = pendingApprovals.value.find(item => item.name !== 'camera_capture' && hasPendingApproval(item.id))
     return call
       ? {
           id: call.id,
@@ -3707,7 +3745,11 @@ const miniChat = useMiniChatHost({
       : null
   },
   decideMain: (id, approved) => {
-    if (!pendingApprovals.value.some(call => call.id === id) || !hasPendingApproval(id)) return
+    if (
+      !pendingApprovals.value.some(call => call.id === id && call.name !== 'camera_capture') ||
+      !hasPendingApproval(id)
+    )
+      return
     if (approved) approveTool(id)
     else rejectTool(id)
   },
@@ -4408,7 +4450,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
             <ApprovalCard
               v-for="call in pendingApprovals"
               :key="call.id"
-              :title="call.name"
+              :title="call.name === 'camera_capture' ? 'Kamera-Standbild übernehmen?' : call.name"
               :description="`Luczor möchte dieses Tool ausführen${call.category ? ' · ' + call.category : ''}.`"
               :detail="previewToolArguments(call.args, 12000)"
               :notice="approvalDataNotice(call)"
@@ -4453,6 +4495,10 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
             <button type="button" @click="stopVoiceOutput">Vorlesen stoppen</button>
           </div>
 
+          <div v-if="attachedChatImage" class="ai-chat-image ai-muted" aria-live="polite">
+            <span>{{ attachedChatImage.name }} · lokale Bildanalyse</span>
+            <button type="button" class="ai-button" @click="clearAttachedChatImage">Bild entfernen</button>
+          </div>
           <div ref="composerShell" class="ai-main-composer">
             <div
               v-if="interruptedRun && !sending"

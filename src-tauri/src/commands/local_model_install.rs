@@ -97,6 +97,31 @@ pub(super) fn ensure_support_files(
     Ok(())
 }
 
+pub(super) fn ensure_projector(
+    app: &AppHandle,
+    projector: &vision::Projector,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| vision::PROJECTOR_UNAVAILABLE)?
+        .join("local-model/installed/projectors");
+    super::reject_runtime_reparse_points(&directory).map_err(|_| vision::PROJECTOR_UNAVAILABLE)?;
+    fs::create_dir_all(&directory).map_err(|_| vision::PROJECTOR_UNAVAILABLE)?;
+    let path = directory.join(format!("{}.gguf", projector.sha256));
+    download(
+        &projector.url,
+        &path,
+        &projector.sha256,
+        projector.size_bytes,
+        Some(projector.size_bytes),
+        cancel,
+    )
+    .map_err(|_| vision::PROJECTOR_UNAVAILABLE)?;
+    Ok(path)
+}
+
 fn validate_platform_binary(path: &Path) -> Result<(), String> {
     let mut header = [0u8; 20];
     File::open(path)

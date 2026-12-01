@@ -463,7 +463,8 @@ pub async fn wf_runtime_capabilities(
         let browser = super::workflow_browser::capabilities();
         let ocr = super::workflow_image::ocr_capabilities().unwrap_or_else(|_| serde_json::json!({"ocrAvailable":false,"ocrLanguages":[],"ocrReason":"windows_ocr_unavailable"}));
         let capture = xcap::Monitor::all().is_ok_and(|monitors| !monitors.is_empty());
-        let image = serde_json::json!({"capture":capture,"compare":true,"ocr":ocr["ocrAvailable"],"ocrLanguages":ocr["ocrLanguages"],"prepareVision":true,"vision":false,"visionReason":"local_multimodal_runtime_unavailable"});
+        let (vision, vision_reason) = super::local_model::local_vision_status();
+        let image = serde_json::json!({"capture":capture,"compare":true,"ocr":ocr["ocrAvailable"],"ocrLanguages":ocr["ocrLanguages"],"prepareVision":true,"vision":vision,"visionReason":vision_reason});
         let build = serde_json::json!({"appVersion":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"contractFingerprint":native_contract_fingerprint()});
         let mut report = serde_json::json!({"runtimes":runtimes,"browser":browser,"image":image,"build":build});
         let fingerprint = format!("{:x}", Sha256::digest(report.to_string().as_bytes()));

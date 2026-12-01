@@ -1,5 +1,6 @@
 import { getVerifiedAccountSnapshot } from '@/services/accountPrincipal'
 import { runWorkflowImage, type WorkflowImageInput } from '@/services/workflows/image'
+import { localVisionFailure } from '@/services/workflows/localVision'
 import type { ToolDef } from './types'
 import { getToolSession } from './toolSessionCoordinator'
 import { validateToolArguments } from './validateArguments'
@@ -42,7 +43,7 @@ export const visionTools: ToolDef[] = [
     name: 'image_analyze',
     category: 'app',
     description:
-      'capabilities für lokale Bildfunktionen abfragen. capture erstellt nur bei angefragter Bildschirmaufnahme ein temporäres Bild vom gewählten Monitor. ocr liest Text, compare vergleicht Pixel. Szenenverständnis (vision) braucht eine eingerichtete und freigegebene externe Vision-Route. Kameraaufnahmen erfolgen manuell unter Medien.',
+      'capabilities meldet Bildfunktionen. capture erstellt ein Bildschirmbild vom gewählten Monitor. ocr liest Text, compare vergleicht Pixel. vision analysiert ein Bildartefakt über das aktive bildfähige lokale Modell, wenn inference fehlt oder local ist. inference=external braucht eine ausdrückliche Bildfreigabe. Für die Medienkamera camera_status und camera_capture verwenden.',
     parameters: schema,
     mutating: false,
     requiresApproval: true,
@@ -55,18 +56,8 @@ export const visionTools: ToolDef[] = [
     approvalMode: 'session',
     async execute(args, ctx) {
       validateToolArguments(schema, args)
-      if (args.action === 'vision' && args.inference !== 'external') {
-        return {
-          ok: false,
-          code: 'workflow_vision_multimodal_runtime_unavailable',
-          error:
-            'Für diese lokale Runtime ist keine multimodale Bildanalyse verfügbar. Eine Wiederholung oder ein anderer Textprompt ändert diese Fähigkeit nicht.',
-          next_tool: 'image_analyze',
-          next_arguments: { action: 'capabilities' },
-          guidance:
-            'OCR kann Bildtext lesen, aber keine Szene verstehen. Externe Bildanalyse nur über eine eingerichtete und freigegebene Vision-Route anfordern.',
-        }
-      }
+      if (args.action === 'vision' && args.inference !== 'external' && !ctx.localVision)
+        return localVisionFailure('local_vision_model_unsupported')
       const account = await getVerifiedAccountSnapshot()
       if (!account)
         throw new ToolPreflightError(
@@ -74,12 +65,35 @@ export const visionTools: ToolDef[] = [
           'Für Bildanalyse ist eine verifizierte Serververbindung erforderlich.'
         )
       const session = await getToolSession(ctx, 'vision')
-      return runWorkflowImage(input(args), {
+      const context = {
         scope: session.scope,
         invokeTask: session.invokeTask,
         ticket: session.ticket,
         workflowExecutionId: session.scope.runId,
-      })
+        gateway: ctx.localVision,
+      }
+      const result = await runWorkflowImage(input(args), context)
+      if (
+        args.action === 'capture' &&
+        ctx.inferenceTarget === 'local' &&
+        ctx.imageQuestion &&
+        typeof result.artifactId === 'string'
+      ) {
+        const vision = await runWorkflowImage(
+          { action: 'vision', artifactId: result.artifactId, instruction: ctx.imageQuestion },
+          context
+        )
+        return { ...result, vision }
+      }
+      if (args.action === 'capabilities' && ctx.localVision) {
+        return {
+          ...result,
+          visionAvailable: true,
+          visionReason: result.visionAvailable === true ? result.visionReason : 'local_vision_profile_verified',
+          visionModel: ctx.localVision.modelId,
+        }
+      }
+      return result
     },
   },
 ]

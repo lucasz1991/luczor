@@ -16,6 +16,7 @@ import { projectCreationTools, projectStateTools } from './project'
 import { taskTools } from './tasks'
 import { workspaceTools } from './workspace'
 import { browserTools } from './browser'
+import { cameraTools } from './camera'
 import { visionTools } from './vision'
 import { terminalTools } from './terminal'
 import { modelTools } from './modelControl'
@@ -39,6 +40,7 @@ const TOOLS: ToolDef[] = [
   ...repositoryTools,
   ...osTools,
   ...browserTools,
+  ...cameraTools,
   ...visionTools,
   ...terminalTools,
   ...modelTools,

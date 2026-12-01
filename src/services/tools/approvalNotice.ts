@@ -18,6 +18,8 @@ export const EXTERNAL_RESULT_WITHHELD_NOTICE =
  */
 export function toolApprovalNotice(tool: ToolDef | undefined, options: { externalModel: boolean }): string {
   if (tool?.name === 'memory_remember') return MEMORY_REMEMBER_NOTICE
+  if (tool?.name === 'camera_capture')
+    return 'Übernimmt ein Bild aus der sichtbaren Kamera in den lokalen Medien-Tab. Das Chatmodell erhält den Tab-Namen und die Bildgröße.'
   if (options.externalModel)
     return tool && withholdsResultFromExternalModel(tool) ? EXTERNAL_RESULT_WITHHELD_NOTICE : EXTERNAL_RESULT_NOTICE
   return tool?.dataHandling === 'ephemeral' ? LOCAL_RESULT_NOTICE : ''

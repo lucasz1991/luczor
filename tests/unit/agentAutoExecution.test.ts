@@ -42,6 +42,11 @@ vi.mock('@/services/executionPolicy', () => ({
   loadExecutionPolicy: mocks.loadExecutionPolicy,
   canAutoExecuteTool: mocks.canAutoExecuteTool,
 }))
+
+vi.mock('@/services/executionGate', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/services/executionGate')>()),
+  executionPayload: async (ticket: import('@/services/executionGate').ExecutionTicket) => ({ scope: ticket.scope }),
+}))
 vi.mock('@/state/store', () => ({
   mutations: {
     queueToolCall: mocks.queueToolCall,
@@ -65,6 +70,7 @@ vi.mock('@/services/debugTrace', () => ({
 
 import { runAgent } from '@/services/agent'
 import { executionGate } from '@/services/executionGate'
+import { resolveInferenceRouteForTurn } from '@/services/inference/coordinator'
 import type { ToolDef } from '@/services/tools/types'
 import { mutationKey } from '@/services/agents/chatCheckpoint'
 import { createChatEffectJournal, type EffectRecord } from '@/services/chatEffectJournal'
@@ -102,6 +108,62 @@ describe('runAgent auto execution', () => {
     mocks.toOpenAITools.mockReturnValue([])
     mocks.loadExecutionPolicy.mockResolvedValue({ autoExecuteMutatingTools: true })
     mocks.traceEnabled.mockResolvedValue(false)
+  })
+
+  it('uses the bound local model once for an explicitly selected chat image', async () => {
+    const analyze = vi.fn(async () => ({
+      content: 'Ein gelbes Quadrat.',
+      finishReason: 'stop',
+      toolCalls: [],
+      rawToolCalls: [],
+      usage: { inputTokens: 184, outputTokens: 6, totalTokens: 190 },
+    }))
+    vi.mocked(resolveInferenceRouteForTurn).mockResolvedValueOnce({
+      gateway: {
+        id: 'local:active-4',
+        target: 'local_llama_cpp',
+        streamChatWithTools: mocks.streamChatWithTools,
+        vision: { modelId: 'active-4', analyze },
+      },
+    })
+    const projectId = 'project-1'
+    const conversationId = 'conversation-1'
+    const runId = '60d8ef50-b87f-44f2-9b82-a85013be4438'
+    const onDataPolicy = vi.fn()
+    const question = 'Welche Form ist im Bild zu sehen?'
+    const result = await runAgent({
+      projectId,
+      conversationId,
+      runId,
+      execution: executionGate.capture(undefined, { projectId, conversationId, runId }),
+      mode: 'observe',
+      baseMessages: [{ role: 'user', content: question }],
+      selectedImage: new File(['test-pixels'], 'Form.png', { type: 'image/png' }),
+      routingSettings: { preference: 'force_external' },
+      onDataPolicy,
+    })
+    expect(result).toMatchObject({
+      finalText: 'Ein gelbes Quadrat.',
+      model: 'active-4',
+      inferenceTarget: 'local_llama_cpp',
+      ephemeralDataUsed: true,
+      tokenUsage: { inputTokens: 184, outputTokens: 6, totalTokens: 190, source: 'reported', rounds: 1 },
+    })
+    expect(resolveInferenceRouteForTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        contextEgress: 'local_only',
+        routingSettings: { preference: 'local_only' },
+      })
+    )
+    expect(analyze).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        instruction: question,
+        source: { kind: 'chat_image', imageBase64: 'dGVzdC1waXhlbHM=' },
+      })
+    )
+    expect(onDataPolicy).toHaveBeenCalledWith('ephemeral')
+    expect(mocks.streamChatWithTools).not.toHaveBeenCalled()
+    expect(mocks.awaitApproval).not.toHaveBeenCalled()
   })
 
   it.each(['not_started', 'unknown', 'mismatched_operation', 'post_effect_phase', 'legacy'] as const)(
@@ -312,6 +374,69 @@ describe('runAgent auto execution', () => {
     expect(grant).not.toHaveBeenCalled()
     expect(mocks.awaitApproval).toHaveBeenCalledOnce()
     expect(mocks.execute).not.toHaveBeenCalled()
+  })
+
+  it('requires a new camera decision in full access and stops repeated capture proposals', async () => {
+    const capture = {
+      name: 'camera_capture',
+      category: 'app',
+      description: 'Take an approved camera snapshot',
+      parameters: { type: 'object', additionalProperties: false },
+      requiresApproval: true,
+      requiresHumanApproval: true,
+      mutating: false,
+      dataHandling: 'ephemeral',
+      execute: mocks.execute,
+    } satisfies ToolDef
+    const screen = { ...capture, name: 'os_screen_capture', execute: vi.fn() }
+    const tools = [capture, screen]
+    mocks.getTool.mockImplementation((name: string) => tools.find(tool => tool.name === name))
+    mocks.toOpenAITools.mockReturnValue(
+      tools.map(({ name, description, parameters }) => ({
+        type: 'function',
+        function: { name, description, parameters },
+      }))
+    )
+    mocks.streamChatWithTools
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [
+          { id: 'camera-first', name: capture.name, arguments: {} },
+          { id: 'screen-substitution', name: screen.name, arguments: {} },
+        ],
+        rawToolCalls: [],
+      })
+      .mockResolvedValueOnce({
+        content: '',
+        toolCalls: [{ id: 'camera-repeat', name: capture.name, arguments: {} }],
+        rawToolCalls: [],
+      })
+    mocks.streamChatWithTools.mockResolvedValueOnce({
+      content: 'Standbild verfügbar.',
+      toolCalls: [],
+      rawToolCalls: [],
+    })
+    mocks.awaitApproval.mockResolvedValue(true)
+    mocks.execute.mockResolvedValue({ ok: true })
+
+    await runAgent({
+      projectId: 'project-1',
+      conversationId: 'chat-one',
+      runId: 'capture-run',
+      baseMessages: [{ role: 'user', content: 'Mach ein Foto mit der Webcam.' }],
+      imageSource: 'camera',
+      camera: {
+        status: () => ({ state: 'live', availableInputs: 1, permission: 'granted' }),
+        capture: vi.fn(),
+      },
+      mode: 'unrestricted',
+      inferenceGateway: { id: 'local-test', target: 'local_llama_cpp', streamChatWithTools: mocks.streamChatWithTools },
+    })
+    const queued = mocks.queueToolCall.mock.calls[0]?.[1]
+    expect(queued).toMatchObject({ name: 'camera_capture', status: 'proposed' })
+    expect(mocks.awaitApproval).toHaveBeenCalledExactlyOnceWith(queued.id, expect.any(AbortSignal))
+    expect(mocks.execute).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({ humanApproved: true }))
+    expect(screen.execute).not.toHaveBeenCalled()
   })
 
   it('reexecutes verified research probes with fresh journal identities, including legacy cached/uncertain continuation', async () => {

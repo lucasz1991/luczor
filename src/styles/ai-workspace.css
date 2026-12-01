@@ -131,6 +131,7 @@
   overflow: hidden;
 }
 .ai-playground-dock {
+  height: 100%;
   min-width: 0;
   min-height: 0;
   border-left: 1px solid var(--ai-line);
@@ -138,9 +139,6 @@
 }
 .ai-chat-workarea:not(.is-docked) > .ai-playground-dock {
   display: contents;
-}
-.ai-playground-dock {
-  height: 100%;
 }
 .header {
   position: relative;
@@ -203,6 +201,21 @@
 }
 .ai-main-composer {
   padding: 14px var(--ai-composer-gutter) 20px;
+}
+.ai-chat-image {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.ai-chat-image > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-chat-image > button {
+  flex: none;
 }
 /* Mini system status is a full-height column beside the navigation; the conversation narrows to make room. */
 .ai-workspace--system-mini .main-col {

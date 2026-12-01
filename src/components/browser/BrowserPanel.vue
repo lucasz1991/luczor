@@ -689,6 +689,7 @@ onBeforeUnmount(() => {
           v-show="activeTab.kind === 'media'"
           :key="chatPlaygroundToolSessionId(projectId, conversationId)"
           :workspace="playground.mediaFiles"
+          :allow-chat-image="native && !detached"
           :active="activeTab.kind === 'media' && expanded"
           :disabled="(detached ? mediaStopped : killSwitch) || suspended"
         />

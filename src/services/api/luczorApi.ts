@@ -60,7 +60,7 @@ export type BootstrapResponse = {
   }
   local_model_manifest?: {
     url: '/api/v1/local-model/manifest'
-    schema_version: 1 | 2
+    schema_version: 1 | 2 | 3
     catalog_version: number
     policy_version: number
     key_id: string
@@ -689,12 +689,14 @@ export async function requestWithConfig<T>(
   return json as T
 }
 
+const LOCAL_MODEL_CATALOG_HEADERS = { 'X-Luczor-Local-Model-Schema': '3' }
+
 /** Authenticate `/bootstrap` with the exact configuration snapshot supplied. */
 export function bootstrapWithApiConfig(
   config: LuczorApiConfigSnapshot,
   signal?: AbortSignal
 ): Promise<BootstrapResponse> {
-  return requestWithConfig<BootstrapResponse>('/bootstrap', { signal }, config)
+  return requestWithConfig<BootstrapResponse>('/bootstrap', { signal, headers: LOCAL_MODEL_CATALOG_HEADERS }, config)
 }
 
 /** Fetch the signed local-model envelope with the exact verified API identity. */
@@ -704,7 +706,7 @@ export function localModelManifestWithApiConfig(
   platform?: string
 ): Promise<Record<string, unknown>> {
   const path = platform ? `/local-model/manifest?platform=${encodeURIComponent(platform)}` : '/local-model/manifest'
-  return requestWithConfig<Record<string, unknown>>(path, { signal }, config)
+  return requestWithConfig<Record<string, unknown>>(path, { signal, headers: LOCAL_MODEL_CATALOG_HEADERS }, config)
 }
 
 export function assistantProfileWithApiConfig(
@@ -725,7 +727,8 @@ export const LuczorApi = {
   isConfigured,
 
   health: () => request<{ status?: string; time?: string }>('/health', { auth: false }),
-  bootstrap: (signal?: AbortSignal) => request<BootstrapResponse>('/bootstrap', { signal }),
+  bootstrap: (signal?: AbortSignal) =>
+    request<BootstrapResponse>('/bootstrap', { signal, headers: LOCAL_MODEL_CATALOG_HEADERS }),
   speechVoices: (signal?: AbortSignal) => request<unknown>('/voice/voices', { signal }),
   localModelManifest: () => request<Record<string, unknown>>('/local-model/manifest'),
   realtimeConfig: () => request<{ data: RealtimeConfig }>('/realtime/config'),

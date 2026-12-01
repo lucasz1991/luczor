@@ -332,7 +332,9 @@ export class TauriLocalRuntimeTransport implements LocalRuntimeTransport {
         'Lokale Modelle benötigen die native Luczor-App. In einer Browser-Vorschau ist keine lokale Runtime verfügbar.'
       )
     }
-    const observation = localModelDiagnostics.begin(request.modelReleaseId, request.messages, request.contextBudget)
+    const observation = request.vision
+      ? undefined
+      : localModelDiagnostics.begin(request.modelReleaseId, request.messages, request.contextBudget)
     const channel = new Channel<NativeInferenceEvent>()
     let accumulated = ''
     let nativeFailure:
@@ -367,7 +369,7 @@ export class TauriLocalRuntimeTransport implements LocalRuntimeTransport {
       if (event.type === 'delta') {
         if (request.signal?.aborted) return
         accumulated += event.content
-        observation.delta(accumulated)
+        observation?.delta(accumulated)
         request.onToken?.(accumulated)
       }
     }
@@ -388,12 +390,13 @@ export class TauriLocalRuntimeTransport implements LocalRuntimeTransport {
         reasoningMode: request.reasoningMode ?? 'auto',
         thinkingTier: request.thinkingTier ?? 'balanced',
         thinkingConfig: request.thinkingConfig,
+        ...(request.vision ? { vision: request.vision } : {}),
       },
       onEvent: channel,
     })
       .catch(error => {
         const cancelled = request.signal?.aborted === true
-        observation.fail(cancelled, cancelled ? undefined : nativeFailure?.diagnostic)
+        observation?.fail(cancelled, cancelled ? undefined : nativeFailure?.diagnostic)
         if (cancelled) throw error
         const partialOutput = visibleLocalContent(accumulated).length > 0
         if (nativeFailure?.diagnostic) {
@@ -493,8 +496,8 @@ export class TauriLocalRuntimeTransport implements LocalRuntimeTransport {
           request.onBudget?.(null)
         }
       })
-    if (request.signal?.aborted) observation.fail(true)
-    else observation.finish(result, result.diagnostics)
+    if (request.signal?.aborted) observation?.fail(true)
+    else observation?.finish(result, result.diagnostics)
     return {
       content: result.content,
       contextUsage: result.contextUsage,

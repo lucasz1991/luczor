@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { ref } from 'vue'
 import { asString } from './shared'
 import type { ToolDef } from './types'
+import { analyzeConfirmedChatPixels } from '@/services/workflows/localVision'
 import { executionGate, invokeGuarded, onExecutionInvalidated } from '@/services/executionGate'
 import {
   desktopCaptureBlocker,
@@ -154,7 +155,7 @@ export const osTools: ToolDef[] = [
     name: 'os_screen_capture',
     category: 'os',
     description:
-      'Capture the monitor explicitly selected in Bildschirmsteuerung for a desktop screenshot request. Checks the binding before taking any pixels. Returns geometry only; camera capture needs the manual Media view, and browser screenshots use browser_screenshot.',
+      'Capture the monitor selected in Bildschirmsteuerung for a desktop screenshot request. Returns geometry and, for an explicit image question in a local chat, the local analysis or its status. Use camera_status/camera_capture for the Media camera and browser_screenshot for the internal browser.',
     mutating: false,
     requiresApproval: true,
     dataHandling: 'ephemeral',
@@ -232,10 +233,18 @@ export const osTools: ToolDef[] = [
       if (sequence !== captureSequence)
         throw new Error('Die Bildschirmaufnahme wurde durch eine neuere Anfrage ersetzt.')
       lastScreenshot.value = `data:${shot.mime};base64,${shot.base64}`
+      const vision =
+        ctx.inferenceTarget === 'local' && ctx.imageQuestion && ticket.scope?.conversationId && ticket.scope.runId
+          ? await analyzeConfirmedChatPixels(shot.base64, ctx.imageQuestion, { ticket, gateway: ctx.localVision })
+          : undefined
+      executionGate.assert(ticket)
+      if (sequence !== captureSequence)
+        throw new Error('Die Bildschirmaufnahme wurde durch eine neuere Anfrage ersetzt.')
       return {
         captured: true,
         width: shot.width,
         height: shot.height,
+        ...(vision ? { vision } : {}),
         ...(shot.monitor ? { monitor: shot.monitor, coordinate_space: 'native_desktop_pixels' } : {}),
       }
     },

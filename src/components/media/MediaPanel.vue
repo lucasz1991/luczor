@@ -1,14 +1,23 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch, watchEffect } from 'vue'
 import AiIcon from '@/components/ai/AiIcon.vue'
+import { cameraPreviewStatus, type CameraPreview } from '@/services/media/cameraPreview'
 import DeviceCapture from './DeviceCapture.vue'
 import { createLocalMediaFiles } from './mediaFiles'
 
 const props = withDefaults(
-  defineProps<{ active?: boolean; disabled?: boolean; workspace?: ReturnType<typeof createLocalMediaFiles> }>(),
-  { active: true, disabled: false, workspace: undefined }
+  defineProps<{
+    active?: boolean
+    disabled?: boolean
+    workspace?: ReturnType<typeof createLocalMediaFiles>
+    allowChatImage?: boolean
+  }>(),
+  { active: true, disabled: false, workspace: undefined, allowChatImage: false }
 )
-const { files, selected, current, open, close, dispose } = props.workspace ?? createLocalMediaFiles()
+const { files, selected, current, open, close, dispose, chatImage, imageForChat } =
+  props.workspace ?? createLocalMediaFiles()
+const selectableImage = computed(() => (current.value ? imageForChat(current.value.id) : undefined))
+const deviceCapture = ref<InstanceType<typeof DeviceCapture> | null>(null)
 const prefix = useId()
 const picker = ref<HTMLInputElement | null>(null)
 const player = ref<HTMLMediaElement | null>(null)
@@ -21,6 +30,25 @@ const tabs = computed(() => [
   ...files.value.map(item => ({ id: item.id, title: item.name })),
 ])
 const panelId = computed(() => prefix + '-panel-' + selected.value)
+
+watchEffect(onCleanup => {
+  const workspace = props.workspace
+  if (!workspace || !props.active) return
+  const liveCapture = () => (props.active && selected.value === 'live' && !props.disabled ? deviceCapture.value : null)
+  const camera: CameraPreview = {
+    status: () => liveCapture()?.status() ?? cameraPreviewStatus(props.active && props.disabled ? 'blocked' : 'closed'),
+    capture: async () => {
+      const input = liveCapture()
+      if (!input) return
+      const frame = await input.capture()
+      if (liveCapture() === input) return frame
+    },
+  }
+  workspace.camera.value = camera
+  onCleanup(() => {
+    if (workspace.camera.value === camera) workspace.camera.value = null
+  })
+})
 
 function picked(event: Event) {
   const input = event.currentTarget as HTMLInputElement
@@ -143,12 +171,21 @@ onBeforeUnmount(() => {
       <template v-if="active">
         <template v-if="selected === 'live'">
           <p v-if="disabled" class="media-workspace__status">Kamera und Mikrofon sind hier zurzeit gesperrt.</p>
-          <DeviceCapture v-else :on-clip-ready="captureReady" @snapshot="captureReady" />
+          <DeviceCapture v-else ref="deviceCapture" :on-clip-ready="captureReady" @snapshot="captureReady" />
         </template>
         <template v-else-if="current">
           <header class="media-workspace__details">
             <span>{{ labels[current.kind] }}</span>
             <strong :title="current.name">{{ current.name }}</strong>
+            <button
+              v-if="allowChatImage && selectableImage"
+              type="button"
+              :aria-pressed="chatImage === selectableImage"
+              :disabled="disabled"
+              @click="chatImage = chatImage === selectableImage ? null : (selectableImage ?? null)"
+            >
+              {{ chatImage === selectableImage ? 'Bildauswahl aufheben' : 'Für Chat auswählen' }}
+            </button>
             <a v-if="current.captured" :href="current.url" :download="current.name">Datei speichern</a>
             <button type="button" title="Dateitab schließen" aria-label="Dateitab schließen" @click="removeSelected">
               <AiIcon name="close" :size="15" />

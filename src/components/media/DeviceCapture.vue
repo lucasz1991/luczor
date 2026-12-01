@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { isTauri } from '@tauri-apps/api/core'
+import type { CameraPreviewStatus, CameraStill } from '@/services/media/cameraPreview'
 import { captureSupported, deviceInputOptions, deviceStartLabel, useDeviceInput } from '@/services/media/deviceInput'
 import { useDevicePermissions, type DevicePermissionKind } from '@/services/media/devicePermissions'
 import { recordDevices, RECORDING_MINUTES, type DeviceRecording } from '@/services/media/deviceRecording'
@@ -146,26 +147,79 @@ function startRecording() {
     mediaError.value = error instanceof Error ? error.message : 'Aufnahme konnte nicht starten.'
   }
 }
-async function captureFrame() {
+function currentFrame() {
   const video = preview.value
   const stream = camera.stream.value
-  if (!video || !stream || !video.videoWidth || !video.videoHeight || !frameReady.value || props.disabled) return
+  const track = stream?.getVideoTracks().find(track => track.readyState === 'live' && track.enabled && !track.muted)
+  if (
+    !alive ||
+    props.disabled ||
+    document.hidden ||
+    !frameReady.value ||
+    !video ||
+    !stream ||
+    !track ||
+    video.srcObject !== stream ||
+    video.readyState < 2 ||
+    !video.videoWidth ||
+    !video.videoHeight
+  )
+    return
+  return { video, stream, track }
+}
+
+function cameraStatus(): CameraPreviewStatus {
+  const frame = currentFrame()
+  const details = {
+    permission: permissions.decisions.value?.camera ?? ('unknown' as const),
+    availableInputs: cameras.value.length || null,
+  }
+  if (!supported || !devices()?.getUserMedia) return { ...details, state: 'unsupported' }
+  if (props.disabled) return { ...details, state: 'blocked' }
+  if (frame)
+    return {
+      ...details,
+      state: 'live',
+      device: frame.track.label.replace(/\p{Cc}/gu, '').slice(0, 100) || undefined,
+      frame: { width: frame.video.videoWidth, height: frame.video.videoHeight },
+    }
+  if (camera.pending.value) return { ...details, state: 'starting' }
+  if (camera.error.value) return { ...details, state: 'error', error: camera.error.value }
+  return { ...details, state: camera.stream.value ? 'waiting_for_frame' : 'stopped' }
+}
+
+const activeCamera = computed(() => cameraStatus().device)
+
+async function snapshot(maxEdge = Infinity, requireFocus = false): Promise<CameraStill | undefined> {
+  const frame = currentFrame()
+  if (!frame || (requireFocus && !document.hasFocus())) return
+  const { video } = frame
+  const scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight))
+  const width = Math.max(1, Math.round(video.videoWidth * scale))
+  const height = Math.max(1, Math.round(video.videoHeight * scale))
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('camera_frame_unavailable')
+  context.drawImage(video, 0, 0, width, height)
+  const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
+  if (currentFrame()?.stream !== frame.stream || (requireFocus && !document.hasFocus())) return
+  if (!blob?.size) throw new Error('camera_frame_unavailable')
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  return { file: new File([blob], `Luczor-Standbild-${stamp}.png`, { type: 'image/png' }), width, height }
+}
+
+async function openSnapshot() {
   try {
-    const canvas = document.createElement('canvas')
-    canvas.width = video.videoWidth
-    canvas.height = video.videoHeight
-    const context = canvas.getContext('2d')
-    if (!context) throw new Error()
-    context.drawImage(video, 0, 0)
-    const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
-    if (!alive || props.disabled || document.hidden || stream !== camera.stream.value) return
-    if (!blob) throw new Error()
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    emit('snapshot', new File([blob], `Luczor-Standbild-${stamp}.png`, { type: 'image/png' }))
+    const frame = await snapshot()
+    if (frame) emit('snapshot', frame.file)
   } catch {
     mediaError.value = 'Das aktuelle Bild konnte nicht übernommen werden.'
   }
 }
+
+defineExpose({ status: cameraStatus, capture: () => snapshot(1280, true) })
 function visibilityChanged() {
   if (document.hidden) stopAll()
 }
@@ -249,6 +303,7 @@ onBeforeUnmount(() => {
           Kamera starten
         </button>
       </div>
+      <small v-if="activeCamera">Aktive Kamera · {{ activeCamera }}</small>
       <p v-if="camera.error.value" role="status">{{ camera.error.value }}</p>
       <div class="row">
         <label
@@ -295,7 +350,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           :disabled="disabled || !frameReady || !camera.stream.value || !!recording"
-          @click="captureFrame"
+          @click="openSnapshot"
         >
           Standbild öffnen
         </button>

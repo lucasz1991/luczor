@@ -7,6 +7,7 @@ import {
   withoutRuntimeStatusParagraphs,
 } from '@/services/inference/localResponseGuard'
 import { isTextToolOutput, textToolNames } from '@/services/inference/textToolGuard'
+import { toOpenAITools } from '@/services/tools/registry'
 
 const pool = [
   'project_get_state',
@@ -43,8 +44,7 @@ describe('focused local tool context', () => {
       selected: ['browser_status'],
     })
   })
-  it.each([6, 8])('keeps opening and scanning available for an internal browser task at budget %s', async budget => {
-    const { toOpenAITools } = await import('@/services/tools/registry')
+  it.each([6, 8])('keeps opening and scanning available for an internal browser task at budget %s', budget => {
     const delegation = ['agent_assist', 'agent_assist_status', 'agent_assist_stop'].map(name => ({
       type: 'function' as const,
       function: { name, description: 'Delegate browser tasks', parameters: { type: 'object' } },

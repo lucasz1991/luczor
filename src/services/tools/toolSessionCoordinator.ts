@@ -266,7 +266,13 @@ export async function getToolSession(
         projectId: access.projectId,
         expectedRootPath: workspace.rootPath,
         expectedWorkspaceUpdatedAt: workspace.updatedAt,
-        runId: crypto.randomUUID(),
+        // Browser screenshots and image_analyze share the chat run's artifact directory.
+        runId:
+          (kind === 'browser' || kind === 'vision') &&
+          ticket.scope?.runId &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ticket.scope.runId)
+            ? ticket.scope.runId
+            : crypto.randomUUID(),
       })
     }
     const invokeTask = async <T>(command: string, payload: Record<string, unknown>, mutating = true): Promise<T> => {
@@ -279,7 +285,7 @@ export async function getToolSession(
       return result
     }
     const meta: ToolSession = Object.freeze({
-      id: scope.researchId ? crypto.randomUUID() : scope.runId,
+      id: scope.researchId || kind === 'vision' ? crypto.randomUUID() : scope.runId,
       projectId: scope.projectId,
       kind,
       status: 'active',

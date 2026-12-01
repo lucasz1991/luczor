@@ -131,3 +131,17 @@ it('requires both the native PNG adapter and a ready vision policy and binds pol
   expect(first.environment_hash).not.toBe(second.environment_hash)
   expect(mock.invoke.mock.calls.map(call => call[0])).not.toContain('wf_image_action')
 })
+
+it('reports signed local vision even when the external vision adapter is unavailable', async () => {
+  const original = mock.invoke.getMockImplementation()!
+  mock.invoke.mockImplementation(async command => {
+    const value = await original(command)
+    return command === 'wf_runtime_capabilities'
+      ? { ...value, image: { ...value.image, vision: true, visionReason: 'local_vision_projector_pending' } }
+      : value
+  })
+  await refreshWorkflowCapabilities(config)
+  const report = mock.request.mock.calls.at(-1)![1].body.capabilities
+  expect(report.tasks).toContainEqual({ type: 'image.vision', version: 1, adapter: 'desktop.image', available: true })
+  expect(mock.vision).not.toHaveBeenCalled()
+})

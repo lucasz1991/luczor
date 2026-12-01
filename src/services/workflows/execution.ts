@@ -320,6 +320,7 @@ function workflowPrimitives(
         invokeTask,
         ticket,
         workflowExecutionId: bundle.workflow.execution_id!,
+        resolveWorkflowModel: true,
       }),
     fileRead: async path => {
       if (bundle.workflow.mirror_manifest_id)
