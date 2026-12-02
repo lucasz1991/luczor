@@ -93,7 +93,8 @@
     "overrides": {
       "js-beautify@2>editorconfig": "^4.0.2",
       "js-beautify@2>glob": "^14.0.7",
-      "postcss": "8.5.26"
+      "postcss": "8.5.26",
+      "cross-spawn": "^7.1.0"
     },
     "onlyBuiltDependencies": [
       "@swc/core",
