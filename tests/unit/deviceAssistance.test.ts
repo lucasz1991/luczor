@@ -73,12 +73,9 @@ describe('adaptive worker choice', () => {
       { ...task, target: 'device' as const },
       { ...task, tools: ['fs_read'] },
     ]) {
-      try {
-        resolveAssistanceTarget(candidate, false, false, true)
-        throw Error('unexpected admission')
-      } catch (error) {
-        expect(error).toMatchObject({ code: 'agent_target_unavailable', reason: 'context_local_only' })
-      }
+      expect(() => resolveAssistanceTarget(candidate, false, false, true)).toThrow(
+        expect.objectContaining({ code: 'agent_target_unavailable', reason: 'context_local_only' })
+      )
     }
   })
   it('uses the server for a ready own device when direct LAN is unavailable', () => {
