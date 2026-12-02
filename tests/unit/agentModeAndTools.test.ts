@@ -1743,14 +1743,16 @@ describe('agent mode and tool reliability', () => {
     const answer = (content: string) => ({ content, toolCalls: [], rawToolCalls: [], finishReason: 'stop' })
     mocks.streamChatWithTools
       .mockImplementationOnce(async (request: InferenceRequest) => {
-        expect(request.tools).toContainEqual(expect.objectContaining({
-          function: expect.objectContaining({
-            name: 'agent_assist',
-            parameters: expect.objectContaining({
-              properties: expect.objectContaining({ target: expect.objectContaining({ enum: ['local', 'auto'] }) }),
+        expect(request.tools).toContainEqual(
+          expect.objectContaining({
+            function: expect.objectContaining({
+              name: 'agent_assist',
+              parameters: expect.objectContaining({
+                properties: expect.objectContaining({ target: expect.objectContaining({ enum: ['local', 'auto'] }) }),
+              }),
             }),
-          }),
-        }))
+          })
+        )
         return answer('Der Entwurf ergibt 323.')
       })
       .mockImplementationOnce(async (request: InferenceRequest) => {
