@@ -4,7 +4,15 @@ import type { ToolDef } from '@/services/tools/types'
 
 export type ToolCapability = Pick<
   ToolDef,
-  'name' | 'description' | 'mutating' | 'requiresApproval' | 'dataHandling' | 'risk' | 'scope' | 'effects'
+  | 'name'
+  | 'description'
+  | 'mutating'
+  | 'requiresApproval'
+  | 'requiresHumanApproval'
+  | 'dataHandling'
+  | 'risk'
+  | 'scope'
+  | 'effects'
 >
 export type CapabilityAccess = 'stopped' | 'observe_locked' | 'approval' | 'automatic'
 
@@ -84,6 +92,8 @@ const titles: Record<string, string> = {
   browser_fill: 'Formularfeld füllen',
   browser_select: 'Auswahl treffen',
   browser_download: 'Browser-Download',
+  camera_status: 'Kamerastatus prüfen',
+  camera_capture: 'Kamera-Standbild übernehmen',
   image_analyze: 'Bild analysieren',
   project_terminal_run: 'Projekt-Terminal ausführen',
   model_capabilities: 'Modellfähigkeiten lesen',
@@ -103,6 +113,7 @@ export function capabilityGroup(tool: ToolCapability): string {
   if (tool.name.startsWith('fs_') || tool.name === 'workspace_get') return 'Dateien'
   if (tool.name.startsWith('agent_')) return 'Coding-Agenten'
   if (tool.name.startsWith('browser_')) return 'Interner Browser'
+  if (tool.name.startsWith('camera_')) return 'Medien'
   if (tool.name.startsWith('image_')) return 'Bildanalyse'
   if (tool.name.startsWith('model_')) return 'Modelle'
   if (tool.name.startsWith('project_terminal')) return 'Projekt-Terminal'
@@ -118,6 +129,7 @@ export function capabilityAccess(
 ): CapabilityAccess {
   if (killSwitch) return 'stopped'
   if (mode === 'observe' && tool.mutating) return 'observe_locked'
+  if (tool.requiresHumanApproval) return 'approval'
   if (
     tool.requiresApproval &&
     mode !== 'unrestricted' &&

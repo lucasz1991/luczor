@@ -23,6 +23,22 @@ const observedPage = {
 }
 
 describe('tool failure recovery', () => {
+  it('suppresses repeat agent attempts only for the same capabilities and admission state', () => {
+    const guard = new ToolRecoveryGuard()
+    const args = { target: 'device', device_id: 'laptop', role: 'review', tools: ['fs_read', 'fs_stat'] }
+    guard.record(
+      'agent_assist',
+      args,
+      { ok: false, output: { code: 'agent_target_unavailable', phase: 'preflight', effect: 'not_started' } },
+      false,
+      'busy'
+    )
+    expect(
+      guard.blocked('agent_assist', { ...args, tools: ['fs_stat', 'fs_read'], task: 'anders' }, 'busy')
+    ).toMatchObject({ output: { repeated: true } })
+    expect(guard.blocked('agent_assist', args, 'ready')).toBeUndefined()
+    expect(guard.blocked('agent_assist', { ...args, tools: [] }, 'busy')).toBeUndefined()
+  })
   it('reuses a confirmed missing-directory result without blocking a different workspace path', () => {
     const guard = new ToolRecoveryGuard()
     const result = guard.record(

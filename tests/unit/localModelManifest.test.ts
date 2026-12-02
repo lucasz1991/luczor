@@ -57,6 +57,25 @@ function verifyPayload(payload: Record<string, unknown>, nativeVerifier = verifi
 }
 
 describe('signed local-model manifest normalization', () => {
+  it('accepts a projector only on an enabled model in a signed schema-three catalog', async () => {
+    const payload = JSON.parse(readFileSync(resolve('tests/fixtures/local-model-tiers-v2.json'), 'utf8'))
+    const model = payload.models.find((entry: { enabled: boolean }) => entry.enabled)
+    model.vision = {
+      projector: { url: 'https://models.example.test/projector.gguf', sha256: hash, size_bytes: 927607584 },
+      min_available_ram_bytes: 4 * 1024 ** 3,
+      max_image_tokens: 512,
+      evaluation_report_hash: hash,
+    }
+    await expect(verifyPayload(payload)).rejects.toThrow()
+    payload.schema_version = 3
+    const manifest = await verifyPayload(payload)
+    expect(manifest.models.find(entry => entry.id === model.id)?.vision).toMatchObject({
+      projector: { sizeBytes: 927607584, sha256: hash },
+      maxImageTokens: 512,
+    })
+    model.vision.projector.url = 'https://user:password@models.example.test/projector.gguf'
+    await expect(verifyPayload(payload)).rejects.toThrow()
+  })
   it('keeps an omitted accelerator scope absent in both the signed wire payload and normalized policy', async () => {
     const payload = structuredClone(fixture.cases.explicit_experiment!)
     const wireBefore = JSON.stringify(envelope(payload))

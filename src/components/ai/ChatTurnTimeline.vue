@@ -52,6 +52,8 @@ const entries = computed<TimelineItem[]>(() => {
   }))
   return [...activity, ...commentary, ...tools].sort((left, right) => left.at - right.at || left.order - right.order)
 })
+const latestPublicStep = computed(() => [...(props.activity?.steps ?? [])].reverse().find(step => step.label))
+const activityCount = computed(() => (props.activity?.steps.length ?? 0) + props.commentary.length + props.tools.length)
 
 function activityIcon(step: ActivityStep): string {
   return step.agentRole ? agentIcons[step.agentRole] : activityStatusIcon(step.status)
@@ -62,7 +64,15 @@ function isLatestCommentary(entry: ChatCommentary): boolean {
 </script>
 
 <template>
-  <section v-if="entries.length" class="chat-turn-timeline" aria-label="Verlauf dieses Arbeitsgangs">
+  <details v-if="entries.length" class="chat-turn-timeline" :open="active || undefined">
+    <summary>
+      <AiIcon :name="active ? 'clock' : 'check'" :size="13" />
+      <span>{{
+        active ? (latestPublicStep ? publicActivityLabel(latestPublicStep.label) : 'Luczor arbeitet') : 'Arbeitsverlauf'
+      }}</span>
+      <small>{{ activityCount }} {{ activityCount === 1 ? 'Eintrag' : 'Einträge' }}</small>
+      <AiIcon name="chevron" :size="12" class="chat-turn-timeline__chevron" />
+    </summary>
     <ol>
       <li v-for="item in entries" :key="item.id" :data-kind="item.kind">
         <div v-if="item.kind === 'activity'" class="chat-turn-timeline__activity" :data-status="item.step.status">
@@ -86,13 +96,44 @@ function isLatestCommentary(entry: ChatCommentary): boolean {
         <ToolChips v-else :tools="[item.tool]" />
       </li>
     </ol>
-  </section>
+  </details>
 </template>
 
 <style scoped>
 .chat-turn-timeline {
   margin: 12px 0 18px;
   font: 12px/1.5 var(--ai-font);
+}
+.chat-turn-timeline > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  color: var(--ai-muted);
+  cursor: pointer;
+  list-style: none;
+}
+.chat-turn-timeline > summary::-webkit-details-marker {
+  display: none;
+}
+.chat-turn-timeline > summary:hover {
+  background: var(--ai-hover);
+}
+.chat-turn-timeline > summary small {
+  margin-left: auto;
+  color: var(--ai-faint);
+  font-size: 11px;
+}
+.chat-turn-timeline__chevron {
+  transition: transform 160ms ease;
+}
+.chat-turn-timeline[open] .chat-turn-timeline__chevron {
+  transform: rotate(180deg);
+}
+.chat-turn-timeline > ol {
+  padding-top: 6px;
 }
 ol {
   display: grid;
@@ -156,7 +197,7 @@ ol {
 .chat-turn-timeline__copy small,
 .chat-turn-timeline__status {
   color: var(--ai-faint);
-  font-size: 10px;
+  font-size: 11px;
 }
 .chat-turn-timeline__status {
   padding-top: 2px;

@@ -1733,6 +1733,59 @@ describe('agent mode and tool reliability', () => {
     expect(response.finalText).toBe('Hallo!')
   })
 
+  it('reviews a locally bound draft once and synthesizes its actual child result without any child tools', async () => {
+    const actual = await vi.importActual<typeof import('@/services/agents/deviceAssistance')>(
+      '@/services/agents/deviceAssistance'
+    )
+    mocks.resolveDeviceAssistance.mockImplementation(actual.resolveAssistanceTarget)
+    const progress = vi.fn()
+    const resetDraft = vi.fn()
+    const answer = (content: string) => ({ content, toolCalls: [], rawToolCalls: [], finishReason: 'stop' })
+    mocks.streamChatWithTools
+      .mockImplementationOnce(async (request: InferenceRequest) => {
+        expect(request.tools).toContainEqual(expect.objectContaining({
+          function: expect.objectContaining({
+            name: 'agent_assist',
+            parameters: expect.objectContaining({
+              properties: expect.objectContaining({ target: expect.objectContaining({ enum: ['local', 'auto'] }) }),
+            }),
+          }),
+        }))
+        return answer('Der Entwurf ergibt 323.')
+      })
+      .mockImplementationOnce(async (request: InferenceRequest) => {
+        expect(request.taskType).toBe('chat.local_review')
+        expect(request.tools).toEqual([])
+        expect(request.maxOutputTokens).toBe(512)
+        expect(request.messages.at(-1)?.content).toContain('Der Entwurf ergibt 323.')
+        return answer('Kontrollbeleg: 340 minus 17 ergibt 323.')
+      })
+      .mockImplementationOnce(async (request: InferenceRequest) => {
+        expect(request.tools).toEqual([])
+        expect(JSON.stringify(request.messages)).toContain('Kontrollbeleg')
+        return answer('Gegenprüfung abgeschlossen. Das Ergebnis ist 323.')
+      })
+    const result = await runAgent({
+      projectId: 'project-2',
+      baseMessages: [{ role: 'user', content: 'Berechne 17 mal 19 und prüfe das Ergebnis unabhängig.' }],
+      mode: 'act',
+      agentMode: true,
+      agentTeamPreset: 'local',
+      maxRounds: 2,
+      onProgress: progress,
+      onResponseReset: resetDraft,
+      inferenceGateway: { id: 'local', target: 'local_llama_cpp', streamChatWithTools: mocks.streamChatWithTools },
+    })
+    const receipts = progress.mock.calls.map(([e]) => e.assistance).filter(Boolean)
+    expect(receipts.map(e => e.status)).toEqual(['started', 'completed'])
+    expect(receipts[0].jobId).toBe(receipts[1].jobId)
+    expect(result.ephemeralDataUsed).toBe(true)
+    expect(result.finalText).toContain('323')
+    expect(resetDraft).toHaveBeenCalledOnce()
+    expect(mocks.executeDeviceAssistance).not.toHaveBeenCalled()
+    expect(mocks.streamChatWithTools).toHaveBeenCalledTimes(3)
+  })
+
   it.each([2, 4])(
     'keeps working during own-device delegation and protects collected output with %i rounds',
     async maxRounds => {

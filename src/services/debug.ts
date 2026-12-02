@@ -309,7 +309,11 @@ export async function buildDebugReport(): Promise<DebugReport> {
     runtime: {
       tauri_webview: typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window,
       platform,
-      app_version: safeTechnicalVersion(import.meta.env.VITE_APP_VERSION),
+      app_version: /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-[a-z][a-z0-9]{0,15}\.[0-9]{1,4}$/.test(
+        import.meta.env.VITE_APP_VERSION ?? ''
+      )
+        ? import.meta.env.VITE_APP_VERSION
+        : safeTechnicalVersion(import.meta.env.VITE_APP_VERSION),
     },
     voice_runtime: summarizeVoiceRuntime(voice),
     app_state: summarizeAppState(),

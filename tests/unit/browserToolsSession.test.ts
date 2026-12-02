@@ -28,6 +28,7 @@ import { executionGate, updateExecutionControls } from '@/services/executionGate
 import { browserPanel } from '@/services/browserPanel'
 import { chatPlaygroundToolSessionId } from '@/services/chatPlayground'
 const context = { projectId: 'project' }
+const screenshotArtifactId = 'c2556347-6bcb-45a1-8dfd-6af9d34f2740'
 const execute = (name: string, args: Record<string, unknown>) =>
   browserTools.find(tool => tool.name === name)!.execute(args, context)
 const openTimeout = {
@@ -59,7 +60,9 @@ beforeEach(() => {
                 offset: 0,
                 nextOffset: null,
               }
-            : { text: 'page', truncated: false },
+            : input.payload.action === 'screenshot'
+              ? { artifactId: screenshotArtifactId }
+              : { text: 'page', truncated: false },
       }
     return true
   })
@@ -94,6 +97,46 @@ describe('chat browser native session', () => {
     })
     expect(native.invoke.mock.calls.some(([command]) => command === 'wf_browser_action')).toBe(false)
     expect(browserTools.find(tool => tool.name === 'browser_status')!.description).toContain('metadata')
+  })
+
+  it('uses the browser capture for a direct local image question and gives vision a separate cleanup handle', async () => {
+    const runId = '26fa96f7-6595-4db4-b4b0-68a170179c82'
+    const execution = executionGate.capture(undefined, { projectId: context.projectId, conversationId: 'chat', runId })
+    const analyze = vi.fn(async () => ({
+      content: 'Ein Kreis.',
+      finishReason: 'stop',
+      toolCalls: [],
+      rawToolCalls: [],
+    }))
+    const ctx = {
+      ...context,
+      execution,
+      inferenceTarget: 'local' as const,
+      localVision: { modelId: 'active-4', analyze },
+    }
+    await browserTools.find(tool => tool.name === 'browser_open')!.execute({}, ctx)
+    const visionSession = await getToolSession(ctx, 'vision')
+    const browserSession = await getToolSession(ctx, 'browser')
+    expect(visionSession.meta.id).not.toBe(browserSession.meta.id)
+    expect(visionSession.scope).toEqual(browserSession.scope)
+    await closeToolSession(visionSession.meta.id)
+    expect(listToolSessions().map(session => session.id)).toEqual([browserSession.meta.id])
+
+    const capture = browserTools.find(tool => tool.name === 'browser_screenshot')!
+    await capture.execute({}, ctx)
+    expect(analyze).not.toHaveBeenCalled()
+    await expect(
+      capture.execute({}, { ...ctx, imageQuestion: 'Was siehst du im Browser-Screenshot?' })
+    ).resolves.toMatchObject({
+      data: { artifactId: screenshotArtifactId },
+      vision: { ok: true, model: 'active-4', text: 'Ein Kreis.' },
+    })
+    expect(analyze).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        source: { kind: 'artifact', scope: { ...browserSession.scope, runId }, artifactId: screenshotArtifactId },
+        execution: expect.objectContaining({ workflowExecutionId: runId }),
+      })
+    )
   })
   it('explains a no-URL basic test without inventing a website or claiming form coverage', async () => {
     const status = await execute('browser_status', {})

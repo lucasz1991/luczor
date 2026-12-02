@@ -83,9 +83,6 @@ html[data-theme] .app-shell.ai-workspace .main-col {
 html[data-theme] .ai-sidebar,
 html[data-theme] .app-shell.ai-workspace .header,
 html[data-theme] .ai-prompt,
-html[data-theme] .mini-panel,
-html[data-theme] .mini-peek,
-html[data-theme] .mini-orb-dock,
 html[data-theme] #system-panel.system-status-panel,
 html[data-theme] .lz-modal,
 html[data-theme] dialog.agent-hub[open],
@@ -141,8 +138,6 @@ html[data-theme] :is(.ai-prompt, .mini-chat-composer) textarea:focus-visible {
 }
 
 /* Floating panels: large radius, rim light. */
-html[data-theme] .mini-panel,
-html[data-theme] .mini-peek,
 html[data-theme] #system-panel.system-status-panel,
 html[data-theme] .lz-modal,
 html[data-theme] dialog.agent-hub[open],
@@ -292,92 +287,6 @@ html[data-theme] .ai-sidebar nav button {
 html[data-theme] .ai-sidebar nav .is-active {
   background: var(--g-sheen);
   box-shadow: inset 0 1px 0 var(--g-edge);
-}
-
-/* Edge nudge: one glass box flush to whichever screen edge it is docked on — square on that side,
-   rounded on the inner side; icon column and unrolled panel share it. */
-html[data-theme] .mini-orb-dock {
-  border-radius: var(--r-lg) 0 0 var(--r-lg);
-  border-color: var(--g-edge-2);
-  border-right-width: 0;
-  box-shadow:
-    inset 0 1px 1px var(--g-edge),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.28),
-    0 16px 34px -20px rgba(0, 0, 0, 0.85),
-    var(--glow-sm);
-}
-html[data-theme] [data-side='left'] .mini-orb-dock {
-  border-radius: 0 var(--r-lg) var(--r-lg) 0;
-  border-right-width: 1px;
-  border-left-width: 0;
-}
-html[data-theme] .mini-orb-dock.is-chat-open {
-  border-radius: var(--r-xl) 0 0 var(--r-xl);
-  box-shadow:
-    inset 0 1px 1px var(--g-edge),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.28),
-    var(--shadow-panel);
-}
-html[data-theme] [data-side='left'] .mini-orb-dock.is-chat-open {
-  border-radius: 0 var(--r-xl) var(--r-xl) 0;
-}
-/* Working: the whole edge tab throws an accent glow onto the screen (design board "work" mood). */
-html[data-theme] .mini-orb-dock:has(.mini-grip[data-phase='thinking']),
-html[data-theme] .mini-orb-dock:has(.mini-grip[data-phase='executing']),
-html[data-theme] .mini-orb-dock:has(.mini-grip[data-phase='listening']),
-html[data-theme] .mini-orb-dock:has(.mini-grip[data-phase='speaking']) {
-  border-color: var(--border);
-  box-shadow:
-    inset 0 1px 1px var(--g-edge),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.28),
-    0 16px 34px -20px rgba(0, 0, 0, 0.85),
-    -24px 0 60px -26px var(--cy);
-}
-html[data-theme] [data-side='left'] .mini-orb-dock:has(.mini-grip[data-phase='thinking']),
-html[data-theme] [data-side='left'] .mini-orb-dock:has(.mini-grip[data-phase='executing']),
-html[data-theme] [data-side='left'] .mini-orb-dock:has(.mini-grip[data-phase='listening']),
-html[data-theme] [data-side='left'] .mini-orb-dock:has(.mini-grip[data-phase='speaking']) {
-  box-shadow:
-    inset 0 1px 1px var(--g-edge),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.28),
-    0 16px 34px -20px rgba(0, 0, 0, 0.85),
-    24px 0 60px -26px var(--cy);
-}
-html[data-theme] .mini-grip-panel {
-  border-color: var(--g-edge-2);
-}
-html[data-theme] .mini-orb-dock .mini-panel {
-  background: transparent;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  border: 0;
-  border-radius: 0;
-  box-shadow: none;
-}
-html[data-theme] .mini-grip__icon {
-  background: var(--g-fill-1);
-  border-color: var(--g-edge-2);
-  box-shadow: inset 0 1px 0 var(--g-edge);
-}
-/* State modifiers must outrank the glass base above (same class count + html[data-theme]). */
-html[data-theme] .mini-grip__icon.is-active {
-  background: var(--g-fill-3);
-}
-html[data-theme] .mini-grip__icon.is-pinned {
-  box-shadow:
-    inset 0 1px 0 var(--g-edge),
-    0 0 0 1.5px var(--cy);
-}
-html[data-theme] .mini-grip__icon[data-state='error'] {
-  border-color: color-mix(in srgb, var(--ai-red) 45%, var(--g-edge-2));
-  background: color-mix(in srgb, var(--ai-red) 12%, var(--g-fill-1));
-}
-html[data-theme] .mini-grip__icon[data-state='running'],
-html[data-theme] .mini-grip__icon[data-state='waiting'] {
-  background: var(--cy-16);
-  box-shadow:
-    inset 0 1px 0 var(--g-edge),
-    0 0 12px -2px var(--cy-22);
 }
 
 /* Settings navigation */
@@ -892,16 +801,13 @@ html[data-theme] .browser-panel__resize span {
   html[data-theme] .ai-sidebar,
   html[data-theme] .app-shell.ai-workspace .header,
   html[data-theme] .ai-prompt,
-  html[data-theme] .mini-panel,
-  html[data-theme] .mini-peek,
   html[data-theme] #system-panel.system-status-panel,
   html[data-theme] .lz-modal,
   html[data-theme] dialog.agent-hub[open],
   html[data-theme] dialog.planning-workspace[open],
   html[data-theme] dialog.wf-workspace[open],
   html[data-theme] .tool-center-panel,
-  html[data-theme] .ai-message__user-text,
-  html[data-theme] .mini-orb-dock {
+  html[data-theme] .ai-message__user-text {
     background: var(--bg-raised);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;

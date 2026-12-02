@@ -1,6 +1,6 @@
 .ai-workspace {
   --ai-accent: var(--cy-bright);
-  --ai-composer-width: 780px;
+  --ai-composer-width: 840px;
   --ai-composer-gutter: 30px;
   grid-template-columns: 296px minmax(0, 1fr) auto;
   padding: 0;
@@ -112,11 +112,39 @@
 .main-col::before {
   display: none;
 }
+.ai-chat-workarea {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+}
+.ai-chat-workarea.is-docked {
+  grid-template-columns: minmax(0, 1fr) clamp(420px, 40%, 680px);
+}
+.ai-chat-workarea__conversation {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.ai-playground-dock {
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--ai-line);
+  background: var(--ai-page);
+}
+.ai-chat-workarea:not(.is-docked) > .ai-playground-dock {
+  display: contents;
+}
 .header {
   position: relative;
   z-index: 20;
-  min-height: 72px;
-  padding: 12px 26px;
+  min-height: 56px;
+  padding: 8px 20px;
   border-bottom: 1px solid var(--ai-line);
   background: var(--ai-page);
 }
@@ -124,7 +152,7 @@
   gap: 3px;
 }
 .header__eyebrow {
-  font: 10px var(--ai-font);
+  font: 11px var(--ai-font);
   color: var(--ai-faint);
   letter-spacing: 0.04em;
 }
@@ -133,8 +161,34 @@
   letter-spacing: -0.02em;
 }
 .header__workspace {
-  font-size: 10px;
-  color: var(--ai-faint);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ai-ink);
+}
+.header__run-state {
+  align-self: flex-start;
+  color: var(--ai-muted);
+  font-size: 11px;
+  line-height: 1.15;
+}
+.header__run-state::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--ai-faint);
+  vertical-align: 1px;
+}
+.header__run-state[data-state='running']::before {
+  background: var(--ai-accent);
+}
+.header__run-state[data-state='waiting']::before {
+  background: var(--ai-orange);
+}
+.header__run-state[data-state='ready']::before {
+  background: var(--ai-green);
 }
 .icon-btn {
   width: 32px;
@@ -147,6 +201,21 @@
 }
 .ai-main-composer {
   padding: 14px var(--ai-composer-gutter) 20px;
+}
+.ai-chat-image {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.ai-chat-image > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-chat-image > button {
+  flex: none;
 }
 /* Mini system status is a full-height column beside the navigation; the conversation narrows to make room. */
 .ai-workspace--system-mini .main-col {
@@ -285,7 +354,7 @@
   background: var(--ai-surface);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: 14px/1.75 var(--ai-font);
+  font: 15px/1.7 var(--ai-font);
 }
 .ai-approvals {
   overflow-y: auto;
@@ -312,6 +381,18 @@
 }
 /* Status belongs to the same reading column as the prompt, including narrow layouts. */
 .ai-workspace .main-col > :is(.audit, .speech-output, .voice-input-status) {
+  box-sizing: border-box;
+  width: min(var(--ai-composer-width), calc(100% - 2 * var(--ai-composer-gutter)));
+  min-width: 0;
+  margin: 0 auto 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--ai-line);
+  border-radius: 10px;
+  background: var(--ai-canvas);
+  color: var(--ai-muted);
+  font-size: 12px;
+}
+.ai-workspace .ai-chat-workarea__conversation > :is(.audit, .speech-output, .voice-input-status) {
   box-sizing: border-box;
   width: min(var(--ai-composer-width), calc(100% - 2 * var(--ai-composer-gutter)));
   min-width: 0;
@@ -369,6 +450,17 @@
   }
   .header {
     padding: 12px 16px;
+  }
+}
+@media (max-width: 1280px) {
+  .ai-chat-workarea.is-docked {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ai-playground-dock {
+    position: absolute;
+    inset: 0;
+    z-index: 18;
+    border-left: 0;
   }
 }
 @media (max-width: 700px) {

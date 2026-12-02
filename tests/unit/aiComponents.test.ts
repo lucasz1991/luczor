@@ -8,8 +8,21 @@ import RecordsTable from '@/components/ai/RecordsTable.vue'
 import AgentScreen from '@/components/ai/AgentScreen.vue'
 import PromptBar from '@/components/ai/PromptBar.vue'
 import SidebarNav from '@/components/ai/SidebarNav.vue'
+import ChatTurnTimeline from '@/components/ai/ChatTurnTimeline.vue'
+import { createChatActivity, updateChatActivity } from '@/services/chatActivity'
 
 describe('AI component rendering contracts', () => {
+  it('renders the completed local review and its elapsed time in the chat timeline', async () => {
+    const activity = createChatActivity()
+    const job = { jobId: 'review-test', target: 'local', role: 'review' } as const
+    updateChatActivity(activity, { phase: 'tools', assistance: { ...job, status: 'started' } })
+    updateChatActivity(activity, { phase: 'tools', assistance: { ...job, status: 'completed', durationMs: 1200 } })
+    const html = await renderToString(createSSRApp({ render: () => h(ChatTurnTimeline, { activity }) }))
+    expect(html).toContain('Gegenprüfung · Dieses Gerät')
+    expect(html).toContain('Ergebnis eingetroffen · 1,2 s')
+    expect(html).toContain('data-status="done"')
+  })
+
   it('renders independent project chats, selection and background state without unsafe titles', async () => {
     const html = await renderToString(
       createSSRApp({

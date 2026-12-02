@@ -1,5 +1,6 @@
 import { markRaw, reactive, type Raw } from 'vue'
 import { createLocalMediaFiles } from '@/components/media/mediaFiles'
+import { cameraPreviewStatus, type ChatCamera } from '@/services/media/cameraPreview'
 
 export type ChatPlaygroundTab = {
   id: string
@@ -48,6 +49,24 @@ export function getChatPlaygroundState(projectId: string, conversationId: string
     scopedPlaygrounds.set(key, state)
   }
   return state
+}
+
+export function cameraForChat(projectId: string, conversationId: string, isVisible: () => boolean): ChatCamera {
+  const key = JSON.stringify([projectId, conversationId])
+  const media = () => (isVisible() ? scopedPlaygrounds.get(key)?.mediaFiles : null)
+  return {
+    status: () => media()?.camera.value?.status() ?? cameraPreviewStatus('closed'),
+    async capture(check) {
+      const workspace = media()
+      const preview = workspace?.camera.value
+      if (!workspace || !preview) return
+      check()
+      const frame = await preview.capture()
+      check()
+      if (!frame || media() !== workspace || workspace.camera.value !== preview) return
+      if (workspace.open([frame.file], true).added.length) return frame
+    },
+  }
 }
 
 export function appendPlaygroundTab(state: ChatPlaygroundState, tab: ChatPlaygroundTab): void {

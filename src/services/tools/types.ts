@@ -24,6 +24,10 @@ export type ToolContext = {
   execution?: import('@/services/executionGate').ExecutionTicket
   /** Model of the run that receives the result: `local` only for the local llama.cpp gateway. */
   inferenceTarget?: 'local' | 'external'
+  /** Image calls can reuse this turn's local gateway. External gateways never supply it. */
+  localVision?: import('@/services/inference/types').LocalVisionGateway
+  /** Latest direct image question, used after the source's capture has been authorized. */
+  imageQuestion?: string
   workspaceScope?: WorkspaceScope
   /** Shared run identity used by the main window and the mini chat. */
   toolSessionId?: string
@@ -33,6 +37,8 @@ export type ToolContext = {
   triggerMessageId?: string
   /** True only when a person approved exactly this call. Auto execution and full access are not approvals. */
   humanApproved?: boolean
+  /** Provided by the main window for the direct, local camera request that owns this run. */
+  camera?: import('@/services/media/cameraPreview').ChatCamera
 }
 
 export type ToolDef = {
@@ -49,6 +55,8 @@ export type ToolDef = {
   mutating: boolean
   /** When true, the user must approve the call before it executes. */
   requiresApproval: boolean
+  /** A separate human decision applies even in unrestricted mode. */
+  requiresHumanApproval?: boolean
   /** Provider/server egress classification. Defaults to `syncable`. */
   dataHandling?: ToolDataHandling
   /** Local encrypted retention. Explicit ephemeral is volatile; custom legacy ephemeral stays fail-closed. */

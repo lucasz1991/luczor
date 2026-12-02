@@ -779,7 +779,7 @@ describe('workflow session and image IPC contracts', () => {
         { action: 'vision', artifactId: 'image' },
         { scope, invokeTask: invokeTask as WorkflowNativeInvoke }
       )
-    ).rejects.toThrow('multimodal_runtime_unavailable')
+    ).rejects.toThrow('workflow_execution_identity_required')
     expect(invokeTask).toHaveBeenCalledTimes(1)
   })
 })

@@ -1,4 +1,6 @@
 import type { ThinkingTier, ThinkingConfig, ThinkingBudgetProgress } from './thinking'
+import type { executionPayload } from '@/services/executionGate'
+import type { WorkflowArtifactScope } from '@/services/workflows/browser'
 export type LuczorMode = 'observe' | 'act' | 'unrestricted'
 export type ToolChoice = 'auto' | 'required' | 'none'
 export type InferenceTarget = 'local_llama_cpp' | 'laravel_proxy'
@@ -108,11 +110,30 @@ export type InferenceRequest = {
   expectedProxyApprovalExpiresAt?: string
 }
 
+export type LocalVisionTransportInput = Readonly<{
+  execution: Awaited<ReturnType<typeof executionPayload>> & { workflowExecutionId?: string }
+  source:
+    { kind: 'artifact'; scope: WorkflowArtifactScope; artifactId: string } | { kind: 'chat_image'; imageBase64: string }
+}>
+
+export type LocalVisionGateway = Readonly<{
+  modelId: string
+  analyze(
+    input: LocalVisionTransportInput & {
+      instruction: string
+      outputFormat: 'text' | 'json'
+      maxOutputTokens: number
+      signal: AbortSignal
+    }
+  ): Promise<InferenceResult>
+}>
+
 /** One gateway instance is selected once and retained for the complete agent turn. */
 export interface InferenceGateway {
   /** Signed ceiling used only for planning; native admission remains authoritative. */
   readonly contextTokens?: number
   readonly id: string
   readonly target: InferenceTarget
+  readonly vision?: LocalVisionGateway
   streamChatWithTools(request: InferenceRequest): Promise<InferenceResult>
 }

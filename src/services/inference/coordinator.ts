@@ -463,7 +463,7 @@ function exactDiscovery(input: BootstrapResponse['local_model_manifest']): Disco
   }
   if (
     input.url !== '/api/v1/local-model/manifest' ||
-    ![1, 2].includes(input.schema_version) ||
+    ![1, 2, 3].includes(input.schema_version) ||
     !Number.isSafeInteger(input.catalog_version) ||
     input.catalog_version < 1 ||
     !Number.isSafeInteger(input.policy_version) ||
@@ -1452,7 +1452,7 @@ export class LocalInferenceCoordinator {
     const ids = settings.localModelId
       ? [settings.localModelId]
       : [...new Set([...experimental, this.manifest.routing.defaultModelId, ...this.manifest.routing.fallbackModelIds])]
-    if (this.manifest.schemaVersion === 2) {
+    if (this.manifest.schemaVersion !== 1) {
       ids.sort(
         (left, right) =>
           Number(!!this.assessments.get(right)?.memory?.resident) -

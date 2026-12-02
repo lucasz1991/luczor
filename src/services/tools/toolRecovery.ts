@@ -190,6 +190,7 @@ const repeatedReads = new Set([
   'workspace_get',
   'context_read_history',
   'repository_search',
+  'camera_status',
 ])
 const browserEffects = new Set([
   'browser_open',
@@ -221,10 +222,18 @@ const screenBlockers = new Set([
   'desktop_portal_monitor_unverified',
 ])
 
-function prerequisiteKey(name: string, args: Record<string, unknown>): string | undefined {
+function prerequisiteKey(name: string, args: Record<string, unknown>, assistanceState: string): string | undefined {
   if (name.startsWith('fs_')) return 'workspace'
   if (name === 'os_screen_capture' || (name === 'image_analyze' && args.action === 'capture')) return 'screen'
-  if (name === 'agent_assist') return stableData(['assistance', args.target, args.device_id])
+  if (name === 'agent_assist')
+    return stableData([
+      'assistance',
+      args.target,
+      args.device_id,
+      args.role,
+      [...new Set(Array.isArray(args.tools) ? args.tools : [])].sort(),
+      assistanceState,
+    ])
   return undefined
 }
 
@@ -339,8 +348,8 @@ export class ToolRecoveryGuard {
     return !name.startsWith('browser_') || this.browserFailures < 3
   }
 
-  blocked(name: string, args: Record<string, unknown>): Outcome | undefined {
-    const prerequisite = prerequisiteKey(name, args)
+  blocked(name: string, args: Record<string, unknown>, assistanceState = ''): Outcome | undefined {
+    const prerequisite = prerequisiteKey(name, args, assistanceState)
     const blocker = prerequisite ? this.prerequisiteBlocks.get(prerequisite) : undefined
     if (blocker) {
       return {
@@ -425,7 +434,13 @@ export class ToolRecoveryGuard {
     }
   }
 
-  record(name: string, args: Record<string, unknown>, outcome: Outcome, mutating = false): Outcome {
+  record(
+    name: string,
+    args: Record<string, unknown>,
+    outcome: Outcome,
+    mutating = false,
+    assistanceState = ''
+  ): Outcome {
     if (outcome.ok) {
       const readiness = details(outcome.output)
       if (name === 'workspace_get' && readiness?.bound === true && readiness.status === 'ready')
@@ -538,7 +553,7 @@ export class ToolRecoveryGuard {
       return unavailable
     }
     const output = details(outcome.output)
-    const key = prerequisiteKey(name, args)
+    const key = prerequisiteKey(name, args, assistanceState)
     const code = output?.code
     if (
       key &&
@@ -572,7 +587,16 @@ export class ToolRecoveryGuard {
     }
     if (name === 'browser_close') this.closeFailures++
     else if (name.startsWith('browser_') && name !== 'browser_status') this.browserFailures++
-    if (next.code === 'workflow_vision_multimodal_runtime_unavailable' && args.inference !== 'external')
+    if (
+      args.inference !== 'external' &&
+      [
+        'workflow_vision_multimodal_runtime_unavailable',
+        'local_vision_model_unsupported',
+        'local_vision_runtime_unavailable',
+        'local_vision_resources_unavailable',
+        'local_vision_projector_unavailable',
+      ].includes(next.code)
+    )
       this.localVisionUnavailable = true
     const blockedOutput = this.blocked(name, args)?.output as object | undefined
     const preserveBrowserFailure = name.startsWith('browser_') && this.uncertainBrowserOutcome

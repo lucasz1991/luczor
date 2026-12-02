@@ -106,3 +106,16 @@ describe('chat activity lifecycle', () => {
     expect(presentToolCall({ ...call, status: 'rejected' }).status).toBe('canceled')
   })
 })
+
+it('keeps independent job rows open across parent progress and displays the actual final receipt once', () => {
+  const activity = createChatActivity(0)
+  const identity = { jobId: 'sample-id', role: 'review', target: 'local' } as const
+  updateChatActivity(activity, { phase: 'tools', assistance: { ...identity, status: 'started' } }, 2)
+  updateChatActivity(activity, { phase: 'thinking', round: 2 }, 3)
+  expect(activity.steps.find(item => item.id === 'assist-sample-id')?.status).toBe('running')
+  updateChatActivity(activity, { phase: 'tools', assistance: { ...identity, status: 'failed', durationMs: 1200 } }, 4)
+  finishChatActivity(activity, 'done', 5)
+  expect(activity.steps.filter(item => item.id === 'assist-sample-id')).toMatchObject([
+    { label: 'Gegenprüfung · Dieses Gerät', status: 'failed', createdAt: 2 },
+  ])
+})

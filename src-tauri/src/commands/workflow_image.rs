@@ -55,6 +55,7 @@ pub async fn wf_image_action(
     }
     input.scope.check(&app)?;
     if input.action == ImageOperation::Vision {
+        // Signed local vision is admitted by local_model_infer with the model and artifact lease.
         return Err("workflow_vision_multimodal_runtime_unavailable".into());
     }
     if input.action == ImageOperation::Capture {
@@ -95,7 +96,11 @@ pub async fn wf_image_action(
         };
         check()?;
         if input.action == ImageOperation::Capabilities {
-            return ocr_capabilities();
+            let mut capabilities = ocr_capabilities()?;
+            let (vision, reason) = super::local_model::local_vision_status();
+            capabilities["visionAvailable"] = json!(vision);
+            capabilities["visionReason"] = json!(reason);
+            return Ok(capabilities);
         }
         let id = input
             .artifact_id
@@ -171,7 +176,7 @@ fn prepare_vision(
     }))
 }
 
-fn decode(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+pub(super) fn decode(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     let dimensions =
         image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png)
             .into_dimensions()

@@ -31,7 +31,7 @@ const HISTORY_TOOL_RECORD = 'Werkzeugbeleg'
 /** Fields of an archived tool record that identify it without carrying its excerpt. */
 const HISTORY_RECORD_IDENTITY = new Set(['index', 'type', 'name', 'callId', 'truncated'])
 /** Idle maintenance prompts and answers consist of memory material. */
-const INTERNAL_TASK_TYPES = new Set(['context.optimize'])
+const INTERNAL_TASK_TYPES = new Set(['context.optimize', 'chat.local_review', 'chat.local_review_synthesis'])
 /**
  * Per-run tools outside the registry without device-local content: the catalog search. Every
  * other unregistered name counts as local and keeps sizes only until it is classified here:
@@ -432,6 +432,9 @@ function reduceLocalToolEvent(data: Record<string, unknown>): Record<string, unk
     ...(code ? { code } : {}),
     ...(phase === 'preflight' || phase === 'execution' || phase === 'capture' ? { phase } : {}),
     ...(effect === 'not_started' || effect === 'unknown' ? { effect } : {}),
+    ...(code === 'agent_target_unavailable' && typeof output?.reason === 'string' && DIAGNOSTIC_CODE.test(output.reason)
+      ? { reason: output.reason, repeated: output.repeated === true }
+      : {}),
     contentOmitted: 'local_tool',
   }
 }
@@ -690,7 +693,7 @@ export async function traceInference(
           thinkingTier: request.thinkingTier,
           contextBudget: request.contextBudget,
           requestSummary: modelRequestSummary(request),
-          contentOmitted: 'idle_maintenance',
+          contentOmitted: request.taskType === 'context.optimize' ? 'idle_maintenance' : 'local_review',
         }
       : {
           ...link,

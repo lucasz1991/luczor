@@ -44,6 +44,31 @@ pub(crate) fn network_snapshot() -> LocalNetworkSnapshot {
     local_network::snapshot()
 }
 
+/// Read-only status used by the image tool and the workflow capability probe.
+pub(crate) fn local_vision_status() -> (bool, &'static str) {
+    let Ok(manager) = state().lock() else {
+        return (false, vision::RUNTIME_UNAVAILABLE);
+    };
+    let Some(runtime) = &manager.runtime else {
+        return (false, "local_vision_model_not_ready");
+    };
+    let Some(catalog) = &manager.catalog else {
+        return (false, "local_vision_model_not_ready");
+    };
+    let proved = catalog
+        .payload
+        .models
+        .iter()
+        .any(|model| model.id == runtime.model_id && model.enabled && model.vision.is_some());
+    if !proved {
+        (false, vision::UNSUPPORTED)
+    } else if runtime._projector_guard.is_some() {
+        (true, "local_vision_ready")
+    } else {
+        (true, "local_vision_projector_pending")
+    }
+}
+
 #[path = "local_model_accelerators.rs"]
 mod accelerator_inventory;
 #[path = "local_model_context.rs"]
@@ -69,6 +94,8 @@ mod resource_runtime;
 mod storage_probe;
 #[path = "local_model_trust.rs"]
 mod trust;
+#[path = "local_model_vision.rs"]
+mod vision;
 
 const PUBLIC_KEY_B64: Option<&str> = option_env!("LUCZOR_LOCAL_MODEL_MANIFEST_PUBLIC_KEY_B64");
 const EXPECTED_KEY_ID: Option<&str> = option_env!("LUCZOR_LOCAL_MODEL_MANIFEST_KEY_ID");
@@ -153,6 +180,12 @@ struct ModelRelease {
     context_limit: Option<u32>,
     artifact: Option<ModelArtifact>,
     runtime: Option<RuntimeArtifact>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "gpu_runtime::deserialize_present_option"
+    )]
+    vision: Option<vision::VisionProfile>,
     capacity_policy: CapacityPolicy,
     health_policy: HealthPolicy,
     chat_template_hash: Option<String>,
@@ -281,6 +314,7 @@ struct ManagedRuntime {
     _runtime_guard: File,
     _support_guards: Vec<File>,
     _model_guard: File,
+    _projector_guard: Option<File>,
     _process_lifetime_guard: ProcessLifetimeGuard,
 }
 
@@ -317,6 +351,14 @@ struct VerifiedArtifactFiles {
     runtime_guard: File,
     support_guards: Vec<File>,
     model_guard: File,
+    projector: Option<vision::VerifiedProjector>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimePreparation {
+    Text,
+    InstalledText,
+    Vision,
 }
 
 #[cfg(windows)]
@@ -789,6 +831,8 @@ pub struct LocalInferenceRequest {
     thinking_config: Option<reasoning_budget::ThinkingConfig>,
     context_limit: Option<u32>,
     reasoning_mode: String,
+    #[serde(default)]
+    vision: Option<vision::VisionRequest>,
 }
 
 #[derive(Debug, Serialize)]
@@ -999,13 +1043,12 @@ pub async fn local_model_verify_manifest(
         }
         // Persist downgrade state before publishing the catalog while the
         // manager lock prevents a concurrent operation from starting.
-        let contract_hash = canonical_contract_hash(&wire.payload)?;
         persist_versions(
             &app,
             &acceptance.expected_trust_domain,
             &payload,
             &result.canonical_payload_sha256,
-            &contract_hash,
+            &wire.payload,
         )?;
         let previous_runtime = guard.runtime.take();
         guard.readiness.clear();
@@ -1754,7 +1797,10 @@ fn rotate_manifest_session(
 }
 
 fn validate_manifest(payload: &ManifestPayload) -> Result<(), String> {
-    if payload.schema_version == 2 {
+    if payload.schema_version != 3 && payload.models.iter().any(|model| model.vision.is_some()) {
+        return Err("Local vision requires manifest schema 3.".into());
+    }
+    if matches!(payload.schema_version, 2 | 3) {
         return validate_tier_manifest(payload);
     }
     if payload.schema_version != 1 || payload.catalog_version == 0 || payload.policy_version == 0 {
@@ -1871,6 +1917,12 @@ fn validate_model(model: &ModelRelease) -> Result<(), String> {
     if let Some(runtime) = &model.runtime {
         gpu_runtime::validate_runtime_metadata(runtime)?;
     }
+    if let Some(vision) = &model.vision {
+        if !model.enabled {
+            return Err("Disabled local models cannot advertise vision.".into());
+        }
+        vision.validate()?;
+    }
     if !safe_id(&model.id)
         || model.execution_target != "local_llama_cpp"
         || !matches!(model.release_channel.as_str(), "experimental" | "stable")
@@ -1973,7 +2025,7 @@ fn persist_versions(
     trust_domain: &str,
     payload: &ManifestPayload,
     payload_hash: &str,
-    contract_hash: &str,
+    wire_payload: &Value,
 ) -> Result<(), String> {
     let dir = app
         .path()
@@ -1983,7 +2035,7 @@ fn persist_versions(
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let mut db =
         rusqlite::Connection::open(dir.join("catalog-state.sqlite3")).map_err(|e| e.to_string())?;
-    persist_versions_in_connection(&mut db, trust_domain, payload, payload_hash, contract_hash)
+    persist_versions_in_connection(&mut db, trust_domain, payload, payload_hash, wire_payload)
 }
 
 fn persist_versions_in_connection(
@@ -1991,16 +2043,37 @@ fn persist_versions_in_connection(
     trust_domain: &str,
     payload: &ManifestPayload,
     payload_hash: &str,
-    contract_hash: &str,
+    wire_payload: &Value,
 ) -> Result<(), String> {
     if !valid_manifest_trust_domain(trust_domain) {
         return Err("Local-model manifest trust domain is invalid.".into());
     }
-    if !valid_hash(payload_hash) || !valid_hash(contract_hash) {
+    if !valid_hash(payload_hash) {
         return Err("Local-model manifest persistence hash is invalid.".into());
     }
+    let contract_hash = canonical_contract_hash(wire_payload)?;
+    let text_contract_hash = if payload.schema_version == 3 {
+        // Schema 3 adds only the per-model vision field. Older binaries share this text
+        // ledger, so retain the exact v2 contract and pin the full v3 contract separately.
+        let mut text = wire_payload.clone();
+        text["schema_version"] = json!(2);
+        for model in text["models"]
+            .as_array_mut()
+            .ok_or("Local-model manifest models are invalid.")?
+        {
+            model
+                .as_object_mut()
+                .ok_or("Local-model manifest model is invalid.")?
+                .remove("vision");
+        }
+        canonical_contract_hash(&text)?
+    } else {
+        contract_hash.clone()
+    };
     db.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS catalog_state_v2 (trust_domain TEXT PRIMARY KEY, catalog_version INTEGER NOT NULL CHECK(catalog_version > 0), policy_version INTEGER NOT NULL CHECK(policy_version > 0), payload_hash TEXT NOT NULL, contract_hash TEXT NOT NULL) WITHOUT ROWID;",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+         CREATE TABLE IF NOT EXISTS catalog_state_v2 (trust_domain TEXT PRIMARY KEY, catalog_version INTEGER NOT NULL CHECK(catalog_version > 0), policy_version INTEGER NOT NULL CHECK(policy_version > 0), payload_hash TEXT NOT NULL, contract_hash TEXT NOT NULL) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS catalog_vision_state_v1 (trust_domain TEXT PRIMARY KEY, catalog_version INTEGER NOT NULL CHECK(catalog_version > 0), policy_version INTEGER NOT NULL CHECK(policy_version > 0), contract_hash TEXT NOT NULL) WITHOUT ROWID;",
     )
     .map_err(|e| e.to_string())?;
     let transaction = db
@@ -2035,7 +2108,7 @@ fn persist_versions_in_connection(
                 (catalog, policy),
                 (payload.catalog_version, payload.policy_version),
                 &previous_contract_hash,
-                contract_hash,
+                &text_contract_hash,
             ) {
                 return Err("Local-model manifest downgrade or same-version equivocation was rejected natively.".into());
             }
@@ -2043,9 +2116,32 @@ fn persist_versions_in_connection(
         Err(rusqlite::Error::QueryReturnedNoRows) => {}
         Err(error) => return Err(error.to_string()),
     }
+    if payload.schema_version == 3 {
+        // The text ledger already checks both revisions. Check the vision hash independently
+        // at those revisions even if a legacy client used the text ledger in between.
+        let previous_vision = transaction.query_row(
+            "SELECT contract_hash FROM catalog_vision_state_v1 WHERE trust_domain=?1 AND catalog_version=?2 AND policy_version=?3",
+            rusqlite::params![trust_domain, payload.catalog_version as i64, payload.policy_version as i64],
+            |row| row.get::<_, String>(0),
+        );
+        match previous_vision {
+            Ok(hash) if hash != contract_hash => {
+                return Err(
+                    "Local-model vision manifest same-version equivocation was rejected natively."
+                        .into(),
+                );
+            }
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        transaction.execute(
+            "INSERT INTO catalog_vision_state_v1(trust_domain,catalog_version,policy_version,contract_hash) VALUES(?1,?2,?3,?4) ON CONFLICT(trust_domain) DO UPDATE SET catalog_version=excluded.catalog_version, policy_version=excluded.policy_version, contract_hash=excluded.contract_hash",
+            rusqlite::params![trust_domain, payload.catalog_version as i64, payload.policy_version as i64, contract_hash],
+        ).map_err(|error| error.to_string())?;
+    }
     transaction.execute(
         "INSERT INTO catalog_state_v2(trust_domain,catalog_version,policy_version,payload_hash,contract_hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(trust_domain) DO UPDATE SET catalog_version=excluded.catalog_version, policy_version=excluded.policy_version, payload_hash=excluded.payload_hash, contract_hash=excluded.contract_hash",
-        rusqlite::params![trust_domain, payload.catalog_version as i64, payload.policy_version as i64, payload_hash, contract_hash],
+        rusqlite::params![trust_domain, payload.catalog_version as i64, payload.policy_version as i64, payload_hash, text_contract_hash],
     )
     .map_err(|e| e.to_string())?;
     transaction.commit().map_err(|e| e.to_string())?;
@@ -2437,7 +2533,11 @@ fn prepare_release_inner(
             operation_id,
             catalog_binding,
             &cancel,
-            installed_only,
+            if installed_only {
+                RuntimePreparation::InstalledText
+            } else {
+                RuntimePreparation::Text
+            },
         )?;
         run_signed_benchmark(&model, operation_id, catalog_binding, &cancel)?;
     }
@@ -2540,6 +2640,7 @@ fn verify_configured_artifacts(
     catalog_binding: &CatalogBindingInput,
     cancel: &AtomicBool,
     installed_only: bool,
+    projector: Option<vision::VerifiedProjector>,
 ) -> Result<VerifiedArtifactFiles, String> {
     let artifact = model
         .artifact
@@ -2610,6 +2711,9 @@ fn verify_configured_artifacts(
         {
             entries.push((entry.name.clone(), guard));
         }
+        if let Some(projector) = &projector {
+            entries.push(("projector.gguf".into(), &projector.file));
+        }
         Arc::new(linux_protection::Bundle::new(
             runtime_path
                 .parent()
@@ -2622,6 +2726,11 @@ fn verify_configured_artifacts(
         linux_bundle.path("llama-server"),
         linux_bundle.path("model.gguf"),
     );
+    #[cfg(target_os = "linux")]
+    let projector = projector.map(|mut verified| {
+        verified.path = linux_bundle.path("projector.gguf");
+        verified
+    });
     Ok(VerifiedArtifactFiles {
         #[cfg(target_os = "linux")]
         linux_bundle,
@@ -2632,6 +2741,7 @@ fn verify_configured_artifacts(
         runtime_guard,
         support_guards,
         model_guard,
+        projector,
     })
 }
 
@@ -3147,8 +3257,28 @@ fn validate_inference_request(request: &LocalInferenceRequest) -> Result<(), Str
             .is_some_and(|value| value == 0 || value > 1_048_576)
         || !matches!(request.tool_choice.as_str(), "auto" | "required" | "none")
         || !matches!(request.reasoning_mode.as_str(), "auto" | "off")
+        || request.messages.iter().any(|message| {
+            message
+                .get("content")
+                .is_some_and(|value| !value.is_null() && !value.is_string())
+        })
     {
         return Err("Local inference request is invalid.".into());
+    }
+    if (request.use_case == vision::USE_CASE) != request.vision.is_some()
+        || (request.vision.is_some()
+            && (!request.tools.is_empty()
+                || request.tool_choice != "none"
+                || request.reasoning_mode != "off"
+                || request.max_output_tokens.is_none_or(|value| value > 768)
+                || request.messages.len() != 2
+                || request.messages[0]["role"] != "system"
+                || request.messages[1]["role"] != "user"
+                || request.messages[1]["content"]
+                    .as_str()
+                    .is_none_or(|value| value.trim().is_empty() || value.len() > 48_000)))
+    {
+        return Err("Local image request is invalid.".into());
     }
     let encoded =
         serde_json::to_vec(&json!({"messages": request.messages, "tools": request.tools}))
@@ -3177,7 +3307,7 @@ fn validate_inference_request(request: &LocalInferenceRequest) -> Result<(), Str
 
 fn infer_blocking(
     app: &AppHandle,
-    request: LocalInferenceRequest,
+    mut request: LocalInferenceRequest,
     on_event: Channel<LocalInferenceEvent>,
 ) -> Result<LocalInferenceResult, String> {
     // Catalog/session/hash validation, model/readiness lookup and ownership
@@ -3186,7 +3316,33 @@ fn infer_blocking(
     let (model, cancel) = claim_inference_operation(&request).inspect_err(|error| {
         send_claim_failure(&request.request_id, error, &on_event);
     })?;
-    let prepared = if request.use_case == IDLE_CONTEXT_USE_CASE {
+    let mut image_lease = None;
+    let prepared = if let Some(input) = request.vision.take() {
+        (|| {
+            if model.vision.is_none() {
+                return Err(vision::UNSUPPORTED.into());
+            }
+            let (lease, image_url) = input.load(app)?;
+            lease.check(app)?;
+            ensure_runtime_policy(
+                app,
+                &model,
+                Some(&request.scope_digest),
+                &request.request_id,
+                &request.catalog_binding,
+                &cancel,
+                RuntimePreparation::Vision,
+            )?;
+            lease.check(app)?;
+            let question = request.messages[1]["content"].take();
+            request.messages[1]["content"] = json!([
+                {"type": "text", "text": question},
+                {"type": "image_url", "image_url": {"url": image_url}}
+            ]);
+            image_lease = Some(lease);
+            Ok(())
+        })()
+    } else if request.use_case == IDLE_CONTEXT_USE_CASE {
         // claim_inference_operation already checked the resident runtime under
         // the same lock as ownership. Idle work must never enter cold start.
         Ok(())
@@ -3201,8 +3357,11 @@ fn infer_blocking(
         )
     };
     if let Err(error) = prepared {
+        let vision_request = request.use_case == vision::USE_CASE;
         let outcome = if cancel.load(Ordering::SeqCst) {
             RequestOutcome::Cancelled
+        } else if vision_request {
+            RequestOutcome::Rejected
         } else {
             RequestOutcome::Failed
         };
@@ -3217,31 +3376,51 @@ fn infer_blocking(
             request_id: request.request_id.clone(),
             code: if outcome == RequestOutcome::Cancelled {
                 "cancelled".into()
+            } else if vision_request {
+                vision::error_code(&error).into()
             } else {
                 "runtime_start_failed".into()
             },
-            retryable: outcome != RequestOutcome::Cancelled,
-            diagnostic: (outcome != RequestOutcome::Cancelled).then(|| {
+            retryable: !vision_request && outcome != RequestOutcome::Cancelled,
+            diagnostic: (!vision_request && outcome != RequestOutcome::Cancelled).then(|| {
                 failure_diagnostics::Diagnostic::new(
                     "runtime_start_failed",
                     failure_diagnostics::Stage::Preparation,
                 )
             }),
         });
-        return Err(error);
+        return Err(if vision_request && outcome != RequestOutcome::Cancelled {
+            vision::error_code(&error).into()
+        } else {
+            error
+        });
     }
     let _ = on_event.send(LocalInferenceEvent::Started {
         request_id: request.request_id.clone(),
     });
-    let result = stream_completion(app, &model, &request, cancel.clone(), &on_event, true);
+    let result = stream_completion(
+        app,
+        &model,
+        &request,
+        cancel.clone(),
+        &on_event,
+        image_lease.is_none(),
+    )
+    .and_then(|result| {
+        if let Some(lease) = &image_lease {
+            lease.check(app)?;
+        }
+        Ok(result)
+    });
     let outcome = if cancel.load(Ordering::SeqCst) {
         RequestOutcome::Cancelled
     } else if result.is_ok() {
         RequestOutcome::Success
-    } else if result
-        .as_ref()
-        .err()
-        .is_some_and(|failure| failure.preserves_runtime_for_use_case(&request.use_case))
+    } else if image_lease.is_some()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(|failure| failure.preserves_runtime_for_use_case(&request.use_case))
     {
         RequestOutcome::Rejected
     } else {
@@ -3420,7 +3599,7 @@ fn ensure_runtime(
         operation_id,
         catalog_binding,
         cancel,
-        false,
+        RuntimePreparation::Text,
     )
 }
 
@@ -3431,9 +3610,9 @@ fn ensure_runtime_policy(
     operation_id: &str,
     catalog_binding: &CatalogBindingInput,
     cancel: &Arc<AtomicBool>,
-    installed_only: bool,
+    preparation: RuntimePreparation,
 ) -> Result<(), String> {
-    let mut previous_runtime = {
+    {
         let mut guard = state()
             .lock()
             .map_err(|_| "Local model manager is unavailable.".to_string())?;
@@ -3443,6 +3622,7 @@ fn ensure_runtime_policy(
         let resource_revision = guard.resource_settings.state.applied_revision;
         let reuse = if let Some(runtime) = guard.runtime.as_mut() {
             runtime.resource_revision == resource_revision
+                && (preparation != RuntimePreparation::Vision || runtime._projector_guard.is_some())
                 && serde_json::to_value(&runtime.resource_plan)
                     .ok()
                     .and_then(|value| value["contextTokens"].as_u64())
@@ -3454,9 +3634,26 @@ fn ensure_runtime_policy(
         if reuse {
             return Ok(());
         }
+    }
+    let projector = if preparation == RuntimePreparation::Vision {
+        // Validate and obtain the projector before relinquishing a healthy text process.
+        Some(vision::prepare_projector(app, model, cancel)?)
+    } else {
+        None
+    };
+    let previous_runtime = {
+        let mut guard = state()
+            .lock()
+            .map_err(|_| "Local model manager is unavailable.")?;
+        if cancel.load(Ordering::SeqCst)
+            || !operation_owns_catalog_binding(&guard, operation_id, catalog_binding)
+        {
+            return Err("Local operation no longer owns the runtime.".into());
+        }
         guard.runtime.take()
     };
-    if let Some(runtime) = previous_runtime.as_mut() {
+    // Drop the old file guards and Linux sealed model pages before sizing the new process.
+    if let Some(mut runtime) = previous_runtime {
         runtime.stop();
     }
     if cancel.load(Ordering::SeqCst) {
@@ -3472,7 +3669,8 @@ fn ensure_runtime_policy(
         operation_id,
         catalog_binding,
         cancel,
-        installed_only,
+        preparation == RuntimePreparation::InstalledText,
+        projector,
     )?);
     let should_install = {
         let mut guard = state()
@@ -3497,6 +3695,7 @@ fn ensure_runtime_policy(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_runtime(
     app: &AppHandle,
     model: &ModelRelease,
@@ -3505,13 +3704,20 @@ fn start_runtime(
     catalog_binding: &CatalogBindingInput,
     cancel: &AtomicBool,
     installed_only: bool,
+    projector: Option<vision::VerifiedProjector>,
 ) -> Result<ManagedRuntime, String> {
     // Lenient early gate before the expensive artifact verification; the
     // authoritative RAM admission runs below, once the acceleration plan is known.
     validate_capacity(model, true)?;
     // Every process replacement retains the signed hashes and immutable read guards.
-    let artifacts =
-        verify_configured_artifacts(app, model, catalog_binding, cancel, installed_only)?;
+    let artifacts = verify_configured_artifacts(
+        app,
+        model,
+        catalog_binding,
+        cancel,
+        installed_only,
+        projector,
+    )?;
     let model_storage = ensure_model_storage(
         {
             #[cfg(target_os = "linux")]
@@ -3731,6 +3937,12 @@ fn start_runtime_attempt(
                 .map_err(|_| "Runtime support guard could not be retained.")
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let projector_guard = artifacts
+        .projector
+        .as_ref()
+        .map(|projector| projector.file.try_clone())
+        .transpose()
+        .map_err(|_| vision::PROJECTOR_UNAVAILABLE)?;
     let context = model
         .context_limit
         .ok_or("Model context limit is unavailable.")?;
@@ -3764,6 +3976,17 @@ fn start_runtime_attempt(
         gpu_weight_budget,
         settings.state.applied_revision,
     )?;
+    if let Some(vision) = model.vision.as_ref().filter(|_| projector_guard.is_some()) {
+        // The encoder runs on the CPU. Admit the text model's host allocation and the
+        // separately verified projector allowance together, including hybrid starts.
+        if resource_plan.available_ram_bytes()
+            < resource_plan
+                .startup_host_bytes()
+                .saturating_add(vision.min_available_ram_bytes)
+        {
+            return Err(vision::RESOURCES_UNAVAILABLE.into());
+        }
+    }
     let port = reserve_loopback_port()?;
     // A ChatML model whose embedded template cannot render tools starts with the bundled
     // tool-capable ChatML template (see generation_safety). Only the verified, retained model
@@ -3819,7 +4042,7 @@ fn start_runtime_attempt(
     // Only set up when the runtime binary advertises support: lets a scope's KV cache
     // survive an idle-timeout kill or a scope switch's process replacement, so resuming
     // that scope later restores it instead of repaying the full conversation prefill.
-    let slot_cache_dir = if plan.runtime_options.slot_save_path {
+    let slot_cache_dir = if plan.runtime_options.slot_save_path && artifacts.projector.is_none() {
         let dir = app
             .path()
             .app_data_dir()
@@ -3853,6 +4076,14 @@ fn start_runtime_attempt(
     if let Some(path) = &tool_template_file {
         // Must follow --jinja: only then does the runtime accept a custom Jinja template.
         command.args(["--chat-template-file", path.to_string_lossy().as_ref()]);
+    }
+    if let Some(projector) = &artifacts.projector {
+        command
+            .arg("--mmproj")
+            .arg(&projector.path)
+            .arg("--no-mmproj-offload")
+            .arg("--image-max-tokens")
+            .arg(projector.max_image_tokens.to_string());
     }
     if let Some(dir) = &slot_cache_dir {
         command.args(["--slot-save-path", dir.to_string_lossy().as_ref()]);
@@ -3908,6 +4139,7 @@ fn start_runtime_attempt(
         _runtime_guard: runtime_guard,
         _support_guards: support_guards,
         _model_guard: model_guard,
+        _projector_guard: projector_guard,
         _process_lifetime_guard: process_lifetime_guard,
     };
     let health_started = Instant::now();
@@ -3944,6 +4176,9 @@ fn start_runtime_attempt(
         return Err("runtime_gpu_required_no_offload".into());
     }
     runtime.resource_plan.confirm_started();
+    if let Some(projector) = &artifacts.projector {
+        vision::confirm(projector, &runtime, model)?;
+    }
     if let (Some(dir), Some(digest)) = (&slot_cache_dir, scope_digest) {
         restore_slot_cache(&runtime, dir, digest);
     }
@@ -4330,13 +4565,17 @@ fn stream_completion_with_diagnostics(
         // fall back to recomputing more, never change the completion itself. Scope binding
         // (see `RuntimeScope`) already guarantees this slot only ever serves one scope at a
         // time, so there is no cross-conversation leakage risk in reusing it.
-        "cache_prompt": true,
+        "cache_prompt": request.use_case != vision::USE_CASE,
         "chat_template_kwargs": {}
     });
     generation_safety::apply_sampling(
         &mut body,
         model.artifact.as_ref().map(|a| a.sha256.as_str()),
     );
+    if request.use_case == vision::USE_CASE {
+        // Match the evaluated vision profile's deterministic sampling.
+        body["temperature"] = json!(0.0);
+    }
     // A forced call now starts inside the call; the template closes any thinking block first.
     let plan = if generation_safety::apply_required_tool_prefix(&mut body, &props) {
         plan.without_reasoning()
@@ -5914,7 +6153,7 @@ mod tests {
         MAX_RUNTIME_PATH_CONFIG_BYTES,
     };
     use base64::Engine;
-    use serde_json::json;
+    use serde_json::{json, Value};
     #[cfg(windows)]
     use std::fs::{self, File, OpenOptions};
     use std::io::Cursor;
@@ -6033,6 +6272,7 @@ mod tests {
             slot_cache_dir: None,
             slot_cache_namespace: "test-layout".into(),
             _support_guards: Vec::new(),
+            _projector_guard: None,
             _runtime_guard: open_artifact_guard(&fixture.runtime).unwrap(),
             _model_guard: open_artifact_guard(&fixture.model_directory.join("model-a.gguf"))
                 .unwrap(),
@@ -6656,7 +6896,6 @@ mod tests {
     fn anti_downgrade_state_isolated_by_verified_server_domain() {
         let envelope: SignedEnvelope = serde_json::from_str(GOLDEN_ENVELOPE).unwrap();
         let payload = parse_manifest_payload(&envelope.payload).unwrap();
-        let contract_hash = canonical_contract_hash(&envelope.payload).unwrap();
         let domain_a = format!("server:v1:{}", "a".repeat(64));
         let domain_b = format!("server:v1:{}", "b".repeat(64));
         assert!(valid_manifest_trust_domain(&domain_a));
@@ -6668,7 +6907,7 @@ mod tests {
             &domain_a,
             &payload,
             &envelope.payload_sha256,
-            &contract_hash,
+            &envelope.payload,
         )
         .unwrap();
 
@@ -6676,13 +6915,12 @@ mod tests {
         lower.catalog_version -= 1;
         lower.policy_version -= 1;
         let lower_value = serde_json::to_value(&lower).unwrap();
-        let lower_contract_hash = canonical_contract_hash(&lower_value).unwrap();
         assert!(persist_versions_in_connection(
             &mut db,
             &domain_a,
             &lower,
             &envelope.payload_sha256,
-            &lower_contract_hash,
+            &lower_value,
         )
         .is_err());
         persist_versions_in_connection(
@@ -6690,7 +6928,7 @@ mod tests {
             &domain_b,
             &lower,
             &envelope.payload_sha256,
-            &lower_contract_hash,
+            &lower_value,
         )
         .unwrap();
 
@@ -6704,9 +6942,53 @@ mod tests {
             &domain_b,
             &payload,
             &envelope.payload_sha256,
-            &contract_hash,
+            &envelope.payload,
         )
         .is_err());
+    }
+
+    #[test]
+    fn vision_schema_upgrade_preserves_existing_text_contract_and_rejects_equivocation() {
+        let text: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/local-model-tiers-v2.json"
+        ))
+        .unwrap();
+        let mut vision = text.clone();
+        vision["schema_version"] = json!(3);
+        vision["models"][0]["vision"] = json!({
+            "projector": {
+                "url": "https://example.test/model/image.gguf",
+                "sha256": "a".repeat(64),
+                "size_bytes": 1024,
+            },
+            "min_available_ram_bytes": 2048,
+            "max_image_tokens": 512,
+            "evaluation_report_hash": "b".repeat(64),
+        });
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let domain = format!("server:v1:{}", "c".repeat(64));
+        let mut accept = |wire: &Value| {
+            persist_versions_in_connection(
+                &mut db,
+                &domain,
+                &parse_manifest_payload(wire).unwrap(),
+                &"d".repeat(64),
+                wire,
+            )
+        };
+
+        accept(&text).unwrap();
+        let mut modified_text = vision.clone();
+        modified_text["models"][0]["display_name"] = json!("Unexpected change");
+        assert!(accept(&modified_text).is_err());
+        accept(&vision).unwrap();
+        accept(&text).unwrap();
+
+        let mut modified_vision = vision.clone();
+        modified_vision["models"][0]["vision"]["projector"]["sha256"] = json!("e".repeat(64));
+        assert!(accept(&modified_vision).is_err());
+        vision["generated_at"] = json!("2026-08-30T14:10:00+02:00");
+        accept(&vision).unwrap();
     }
 
     #[test]

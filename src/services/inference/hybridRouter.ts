@@ -145,7 +145,7 @@ export function decideHybridRoute(input: {
   // every local candidate. Neither of them grants external permission by itself.
   const skipLocal = input.preferExternal === true || input.settings.preference === 'force_external'
 
-  if (input.manifest.schemaVersion === 2 && !skipLocal) {
+  if (input.manifest.schemaVersion !== 1 && !skipLocal) {
     const order = input.settings.localModelId
       ? [input.settings.localModelId]
       : [input.manifest.routing.defaultModelId, ...input.manifest.routing.fallbackModelIds]

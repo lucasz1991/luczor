@@ -57,6 +57,30 @@ describe('adaptive worker choice', () => {
     expect(() => resolveAssistanceTarget({ ...task, device_id: 'unknown' }, true, true)).toThrow()
     expect(() => resolveAssistanceTarget({ ...task, tools: ['fs_write'] }, true, true)).toThrow()
   })
+  it('only admits a tool-free automatic local review and returns typed preflight evidence for a blocked target', () => {
+    expect(resolveAssistanceTarget({ ...task, target: 'local' }, false, false, true)).toMatchObject({
+      target: 'local',
+      role: 'review',
+      automaticReview: true,
+    })
+    expect(resolveAssistanceTarget(task, false, false, true)).toMatchObject({
+      target: 'local',
+      role: 'review',
+      automaticReview: true,
+    })
+    for (const candidate of [
+      { ...task, device_id: 'laptop' },
+      { ...task, target: 'device' as const },
+      { ...task, tools: ['fs_read'] },
+    ]) {
+      try {
+        resolveAssistanceTarget(candidate, false, false, true)
+        throw Error('unexpected admission')
+      } catch (error) {
+        expect(error).toMatchObject({ code: 'agent_target_unavailable', reason: 'context_local_only' })
+      }
+    }
+  })
   it('uses the server for a ready own device when direct LAN is unavailable', () => {
     state.cluster.connected = true
     state.cluster.coordinator = {

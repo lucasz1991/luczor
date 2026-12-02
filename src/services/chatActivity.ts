@@ -2,9 +2,11 @@ import type { ActivityStep, ActivityStatus } from '@/components/ai/types'
 import type { PendingToolCall } from '@/state/types'
 import { redactProviderSecrets } from '@/services/prompt/promptContextAssembler'
 import { getSafeRecordValue } from '@/services/safeRecord'
+import type { AssistanceReceipt } from './agents/localReview'
 
 /** Numeric transport progress only; no private reasoning, prompts or tool payloads. */
 export type AgentProgress = {
+  assistance?: AssistanceReceipt
   agentRole?: 'planner' | 'worker' | 'reviewer'
   phase: 'routing' | 'thinking' | 'receiving' | 'tools' | 'regenerating'
   round?: number
@@ -33,6 +35,70 @@ export function createChatActivity(now = Date.now()): ChatActivity {
 }
 export function updateChatActivity(activity: ChatActivity, event: AgentProgress, now = Date.now()): void {
   if (activity.finishedAt !== undefined) return
+  if (event.assistance) {
+    const receipt = event.assistance
+    const id = 'assist-' + receipt.jobId
+    const role = { review: 'Gegenprüfung', research: 'Recherche', planning: 'Planung', coding: 'Codeprüfung' }[
+      receipt.role
+    ]
+    const target = {
+      local: 'Dieses Gerät',
+      external: 'Externer Spezialist',
+      device: 'Eigenes Zweitgerät',
+      auto: 'Automatische Zielwahl',
+    }[receipt.target]
+    const reasons: Record<string, string> = {
+      context_local_only: 'Kontext bleibt auf diesem Gerät',
+      busy: 'Gerät belegt',
+      model_not_ready: 'Modell nicht bereit',
+      no_device: 'Kein freies Gerät',
+      tools_unavailable: 'Werkzeuge am Ziel fehlen',
+      external_denied: 'Externe Assistenz gesperrt',
+      unreachable: 'Gerät nicht erreichbar',
+      agent_lease_unavailable: 'Gerätefreigabe fehlt',
+      client_update_required: 'Geräteversion inkompatibel',
+      review_already_started: 'Gegenprüfung bereits gestartet',
+      review_budget: 'Prüfbudget erschöpft',
+    }
+    const status = {
+      started: 'running',
+      completed: 'done',
+      failed: 'failed',
+      cancelled: 'canceled',
+      blocked: 'failed',
+    } as const
+    const outcome = {
+      started: 'Teilauftrag angenommen',
+      completed: 'Ergebnis eingetroffen',
+      failed: 'Teilauftrag fehlgeschlagen',
+      cancelled: 'Teilauftrag abgebrochen',
+      blocked: 'Vor dem Start blockiert',
+    }[receipt.status]
+    const detail = [
+      outcome,
+      receipt.reason && getSafeRecordValue(reasons, receipt.reason),
+      receipt.durationMs !== undefined &&
+        `${(receipt.durationMs / 1000).toLocaleString('de-DE', { maximumFractionDigits: 1 })} s`,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const step: ActivityStep = {
+      id,
+      label:
+        role +
+        ' · ' +
+        target +
+        (receipt.target === 'device' && receipt.deviceId ? ' (' + receipt.deviceId.slice(0, 40) + ')' : ''),
+      detail,
+      status: status[receipt.status],
+      createdAt: now,
+    }
+    const existing = activity.steps.find(item => item.id === id)
+    if (existing) {
+      if (existing.status === 'running') Object.assign(existing, step, { createdAt: existing.createdAt })
+    } else activity.steps.push(step)
+    return
+  }
   // Each phase keeps its own row; token updates only refresh that phase.
   const phaseId = event.phase === 'routing' ? 'routing' : `round-${event.round ?? 1}-${event.phase}`
   const attemptId = event.attempt ? `${phaseId}-retry-${event.attempt}` : phaseId
@@ -67,7 +133,7 @@ export function updateChatActivity(activity: ChatActivity, event: AgentProgress,
     current.detail = detail
   } else {
     activity.steps.forEach(step => {
-      if (step.status === 'running') step.status = 'done'
+      if (step.status === 'running' && !step.id.startsWith('assist-')) step.status = 'done'
     })
     activity.steps.push({ id, label, detail, status: 'running', createdAt: now, agentRole: event.agentRole })
   }
@@ -81,7 +147,11 @@ export function finishChatActivity(
   activity.finishedAt = now
   activity.status = status
   activity.steps.forEach(step => {
-    if (step.status === 'running') step.status = status
+    if (step.status !== 'running') return
+    if (step.id.startsWith('assist-') && status === 'done') {
+      step.status = 'pending'
+      step.detail = 'Abschluss des Teilauftrags offen'
+    } else step.status = status
   })
 }
 const TOOL_STATUS: Record<PendingToolCall['status'], ActivityStatus> = {

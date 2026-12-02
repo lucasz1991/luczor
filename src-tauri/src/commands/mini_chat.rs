@@ -1,12 +1,11 @@
 use super::{ensure_main_webview, ensure_webview_label};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl};
+use tauri::{Emitter, Manager, PhysicalPosition, State, WebviewUrl};
 
 pub const MINI_LABEL: &str = "luczor-mini";
-/// Collapsed nudge window: the 33x148 icon column plus its glass-shadow padding (6/18/18).
-const COLLAPSED_WIDTH: f64 = 160.0;
-const COLLAPSED_HEIGHT: f64 = 200.0;
+const MINI_WIDTH: f64 = 420.0;
+const MINI_HEIGHT: f64 = 620.0;
 const ACTION_EVENT: &str = "luczor://mini-action";
 const STATE_EVENT: &str = "luczor://mini-state";
 
@@ -97,12 +96,6 @@ pub enum MiniAction {
         session_id: String,
         panel: MiniWorkspacePanel,
     },
-    /// The nudge's Systemstatus pane is (not) visible; the main window samples metrics accordingly.
-    SystemWatch {
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        active: bool,
-    },
     WorkflowOpen {
         #[serde(rename = "sessionId")]
         session_id: String,
@@ -188,9 +181,6 @@ pub enum MiniWorkspacePanel {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MiniWindowAction {
-    Expand,
-    Collapse,
-    Peek,
     Hide,
     Pin,
     Unpin,
@@ -224,8 +214,7 @@ fn validate_action(action: &MiniAction) -> Result<(), String> {
         | MiniAction::WorkflowOpen { session_id, .. }
         | MiniAction::WorkflowImprove { session_id, .. }
         | MiniAction::WorkflowAction { session_id, .. }
-        | MiniAction::WorkspaceOpen { session_id, .. }
-        | MiniAction::SystemWatch { session_id, .. } => validate_identifier(session_id)?,
+        | MiniAction::WorkspaceOpen { session_id, .. } => validate_identifier(session_id)?,
         _ => {}
     }
     if let MiniAction::SelectProject { project_id, .. }
@@ -299,40 +288,7 @@ fn fit_position(position: (f64, f64), size: (f64, f64), area: (f64, f64, f64, f6
     )
 }
 
-/// Which screen edge the nudge is flush against.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Edge {
-    Left,
-    Right,
-}
-impl Edge {
-    fn as_str(self) -> &'static str {
-        match self {
-            Edge::Left => "left",
-            Edge::Right => "right",
-        }
-    }
-}
-
-/// Nearer edge for a window whose horizontal center sits at `center_x` within a monitor
-/// work area starting at `area_left` and `area_width` wide.
-fn edge_side(center_x: f64, area_left: f64, area_width: f64) -> Edge {
-    if center_x < area_left + area_width / 2.0 {
-        Edge::Left
-    } else {
-        Edge::Right
-    }
-}
-
-/// The x position that puts a window of `width` flush against `edge`, no margin.
-fn edge_flush_x(edge: Edge, width: f64, area_left: f64, area_width: f64) -> f64 {
-    match edge {
-        Edge::Left => area_left,
-        Edge::Right => area_left + area_width - width,
-    }
-}
-
-/// (left, top, width, height) of the window's current monitor work area, in physical pixels.
+/// (left, top, width, height) of the current monitor work area, in physical pixels.
 fn work_area(window: &tauri::Window) -> Result<(f64, f64, f64, f64), String> {
     let monitor = window
         .current_monitor()
@@ -348,68 +304,25 @@ fn work_area(window: &tauri::Window) -> Result<(f64, f64, f64, f64), String> {
     ))
 }
 
-/// Flush the window against `edge` (x) and offset it by `dy` (y, clamped to the monitor), keeping
-/// its current size. Used for the arrow-key nudge and for settling after a native drag.
-fn snap_to_edge(window: &tauri::Window, edge: Edge, dy: i32) -> Result<(), String> {
-    let (area_left, area_top, area_width, area_height) = work_area(window)?;
-    let pos = window.outer_position().map_err(|e| e.to_string())?;
+fn place_window(window: &tauri::Window, reset: bool, dx: f64, dy: f64) -> Result<(), String> {
+    let area = work_area(window)?;
     let size = window.outer_size().map_err(|e| e.to_string())?;
-    let x = edge_flush_x(edge, f64::from(size.width), area_left, area_width);
-    let y = f64::from(pos.y + dy);
-    let (x, y) = fit_position(
-        (x, y),
-        (f64::from(size.width), f64::from(size.height)),
-        (area_left, area_top, area_width, area_height),
-    );
-    window
-        .set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))
-        .map_err(|e| e.to_string())
-}
-
-fn resize(window: &tauri::Window, width: f64, height: f64, reset: bool) -> Result<(), String> {
-    let (area_left, area_top, area_width, area_height) = work_area(window)?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
-    let size = window.outer_size().map_err(|e| e.to_string())?;
-    let pos = window.outer_position().map_err(|e| e.to_string())?;
-    let width = (width * scale).min(area_width);
-    // Collapsed height is the floor: a taller window may only use the room above the fixed bottom
-    // edge, so the icon column at that edge never moves when a pane unfolds near the top.
-    let min_height = (COLLAPSED_HEIGHT * scale).min(area_height);
-    let bottom = f64::from(pos.y) + f64::from(size.height);
-    let room_above = if reset {
-        area_height
+    let width = f64::from(size.width);
+    let height = f64::from(size.height);
+    let current = window.outer_position().map_err(|e| e.to_string())?;
+    let point = if reset {
+        (
+            area.0 + area.2 - width - 24.0 * scale,
+            area.1 + area.3 - height - 24.0 * scale,
+        )
     } else {
-        (bottom - area_top).max(min_height)
-    };
-    let height = (height * scale).min(area_height).min(room_above);
-    // Reset always lands on the right edge (the nudge's default side); otherwise stay on
-    // whichever edge the window is already nearest to — every resize keeps it flush, no margin.
-    let edge = if reset {
-        Edge::Right
-    } else {
-        edge_side(
-            f64::from(pos.x) + f64::from(size.width) / 2.0,
-            area_left,
-            area_width,
+        (
+            f64::from(current.x) + dx * scale,
+            f64::from(current.y) + dy * scale,
         )
     };
-    let x = edge_flush_x(edge, width, area_left, area_width);
-    let y = if reset {
-        area_top + area_height - height - 20.0 * scale
-    } else {
-        f64::from(pos.y) + f64::from(size.height) - height
-    };
-    let (x, y) = fit_position(
-        (x, y),
-        (width, height),
-        (area_left, area_top, area_width, area_height),
-    );
-    window
-        .set_size(PhysicalSize::new(
-            width.round() as u32,
-            height.round() as u32,
-        ))
-        .map_err(|e| e.to_string())?;
+    let (x, y) = fit_position(point, (width, height), area);
     window
         .set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32))
         .map_err(|e| e.to_string())
@@ -417,15 +330,8 @@ fn resize(window: &tauri::Window, width: f64, height: f64, reset: bool) -> Resul
 
 pub async fn show(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MINI_LABEL) {
-        // Recover a widget left on a disconnected monitor.
-        let size = window.inner_size().map_err(|e| e.to_string())?;
-        let scale = window.scale_factor().map_err(|e| e.to_string())?;
-        resize(
-            &window.as_ref().window(),
-            f64::from(size.width) / scale,
-            f64::from(size.height) / scale,
-            false,
-        )?;
+        // Recover a window left on a disconnected monitor without edge snapping.
+        place_window(&window.as_ref().window(), false, 0.0, 0.0)?;
         window.show().map_err(|e| e.to_string())?;
         return window.set_focus().map_err(|e| e.to_string());
     }
@@ -435,23 +341,19 @@ pub async fn show(app: tauri::AppHandle) -> Result<(), String> {
         WebviewUrl::App("index.html#mini-chat".into()),
     )
     .title("Luczor Mini")
-    .inner_size(COLLAPSED_WIDTH, COLLAPSED_HEIGHT)
+    .inner_size(MINI_WIDTH, MINI_HEIGHT)
+    .min_inner_size(340.0, 380.0)
     .decorations(false)
     .transparent(true)
     .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .resizable(false)
+    .resizable(true)
     .visible(false)
     .disable_drag_drop_handler()
     .build()
     .map_err(|e| e.to_string())?;
-    resize(
-        &window.as_ref().window(),
-        COLLAPSED_WIDTH,
-        COLLAPSED_HEIGHT,
-        true,
-    )?;
+    place_window(&window.as_ref().window(), true, 0.0, 0.0)?;
     window.show().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -493,12 +395,16 @@ pub fn mini_chat_publish(
         return Err("Invalid mini chat snapshot.".into());
     }
     *state.0.lock().map_err(|_| "Mini chat state unavailable")? = Some(snapshot.clone());
-    app.emit_to(
-        tauri::EventTarget::webview_window(MINI_LABEL),
-        STATE_EVENT,
-        snapshot,
-    )
-    .map_err(|e| e.to_string())
+    if app.get_webview_window(MINI_LABEL).is_some() {
+        app.emit_to(
+            tauri::EventTarget::webview_window(MINI_LABEL),
+            STATE_EVENT,
+            snapshot,
+        )
+        .map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -520,43 +426,6 @@ pub fn mini_chat_drag(window: crate::commands::CallerWebview) -> Result<(), Stri
     window.start_dragging().map_err(|e| e.to_string())
 }
 
-/// One step of a frontend-driven drag: the webview sends the pointer's vertical delta (CSS px)
-/// and its absolute screen x (CSS px); the window slides by that delta along whichever edge the
-/// pointer is nearest to, staying flush and clamped to the monitor. Returns the edge it sits on.
-/// Unlike `start_dragging`, this never hands the mouse to the OS move loop, so nothing in the
-/// webview's pointer sequence gets cancelled mid-drag.
-#[tauri::command]
-pub fn mini_chat_drag_by(
-    window: crate::commands::CallerWebview,
-    dy: f64,
-    pointer_x: f64,
-) -> Result<String, String> {
-    ensure_webview_label(window.label(), MINI_LABEL)?;
-    let scale = window.scale_factor().map_err(|e| e.to_string())?;
-    let (area_left, _, area_width, _) = work_area(&window)?;
-    let edge = edge_side(pointer_x * scale, area_left, area_width);
-    snap_to_edge(&window, edge, (dy * scale).round() as i32)?;
-    Ok(edge.as_str().to_string())
-}
-
-/// Called by the frontend once a native drag settles (its own move events go quiet). Flushes the
-/// window against whichever screen edge it ended up nearest to and reports that edge, so the
-/// capsule can mirror its rounded corners and fly-out direction onto the correct side.
-#[tauri::command]
-pub fn mini_chat_snap(window: crate::commands::CallerWebview) -> Result<String, String> {
-    ensure_webview_label(window.label(), MINI_LABEL)?;
-    let (area_left, _, area_width, _) = work_area(&window)?;
-    let pos = window.outer_position().map_err(|e| e.to_string())?;
-    let size = window.outer_size().map_err(|e| e.to_string())?;
-    let edge = edge_side(
-        f64::from(pos.x) + f64::from(size.width) / 2.0,
-        area_left,
-        area_width,
-    );
-    snap_to_edge(&window, edge, 0)?;
-    Ok(edge.as_str().to_string())
-}
-
 #[tauri::command]
 pub fn mini_chat_window(
     window: crate::commands::CallerWebview,
@@ -565,52 +434,14 @@ pub fn mini_chat_window(
 ) -> Result<(), String> {
     ensure_webview_label(window.label(), MINI_LABEL)?;
     match action {
-        // The nudge is edge-locked: Left/Right jump it to that screen edge outright, Up/Down
-        // nudge it along the edge it is already on (re-flushing x in case it drifted).
-        MiniWindowAction::Left | MiniWindowAction::Right => {
-            let edge = if matches!(action, MiniWindowAction::Left) {
-                Edge::Left
-            } else {
-                Edge::Right
-            };
-            snap_to_edge(&window, edge, 0)
-        }
-        MiniWindowAction::Up | MiniWindowAction::Down => {
-            let scale = window.scale_factor().map_err(|e| e.to_string())?;
-            let step = (24.0 * scale) as i32;
-            let pos = window.outer_position().map_err(|e| e.to_string())?;
-            let size = window.outer_size().map_err(|e| e.to_string())?;
-            let (area_left, _, area_width, _) = work_area(&window)?;
-            let edge = edge_side(
-                f64::from(pos.x) + f64::from(size.width) / 2.0,
-                area_left,
-                area_width,
-            );
-            let dy = if matches!(action, MiniWindowAction::Up) {
-                -step
-            } else {
-                step
-            };
-            snap_to_edge(&window, edge, dy)
-        }
-        // Wider than before: the grip icons stay visible to the right of the expanded chat page.
-        MiniWindowAction::Expand => resize(&window, 480.0, 640.0, false),
-        MiniWindowAction::Collapse => resize(&window, COLLAPSED_WIDTH, COLLAPSED_HEIGHT, false),
-        // Tall enough for the Systemstatus column (rings, flows, model, tools) without scrolling.
-        MiniWindowAction::Peek => resize(&window, 380.0, 540.0, false),
+        MiniWindowAction::Left => place_window(&window, false, -24.0, 0.0),
+        MiniWindowAction::Right => place_window(&window, false, 24.0, 0.0),
+        MiniWindowAction::Up => place_window(&window, false, 0.0, -24.0),
+        MiniWindowAction::Down => place_window(&window, false, 0.0, 24.0),
         MiniWindowAction::Hide => window.hide().map_err(|e| e.to_string()),
         MiniWindowAction::Pin => window.set_always_on_top(true).map_err(|e| e.to_string()),
         MiniWindowAction::Unpin => window.set_always_on_top(false).map_err(|e| e.to_string()),
-        MiniWindowAction::ResetPosition => {
-            let size = window.inner_size().map_err(|e| e.to_string())?;
-            let scale = window.scale_factor().map_err(|e| e.to_string())?;
-            resize(
-                &window,
-                f64::from(size.width) / scale,
-                f64::from(size.height) / scale,
-                true,
-            )
-        }
+        MiniWindowAction::ResetPosition => place_window(&window, true, 0.0, 0.0),
         MiniWindowAction::Main => {
             let main = app
                 .get_window("main")
@@ -655,7 +486,6 @@ mod tests {
             serde_json::json!({"type": "workspace_open", "sessionId": "session", "panel": "desktop"}),
             serde_json::json!({"type": "workspace_open", "sessionId": "session", "panel": "planning"}),
             serde_json::json!({"type": "workspace_open", "sessionId": "session", "panel": "workflows"}),
-            serde_json::json!({"type": "system_watch", "sessionId": "session", "active": true}),
             serde_json::json!({"type": "workflow_open", "sessionId": "session", "messageId": "message", "workflowId": 7}),
             serde_json::json!({"type": "workflow_improve", "sessionId": "session", "messageId": "message", "workflowId": 7}),
             serde_json::json!({"type": "workflow_action", "sessionId": "session", "messageId": "message", "workflowId": 7, "action": "test"}),
@@ -672,7 +502,6 @@ mod tests {
         for payload in [
             serde_json::json!({"type": "view", "sessionId": "session", "view": "unrestricted"}),
             serde_json::json!({"type": "workspace_open", "sessionId": "session", "panel": "shell"}),
-            serde_json::json!({"type": "system_watch", "sessionId": "session", "active": "yes"}),
             serde_json::json!({"type": "view", "sessionId": "session", "view": "chat", "command": "whoami"}),
             serde_json::json!({"type": "select_project", "sessionId": "session", "projectId": "project", "path": "C:/"}),
             serde_json::json!({"type": "workspace_open", "sessionId": "session", "panel": "desktop", "approved": true}),

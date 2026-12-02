@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { classifyLocalMedia, createLocalMediaFiles } from '@/components/media/mediaFiles'
+import {
+  appendPlaygroundTab,
+  cameraForChat,
+  closePlaygroundTab,
+  getChatPlaygroundState,
+} from '@/services/chatPlayground'
 
 const file = (name: string, type: string) => new File(['test'], name, { type })
 
@@ -38,6 +44,21 @@ describe('local media workspace files', () => {
     expect(workspace.selected.value).toBe('live')
   })
 
+  it('keeps only selected PNG or JPEG files eligible for a chat submission and clears closed files', () => {
+    const workspace = createLocalMediaFiles({ createObjectURL: () => 'blob:fixture', revokeObjectURL: vi.fn() })
+    const jpeg = file('Foto.JPG', 'application/octet-stream')
+    const { added } = workspace.open([jpeg, file('Foto.png', 'image/png'), file('Vorschau.svg', 'image/svg+xml')])
+    const [photo, png, svg] = added
+    expect(workspace.imageForChat(photo!.id)).toBe(jpeg)
+    expect(workspace.imageForChat(png!.id)?.type).toBe('image/png')
+    expect(workspace.imageForChat(svg!.id)).toBeUndefined()
+    expect(workspace.chatImage.value).toBeNull()
+    workspace.chatImage.value = workspace.imageForChat(photo!.id)!
+    workspace.close(photo!.id)
+    expect(workspace.chatImage.value).toBeNull()
+    expect(workspace.imageForChat(photo!.id)).toBeUndefined()
+  })
+
   it('preserves the successful portion of a multi-file selection on URL creation failure', () => {
     const workspace = createLocalMediaFiles({
       createObjectURL: vi
@@ -51,5 +72,34 @@ describe('local media workspace files', () => {
     const result = workspace.open([file('gut.png', 'image/png'), file('defekt.png', 'image/png')])
     expect(result.rejected).toEqual(['defekt.png'])
     expect(workspace.current.value?.name).toBe('gut.png')
+  })
+
+  it('only adds a camera frame to its own live media workspace', async () => {
+    const workspace = getChatPlaygroundState('test-camera-project', 'own')
+    appendPlaygroundTab(workspace, { id: 'media', kind: 'media', title: 'Medien' })
+    const still = { file: file('Standbild.png', 'image/png'), width: 4, height: 3 }
+    const capture = vi.fn(async () => still)
+    workspace.mediaFiles!.camera.value = {
+      status: () => ({ state: 'live', permission: 'granted', availableInputs: 1, device: 'Andock Kamera' }),
+      capture,
+    }
+
+    const other = cameraForChat('test-camera-project', 'other', () => true)
+    expect(other.status().state).toBe('closed')
+    expect(await other.capture(() => {})).toBeUndefined()
+    expect(capture).not.toHaveBeenCalled()
+
+    let visible = true
+    const own = cameraForChat('test-camera-project', 'own', () => visible)
+    expect(own.status().device).toBe('Andock Kamera')
+    expect(await own.capture(() => {})).toBe(still)
+    expect(workspace.mediaFiles!.files.value).toHaveLength(1)
+    capture.mockImplementationOnce(async () => {
+      visible = false
+      return still
+    })
+    expect(await own.capture(() => {})).toBeUndefined()
+    expect(workspace.mediaFiles!.files.value).toHaveLength(1)
+    closePlaygroundTab(workspace, 'media')
   })
 })

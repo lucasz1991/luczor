@@ -1,0 +1,27 @@
+{
+  "platform": "windows-x86_64",
+  "model_id": "orcarouter-qwen3.8-27b-uncensored-q4-k-m",
+  "model_sha256": "6c8c7658fe13eef22666aa89862f7fb70aa72109838cf19989e59b15875e5e08",
+  "projector_sha256": "bf709317815597d2ee48b8fb10796c9a22006da2f329d76e37761433a66fa697",
+  "projector_size_bytes": 927607584,
+  "runtime_sha256": "cb29f66008d4d73cce17cab2c2569ab318eb244b0b2ca2a15024b44d90dfcd3f",
+  "runtime_build": "b10809-5266f24da",
+  "chat_template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+  "runtime_options": {
+    "gpu": "RTX 3090",
+    "gpu_layers": 52,
+    "context_tokens": 4096,
+    "parallel": 1,
+    "projector_device": "cpu",
+    "max_image_tokens": 512
+  },
+  "runtime_reported_vision": true,
+  "same_process": true,
+  "startup_ms": 37843,
+  "requests": [
+    { "kind": "text_before", "answer": "42", "input_tokens": 29, "elapsed_ms": 3157 },
+    { "kind": "image_a", "left_shape": "triangle", "yellow_squares": 2, "input_tokens": 184, "elapsed_ms": 16297 },
+    { "kind": "image_b", "left_shape": "circle", "yellow_squares": 3, "input_tokens": 184, "elapsed_ms": 13687 },
+    { "kind": "text_after", "answer": "45", "input_tokens": 29, "elapsed_ms": 2343 }
+  ]
+}
