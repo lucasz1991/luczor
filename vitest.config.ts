@@ -14,6 +14,8 @@ export default mergeConfig(
   defineConfig({
     test: {
       globals: true,
+      // The SSR test runner needs a drive-qualified file path for public images on Windows.
+      alias: { '/brand/luczor-mark.svg': fileURLToPath(new URL('./public/brand/luczor-mark.svg', import.meta.url)) },
       include: ['tests/unit/**/*.test.ts', 'src/**/*.spec.ts'],
       root: fileURLToPath(new URL('./', import.meta.url)),
       setupFiles: ['./tests/setup/testglobals.ts'],

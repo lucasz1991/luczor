@@ -301,7 +301,8 @@ describe('runAgent auto execution', () => {
             task: 'Analyze the supplied evidence.',
             tools: ['context_read', submit.name],
           },
-          new AbortController().signal
+          new AbortController().signal,
+          crypto.randomUUID()
         )
         return { content: 'Analyse übernommen.', toolCalls: [], rawToolCalls: [] }
       })

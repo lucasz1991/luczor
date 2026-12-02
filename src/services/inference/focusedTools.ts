@@ -345,7 +345,10 @@ export function focusedTools(
       const recoveryPriority = [...new Set(recoveryToolNames)]
         .filter(
           name =>
-            (name.startsWith('browser_') || ['camera_status', 'camera_capture', 'os_control_status'].includes(name)) &&
+            (name.startsWith('browser_') ||
+              ['camera_status', 'camera_capture', 'os_control_status', 'agent_assist', 'agent_assist_status'].includes(
+                name
+              )) &&
             pool.some(tool => tool.function.name === name)
         )
         .slice(0, 2)

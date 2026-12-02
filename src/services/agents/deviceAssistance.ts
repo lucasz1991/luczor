@@ -6,6 +6,7 @@ import { DEVICE_READ_TOOLS, deviceAgentJobs, runLanAgent } from '@/services/coor
 import { projectExternalIdForServer } from '@/services/cloudProjectAccess'
 import type { AssistanceTask } from './adaptiveAssistance'
 import type { WireMessage } from '@/services/inference/types'
+import { ToolPreflightError } from '@/services/tools/preflight'
 
 export function deviceWorkers() {
   const lease = lanState.lease
@@ -87,13 +88,23 @@ export function deviceWorkers() {
 export function resolveAssistanceTarget(
   task: AssistanceTask,
   ownDevicesAllowed: boolean,
-  externalAllowed: boolean
+  externalAllowed: boolean,
+  localReviewAllowed = false
 ): AssistanceTask {
+  if (task.target === 'local' && localReviewAllowed && task.tools.length === 0 && !task.device_id)
+    return { ...task, role: 'review', automaticReview: true }
+  if (task.target === 'external' && !externalAllowed)
+    throw new ToolPreflightError(
+      'agent_target_unavailable',
+      'Der Chat erlaubt keine externe Assistenz.',
+      'external_denied'
+    )
   if (task.target !== 'auto' && task.target !== 'device') return task
-  const worker =
-    ownDevicesAllowed && task.tools.every(tool => DEVICE_READ_TOOLS.includes(tool))
-      ? deviceWorkers().find(worker => worker.ready && (!task.device_id || worker.id === task.device_id))
-      : undefined
+  const candidates = ownDevicesAllowed
+    ? deviceWorkers().filter(worker => !task.device_id || worker.id === task.device_id)
+    : []
+  const deviceToolsAllowed = task.tools.every(tool => DEVICE_READ_TOOLS.includes(tool))
+  const worker = deviceToolsAllowed ? candidates.find(worker => worker.ready) : undefined
   if (worker) return { ...task, target: 'device', device_id: worker.id }
   if (
     task.target === 'auto' &&
@@ -102,8 +113,17 @@ export function resolveAssistanceTarget(
     task.tools.every(tool => ['context_search', 'context_read'].includes(tool))
   )
     return { ...task, target: 'external' }
-  throw new Error(
-    'Kein freier, freigegebener Arbeitsagent für diesen Teilauftrag. Mit agent_assist_status den Grund prüfen und sonst direkt lokal weiterarbeiten.'
+  if (task.target === 'auto' && !task.device_id && localReviewAllowed && task.tools.length === 0)
+    return { ...task, target: 'local', role: 'review', automaticReview: true }
+  const reason = !ownDevicesAllowed
+    ? 'context_local_only'
+    : !deviceToolsAllowed
+      ? 'tools_unavailable'
+      : (candidates[0]?.reason ?? 'no_device')
+  throw new ToolPreflightError(
+    'agent_target_unavailable',
+    'Kein freier, freigegebener Arbeitsagent für diesen Teilauftrag. Der Status zeigt den Sperrgrund.',
+    reason
   )
 }
 
@@ -111,7 +131,8 @@ export async function executeDeviceAssistance(
   task: AssistanceTask,
   projectId: string,
   messages: readonly WireMessage[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  operationId: string = crypto.randomUUID()
 ) {
   const account = await getVerifiedAccountSnapshot()
   signal.throwIfAborted()
@@ -134,7 +155,6 @@ export async function executeDeviceAssistance(
   }
   const worker = deviceWorkers().find(worker => worker.id === task.device_id && worker.ready)
   if (!worker) throw new Error('Arbeitsgerät inzwischen belegt oder nicht bereit; kein Auftrag gestartet.')
-  const operationId = crypto.randomUUID()
   deviceAgentJobs.set(operationId, task.device_id)
   try {
     const externalProjectId = task.tools.length ? projectExternalIdForServer(projectId, account.principalId) : undefined
@@ -149,7 +169,8 @@ export async function executeDeviceAssistance(
           tools: task.tools,
           projectId: externalProjectId,
         },
-        signal
+        signal,
+        operationId
       )
     const api = coordinationApi(account.config, signal)
     const cluster = (await api.state()).data
@@ -208,9 +229,10 @@ export async function executeDeviceAssistance(
   }
 }
 
-export function assistanceWorkerSummary(externalAllowed: boolean) {
+export function assistanceWorkerSummary(externalAllowed: boolean, devicesAllowed = true) {
   return {
-    devices: deviceWorkers(),
+    devices: devicesAllowed ? deviceWorkers() : [],
+    devicesAllowed,
     external: externalAllowed
       ? 'allowed; provider role readiness checked on dispatch'
       : 'context or settings prohibit external delegation',

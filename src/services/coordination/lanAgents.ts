@@ -346,14 +346,14 @@ export async function runLanAgent(
   account: VerifiedAccountSnapshot,
   target: string,
   task: Omit<LanAgentTask, 'protocol' | 'operation' | 'jobId' | 'lease' | 'issuedAtMs' | 'expiresAtMs'>,
-  signal: AbortSignal
+  signal: AbortSignal,
+  jobId: string = crypto.randomUUID()
 ): Promise<Record<string, unknown>> {
   const lease = lanState.lease
   if (!lease || lease.source_device_id !== account.config.clientId || !lanState.reachablePeers.includes(target))
     throw new Error('lan_agent_not_ready')
   await verifyLanLease(account, lease, account.config.clientId, target)
   signal.throwIfAborted()
-  const jobId = crypto.randomUUID()
   const packet: LanAgentTask = {
     ...task,
     protocol: 'luczor.agent.v1',

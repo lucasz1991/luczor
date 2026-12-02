@@ -8,7 +8,8 @@ const prerequisites = {
 export class ToolPreflightError extends Error {
   constructor(
     readonly code: keyof typeof prerequisites,
-    message: string
+    message: string,
+    readonly reason?: string
   ) {
     super(message)
   }
@@ -20,6 +21,7 @@ export class ToolPreflightError extends Error {
       error: this.message,
       output: {
         code: this.code,
+        ...(this.reason ? { reason: this.reason } : {}),
         phase: 'preflight',
         effect: 'not_started',
         executed: false,
