@@ -190,12 +190,13 @@ describe('App memory wiring', () => {
     { interrupted: undefined, handoff: undefined, remembered: true },
     { interrupted: { code: 'user_stopped' }, handoff: undefined, remembered: false },
     { interrupted: undefined, handoff: { state: 'offered' }, remembered: false },
+    { selectedImage: true, interrupted: undefined, handoff: undefined, remembered: false },
   ])(
     'refreshes the review list at turn end without the exchange capture: %j',
-    ({ interrupted, handoff, remembered }) => {
+    ({ selectedImage, interrupted, handoff, remembered }) => {
       const rememberExchange = vi.fn(async () => undefined)
       const refreshMemoryCandidates = vi.fn(async () => undefined)
-      runInNewContext(statementAt("if (!interrupted && turnHandoff?.state !== 'offered')"), {
+      runInNewContext(statementAt("if (!captured.selectedImage && !interrupted && turnHandoff?.state !== 'offered')"), {
         interrupted,
         turnHandoff: handoff,
         rememberExchange,
@@ -204,7 +205,10 @@ describe('App memory wiring', () => {
         conversationId: 'chat',
         resume: undefined,
         goalInput: undefined,
-        captured: { userMessageId: 'u1' },
+        captured: {
+          userMessageId: 'u1',
+          selectedImage: selectedImage ? new File(['pixels'], 'image.png', { type: 'image/png' }) : undefined,
+        },
         assistant: { id: 'a1' },
         checkpointMemoryPrincipal: 'device-local',
         turnExecution: {},

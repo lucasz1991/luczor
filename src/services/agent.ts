@@ -1211,7 +1211,10 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
       ephemeralDataUsed)
   const canReviewLocally = () => localReviewRoute() && remainingRounds > 0 && !hud.killSwitch && !signal.aborted
   const assistanceReceipt = (event: AssistanceReceipt) => {
-    if (event.role === 'review' && (event.status === 'started' || (event.status === 'blocked' && event.target === 'local')))
+    if (
+      event.role === 'review' &&
+      (event.status === 'started' || (event.status === 'blocked' && event.target === 'local'))
+    )
       reviewAttempted = true
     if (!signal.aborted) opts.onProgress?.({ phase: 'tools', assistance: event })
     if (debugOwner)
@@ -1328,7 +1331,8 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
   if (assistance) {
     cleanup.push(assistance.dispose)
     for (const tool of assistance.tools) {
-      const localTargetsOnly = tool.name === 'agent_assist' && !deviceAssistanceAllowed() && !externalAssistanceAllowed()
+      const localTargetsOnly =
+        tool.name === 'agent_assist' && !deviceAssistanceAllowed() && !externalAssistanceAllowed()
       let parameters = tool.parameters
       if (localTargetsOnly) {
         const properties = { ...(parameters.properties as Record<string, unknown>) }
