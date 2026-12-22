@@ -202,6 +202,28 @@
 .ai-main-composer {
   padding: 14px var(--ai-composer-gutter) 20px;
 }
+.ai-prompt__toolbar .dialog-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  min-height: 28px;
+  font-size: 12px;
+}
+.ai-prompt__toolbar .dialog-trigger[aria-expanded='true'] {
+  border-color: var(--ai-green);
+}
+.ai-prompt__toolbar > div:first-child {
+  min-width: 0;
+}
+.ai-prompt__toolbar {
+  container-type: inline-size;
+}
+@container (max-width: 480px) {
+  .ai-prompt__toolbar .dialog-trigger span {
+    display: none;
+  }
+}
 .ai-chat-image {
   display: flex;
   align-items: center;

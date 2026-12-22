@@ -20,6 +20,7 @@ import { chunksToWavBase64 } from './wav'
 import { cleanSttTranscript } from './transcript'
 import { HandsFreeMachine, type StrategyConfig, type VoiceCompletionReason } from './voiceStrategy'
 import { BargeInDetector } from './bargeIn'
+import { ConversationEndpoint, type ConversationInput } from './conversationEndpoint'
 import { findWakeWord } from './voicePhrases'
 import { matchAudioTrigger, type AudioTriggers } from './audioTriggers'
 
@@ -32,6 +33,8 @@ export type VoiceEngineState = 'stopped' | 'listening' | 'armed' | 'dictating' |
 
 export type VoiceEngineOptions = {
   audioTriggers?: AudioTriggers
+  /** Explicit conversation only. Capture stays live while the assistant speaks. */
+  conversation?: ConversationInput
   mode: VoiceEngineMode
   wakeWord?: string
   /** Transcribe a captured utterance (WAV base64) to text. */
@@ -47,7 +50,7 @@ export type VoiceEngineOptions = {
    * handling is driven by the HandsFreeMachine instead of the legacy mode logic.
    */
   handsFree?: StrategyConfig
-  /** Live dictation partial (buffer so far) while a hands-free strategy runs. */
+  /** Replaceable preview of the current dictation or conversation turn. */
   onPartial?: (text: string) => void
   /** SOLL §6 — barge-in: interrupt TTS when the user speaks over it. */
   bargeIn?: boolean
@@ -64,6 +67,11 @@ const MIN_VOICE_FRAMES = 3 // ~0.25s of speech to count as an utterance
 const SILENCE_FRAMES = 9 // ~0.75s of silence ends a segment
 const MAX_SEGMENT_SECONDS = 15
 const INTERIM_SECONDS = 1.25
+// The native decoder is single-flight. For short conversational answers a
+// second, provisional inference would delay the final and the next reply.
+const CONVERSATION_INTERIM_SECONDS = 2.5
+// A natural gap is a better seam than the hard maximum in mid-word.
+const CONVERSATION_SPLIT_SECONDS = 8
 const MAX_QUEUED_SECONDS = 20
 const MAX_QUEUED_SEGMENTS = 2
 // SOLL §5–§7 TTS-Preroll: rolling buffer of mic audio while TTS is audible so a
@@ -77,6 +85,7 @@ type TranscriptionJob = {
   epoch: number
   segmentId: number
   final: boolean
+  early?: boolean
   frames: Float32Array[]
   sampleRate: number
   opts: VoiceEngineOptions
@@ -94,6 +103,7 @@ export class VoiceEngine {
   private starting = false
   // Retained across stop/start: an old native process must settle before another starts.
   private inFlight: Promise<void> | null = null
+  private prepared?: { job: TranscriptionJob; text?: string; failed?: boolean }
   private finalQueue: TranscriptionJob[] = []
   private generation = 0
   private epoch = 0
@@ -113,6 +123,8 @@ export class VoiceEngine {
   private silenceCount = 0
   private awaitingCommand = false // wakeword mode: heard the wake word
   private machine: HandsFreeMachine | null = null
+  private conversation: ConversationEndpoint | null = null
+  private detachTrackListeners: (() => void) | null = null
   private tickTimer: ReturnType<typeof setInterval> | null = null
   private barge: BargeInDetector | null = null
   private preroll: Float32Array[] = []
@@ -150,6 +162,7 @@ export class VoiceEngine {
   }
 
   private resetSegment(): void {
+    this.prepared = undefined
     this.segment = []
     this.segmentSamples = 0
     this.lastInterimSamples = 0
@@ -163,6 +176,15 @@ export class VoiceEngine {
     if (this.muted === muted) return
 
     this.muted = muted
+    if (this.conversation) {
+      // In an active conversation this is an explicit privacy control. A muted
+      // microphone must not even collect pre-roll for a future interruption.
+      this.conversation = new ConversationEndpoint()
+      this.stream?.getTracks().forEach(track => {
+        track.enabled = !muted
+      })
+      if (muted) this.opts?.onPartial?.('')
+    }
     if (muted) {
       if (this.finalizing) {
         void this.stop() // Playback invalidates a pending explicit finalization, too.
@@ -227,7 +249,9 @@ export class VoiceEngine {
       }
       context = new AudioContext()
       source = context.createMediaStreamSource(acquired)
-      processor = context.createScriptProcessor(4096, 1, 1)
+      // Shorter input frames allow confirmed onset before a short "Ja" is over.
+      const bufferSize = opts.conversation ? (context.sampleRate <= 24000 ? 1024 : 2048) : 4096
+      processor = context.createScriptProcessor(bufferSize, 1, 1)
       // Attach resources before resume: stop() must release the microphone even if resume never settles.
       this.stream = acquired
       this.audioCtx = context
@@ -235,6 +259,25 @@ export class VoiceEngine {
       this.source = source
       this.processor = processor
       attached = true
+      if (opts.conversation) {
+        this.conversation = new ConversationEndpoint()
+        const tracks = acquired.getTracks()
+        const onEnded = () => {
+          if (generation === this.generation && this.opts === opts)
+            this.failCapture(
+              new Error('Das Mikrofon wurde getrennt. Bitte verbinde es und starte das Gespräch erneut.')
+            )
+        }
+        this.detachTrackListeners = () => tracks.forEach(track => track.removeEventListener('ended', onEnded))
+        for (const track of tracks) {
+          track.addEventListener('ended', onEnded)
+          if (this.muted) track.enabled = false
+          if (track.readyState === 'ended') {
+            onEnded()
+            return
+          }
+        }
+      }
       if (context.state === 'suspended') await context.resume()
       // stop() already detached/closed the stale resources; do not touch a replacement capture.
       if (generation !== this.generation || this.opts !== opts) return
@@ -244,8 +287,14 @@ export class VoiceEngine {
       }
       source.connect(processor)
       processor.connect(context.destination)
-      this.barge = opts.bargeIn && opts.onInterrupt ? new BargeInDetector(START_RMS, 3) : null
-      if (opts.handsFree) {
+      this.barge = !opts.conversation && opts.bargeIn && opts.onInterrupt ? new BargeInDetector(START_RMS, 3) : null
+      if (opts.conversation) {
+        // A slow STT result can arrive while a quiet input device is not
+        // delivering frames. Only complete a previously segmented utterance.
+        this.tickTimer = setInterval(() => {
+          if (this.valid(generation, opts)) this.completeConversationTurn()
+        }, 50)
+      } else if (opts.handsFree) {
         const allowed = () => this.valid(generation, opts) && !this.muted && !this.suppressMachineCallbacks
         this.machine = new HandsFreeMachine(
           opts.handsFree,
@@ -304,6 +353,8 @@ export class VoiceEngine {
     }
     // Detach callbacks before resetting. Stopping preserves the visible caller-owned draft.
     this.machine = null
+    if (opts?.conversation) this.muted = false
+    this.conversation = null
     this.barge = null
     this.finalQueue = []
     this.resetSegment()
@@ -322,7 +373,7 @@ export class VoiceEngine {
   finalize(): Promise<void> {
     if (this.finalization) return this.finalization.promise
     if (!this.running || !this.opts) return Promise.resolve()
-    if (this.muted) return this.stop()
+    if (this.muted || this.conversation) return this.stop()
     this.finalizing = true
     let resolve: () => void = () => undefined
     const promise = new Promise<void>(done => {
@@ -339,6 +390,8 @@ export class VoiceEngine {
 
   private closeCapture(): Promise<void> {
     const context = this.audioCtx
+    this.detachTrackListeners?.()
+    this.detachTrackListeners = null
     if (this.processor) this.processor.onaudioprocess = null
     try {
       this.processor?.disconnect()
@@ -384,6 +437,11 @@ export class VoiceEngine {
     setMicLevel(Math.min(1, rms * 4))
     if (rms > START_RMS) pulse('audio', Math.min(1, rms * 4))
 
+    if (this.conversation) {
+      this.onConversationFrame(input, rms, this.conversation)
+      return
+    }
+
     // Capture continues while local STT runs. Only decoding is single-flight.
     if (rms > END_RMS) this.machine?.touchSpeech(Date.now())
 
@@ -416,6 +474,77 @@ export class VoiceEngine {
     this.pump()
   }
 
+  private onConversationFrame(input: Float32Array, rms: number, turn: ConversationEndpoint): void {
+    const voiced = rms > (this.speaking ? END_RMS : START_RMS)
+    if (voiced) {
+      this.prepared = undefined
+      turn.voice()
+    } else turn.silence((input.length * 1000) / this.sampleRate)
+
+    if (!this.speaking) {
+      if (!voiced) {
+        // Preserve the quiet onset immediately before crossing the threshold.
+        this.preroll.push(new Float32Array(input))
+        if (this.preroll.length > 2) this.preroll.shift()
+        this.completeConversationTurn()
+        return
+      }
+      this.speaking = true
+      this.segmentId++
+      this.segment = this.preroll
+      this.preroll = []
+      this.segmentSamples = this.segment.reduce((count, frame) => count + frame.length, 0)
+    }
+
+    this.segment.push(new Float32Array(input))
+    this.segmentSamples += input.length
+    if (voiced) this.voiceFrames++
+    // At least two consecutive blocks, and at least 80 ms at high sample
+    // rates. A solitary click must not stop playback or reach Whisper.
+    const confirmed = this.voiceFrames >= 2 && this.voiceFrames * input.length >= 0.08 * this.sampleRate
+    if (!confirmed) {
+      if (!voiced) this.resetSegment()
+      return
+    }
+    if (turn.begin()) {
+      // Estimate onset from the confirmed media frames, including this block.
+      this.opts?.conversation?.onSpeechStart(
+        performance.now() - (this.voiceFrames * input.length * 1000) / this.sampleRate
+      )
+      if (turn !== this.conversation) return // caller stopped or muted synchronously
+    }
+    const naturalBreak = turn.canPrepare && this.segmentSamples >= this.sampleRate * CONVERSATION_SPLIT_SECONDS
+    if (turn.segmentReady || naturalBreak || this.segmentSamples >= this.sampleRate * MAX_SEGMENT_SECONDS) {
+      const prepared = this.prepared
+      if (prepared && !prepared.failed) {
+        // The identical spoken samples have already been submitted for
+        // recognition. Commit once, even if the decoder is still running.
+        prepared.job.final = true
+        this.resetSegment()
+        if (prepared.text !== undefined) {
+          turn.commit(prepared.text, this.opts?.conversation?.hasOpenQuestion() ?? false)
+          this.opts?.onPartial?.(turn.preview(''))
+        }
+      } else {
+        this.enqueueCapturedFinal()
+      }
+    }
+    this.pump()
+  }
+
+  private completeConversationTurn(): void {
+    const opts = this.opts
+    const turn = this.conversation
+    if (!turn || !opts?.conversation || this.muted || this.speaking || this.inFlight || this.finalQueue.length) return
+    const text = turn.take()
+    if (text === null) return
+    opts.conversation.onEndpoint?.(turn.lastVoicedFrameAt)
+    opts.onPartial?.('')
+    if (text && turn === this.conversation) opts.onUtterance?.(text)
+    if (text && turn === this.conversation) opts.onCommand(text)
+    if (turn === this.conversation) opts.conversation.onSpeechEnd()
+  }
+
   private enqueueCapturedFinal(): void {
     const opts = this.opts
     if (!opts || !this.running) return
@@ -423,7 +552,7 @@ export class VoiceEngine {
     const voiced = this.voiceFrames
     const segmentId = this.segmentId
     this.resetSegment()
-    if (voiced < MIN_VOICE_FRAMES) return
+    if (!this.conversation && voiced < MIN_VOICE_FRAMES) return
     const queuedSeconds = this.finalQueue.reduce(
       (seconds, job) => seconds + job.frames.reduce((samples, frame) => samples + frame.length, 0) / job.sampleRate,
       0
@@ -454,12 +583,28 @@ export class VoiceEngine {
   private pump(): void {
     if (this.inFlight || !this.running || this.muted || !this.opts) return
     let job = this.finalQueue.shift()
+    if (!job && this.speaking && this.conversation?.canPrepare && !this.prepared) {
+      const pad = Math.ceil((this.conversation.remainingSilenceMs * this.sampleRate) / 1000)
+      job = {
+        generation: this.generation,
+        epoch: this.epoch,
+        segmentId: this.segmentId,
+        early: true,
+        final: false,
+        frames: [...this.segment, new Float32Array(pad)],
+        sampleRate: this.sampleRate,
+        opts: this.opts,
+      }
+      this.prepared = { job }
+    }
     if (
       !job &&
       !this.finalizing &&
       this.speaking &&
+      !this.conversation?.inPause &&
       this.voiceFrames >= MIN_VOICE_FRAMES &&
-      this.segmentSamples - this.lastInterimSamples >= this.sampleRate * INTERIM_SECONDS
+      this.segmentSamples - this.lastInterimSamples >=
+        this.sampleRate * (this.conversation ? CONVERSATION_INTERIM_SECONDS : INTERIM_SECONDS)
     ) {
       this.lastInterimSamples = this.segmentSamples
       job = {
@@ -474,6 +619,7 @@ export class VoiceEngine {
     }
     if (!job) {
       if (this.finalizing) this.completeFinalization()
+      else if (this.conversation) this.completeConversationTurn()
       else this.refreshState()
       return
     }
@@ -512,6 +658,17 @@ export class VoiceEngine {
       }
       const text = cleanSttTranscript(await opts.transcribe(wav, 'audio/wav'))
       if (!this.valid(generation, opts, epoch) || this.muted) return
+      if (this.conversation && opts.conversation) {
+        if (job.early && !job.final) {
+          if (job === this.prepared?.job) this.prepared.text = text
+          return
+        }
+        // Only final windows contribute to the turn. Newer audio and slow
+        // decoding both postpone delivery until all windows have settled.
+        if (job.final) this.conversation.commit(text, opts.conversation.hasOpenQuestion())
+        opts.onPartial?.(this.conversation.preview(job.final ? '' : text))
+        return
+      }
       if (!job.final) {
         // Keep showing useful words if the speaker paused while inference was running.
         // The serial decoder guarantees the queued final will replace this preview next.
@@ -563,6 +720,12 @@ export class VoiceEngine {
         this.awaitingCommand = true
       }
     } catch {
+      // Do not let pump() immediately reschedule a rejected speculation.
+      // Retry the real audio once at the confirmed boundary.
+      if (job.early && !job.final) {
+        if (job === this.prepared?.job) this.prepared.failed = true
+        return
+      }
       if (this.valid(generation, opts, epoch) && !this.muted) {
         this.failCapture(
           new Error(

@@ -41,6 +41,62 @@ function sentenceEnd(text: string, limit: number): number {
   return Math.min(limit, end)
 }
 
+// Start with one stable German phrase. Waiting for following whitespace avoids
+// committing a streamed decimal, domain or unfinished token on its first dot.
+const ABBREVIATION =
+  /(?:^|[^\p{L}\p{N}])(?:\p{L}|Dr|Prof|Dipl|Ing|bzw|ca|etc|evtl|inkl|exkl|zzgl|ggf|vgl|usw|Nr|Str|Std|Min|Mio|Mrd|Tel|Abt|Art|Abs|bes|sog|z\.B|u\.a|d\.h)\.$/iu
+
+// A comma alone could introduce a list, a name or a decimal. Require a
+// complete connective and a substantive lead-in before splitting on it.
+const CONNECTIVE = /^(?:aber|denn|doch|weil|obwohl|sodass|damit|während|sondern|deshalb|daher)\s/iu
+const DEPENDENT_START = /^(?:wenn|falls|bevor|nachdem|sobald|ob|obwohl|weil|während|damit|als|um|da|dass)\s/iu
+
+function firstConversationPart(text: string, complete: boolean, boundary: boolean): number {
+  // Only the scanner sees a separator that the presenter trimmed. Playback
+  // progress and the source snapshot always refer to the unchanged text.
+  const head = boundary && text.length <= SPEECH_CHUNK_TARGET ? text + ' ' : text.slice(0, SPEECH_CHUNK_TARGET + 1)
+  for (const match of head.matchAll(/(?:[.!?]+[”’“»«"')*_]*|[,;:])\s+/gu)) {
+    const before = head.slice(0, match.index)
+    // Code, lists, and links need the complete Markdown context. Leave these
+    // to the usual paragraph reader rather than speaking a partial reference.
+    if (/[`[|~]|^\s*(?:[-+#>]|\d+\.)\s/mu.test(before)) return 0
+    // An opening emphasis run can still become formatting as the stream
+    // grows. Do not have the engine pronounce it as a literal asterisk.
+    const emphasis = (before + match[0]).match(/\*+|_+/gu)
+    if (emphasis && emphasis.length % 2 !== 0) continue
+    if (!/[\p{L}\p{N}]/u.test(before)) continue
+    if (/^[,;:]/u.test(match[0])) {
+      // Avoid extra requests for an already final short sentence. In the
+      // stream there is still generation time to overlap with synthesis.
+      if (complete && text.length <= 160) continue
+      const lead = before.trim()
+      if (lead.length < 22 || DEPENDENT_START.test(lead)) continue
+      const words = lead.split(/\s+/u).filter(token => /[\p{L}\p{N}]/u.test(token))
+      if (words.length < 4) continue
+      if (/[(){}"„“”«»]|https?:\/\/|www\.|@/iu.test(lead)) continue
+      const tail = head.slice(match.index + match[0].length)
+      if (match[0].startsWith(',')) {
+        // Parallel clauses can start with the same preposition. Keep a
+        // simple enumeration together until both clauses are recognizable.
+        const parallel = /^(beim|am|im|zum)\s/iu.exec(lead)?.[1]?.toLowerCase()
+        if (!CONNECTIVE.test(tail) && !(parallel && tail.toLowerCase().startsWith(parallel + ' '))) continue
+      } else {
+        // A list may start with a quantity. Require a word before the
+        // colon and a complete number afterwards, never split a clock time.
+        const quantity = match[0].startsWith(':') && /\p{L}$/u.test(lead) && /^(?:\d+|\d+[,.]\d+)\s+\p{L}/u.test(tail)
+        if (!quantity && !/^\p{L}/u.test(tail)) continue
+      }
+    }
+    if (match[0].startsWith('.')) {
+      if (match[0].startsWith('..') || /\d$/u.test(before) || ABBREVIATION.test(before + '.')) continue
+    }
+    // Keep the separator mutable. The final envelope may move the following
+    // question into its own field, replacing a space with a paragraph break.
+    return match.index + match[0].trimEnd().length
+  }
+  return 0
+}
+
 /** Short answers stay fluent; long answers start without a 4000-character request. */
 export function speechChunkEnd(text: string): number {
   if (text.length <= SPEECH_CHUNK_TARGET) return text.length
@@ -57,10 +113,14 @@ export function speechChunkEnd(text: string): number {
 }
 
 /** One transient, append-only public answer round. No audio or source text is persisted. */
-export function createSpeechSource(initialText = '', options: { complete?: boolean; key?: string } = {}) {
+export function createSpeechSource(
+  initialText = '',
+  options: { complete?: boolean; key?: string; conversation?: boolean } = {}
+) {
   let text = initialText
   let key = options.key ?? ''
   let complete = options.complete === true
+  let boundary = false
   let cancelled = false
   let cursor = 0
   const listeners = new Set<() => void>()
@@ -68,6 +128,10 @@ export function createSpeechSource(initialText = '', options: { complete?: boole
 
   function availableEnd(): number {
     if (cancelled) return 0
+    if (!cursor && options.conversation) {
+      const first = firstConversationPart(text, complete, boundary)
+      if (first) return first
+    }
     if (complete) return text.length
     const rest = text.slice(cursor)
     const ends = paragraphEnds(rest)
@@ -87,7 +151,8 @@ export function createSpeechSource(initialText = '', options: { complete?: boole
       return cancelled
     },
     get ready() {
-      return availableEnd() > cursor && !!text.slice(cursor, availableEnd()).trim()
+      const end = availableEnd()
+      return end > cursor && !!text.slice(cursor, end).trim()
     },
     get started() {
       return cursor > 0
@@ -98,7 +163,7 @@ export function createSpeechSource(initialText = '', options: { complete?: boole
         listeners.delete(listener)
       }
     },
-    update(nextText: string, done = false, nextKey = key): void {
+    update(nextText: string, done = false, nextKey = key, confirmedBoundary = false): void {
       if (cancelled || complete) return
       // Rewritten committed text belongs to a different round; never replay it as an append.
       if (nextText.slice(0, cursor) !== text.slice(0, cursor)) {
@@ -108,6 +173,7 @@ export function createSpeechSource(initialText = '', options: { complete?: boole
       text = nextText
       key = nextKey
       complete = done
+      boundary = confirmedBoundary
       notify()
     },
     cancel(): void {

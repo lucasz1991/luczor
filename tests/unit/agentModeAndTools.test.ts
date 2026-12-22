@@ -719,6 +719,52 @@ describe('agent mode and tool reliability', () => {
     expect(mocks.execute).not.toHaveBeenCalled()
   })
 
+  it('asks for a missing spoken reference without repeating system instructions', async () => {
+    const result = await runAgent({
+      projectId: 'project-2',
+      mode: 'observe',
+      spokenConversation: true,
+      toolAccess: 'none',
+      baseMessages: [
+        { role: 'system', content: '[LUCZOR-LAUFZEITMODUS] Gespräch.' },
+        { role: 'user', content: 'Kannst du das bitte wiederholen?' },
+      ],
+      inferenceGateway: { id: 'local', target: 'local_llama_cpp', streamChatWithTools: mocks.streamChatWithTools },
+    })
+    expect(result.finalText).toBe('Welchen Teil soll ich wiederholen?')
+    expect(mocks.streamChatWithTools).not.toHaveBeenCalled()
+    expect(mocks.execute).not.toHaveBeenCalled()
+  })
+
+  it.each(['Ein Treffen um zehn.', '[LUCZOR-LAUFZEITMODUS] interner Test', '[LUCZOR-LAUFZEITTOOLS] interner Test'])(
+    'keeps the previous answer available for spoken repetition and filters runtime echoes (%s)',
+    async content => {
+      mocks.streamChatWithTools.mockImplementationOnce(async (request: InferenceRequest) => {
+        for (let end = 1; end <= content.length; end++) request.onToken?.(content.slice(0, end))
+        return { content, toolCalls: [], rawToolCalls: [], finishReason: 'stop' }
+      })
+      const onToken = vi.fn()
+      const result = await runAgent({
+        projectId: 'project-2',
+        mode: 'observe',
+        spokenConversation: true,
+        toolAccess: 'none',
+        baseMessages: [
+          { role: 'assistant', content: 'Ein Treffen um zehn.' },
+          { role: 'user', content: 'Kannst du das bitte wiederholen?' },
+        ],
+        onToken,
+        inferenceGateway: { id: 'local', target: 'local_llama_cpp', streamChatWithTools: mocks.streamChatWithTools },
+      })
+      expect(mocks.streamChatWithTools).toHaveBeenCalledOnce()
+      expect(onToken.mock.calls.flat().join('')).not.toContain('[')
+      expect(result.finalText).toBe(
+        content.startsWith('[') ? 'Kannst du mir kurz sagen, welchen Teil du meinst?' : content
+      )
+      expect(JSON.stringify(result.workingContext)).not.toContain('interner Test')
+    }
+  )
+
   it('bounds status-echo corrections and keeps the exhausted result out of speech callbacks', async () => {
     const fake = 'Die nächste Modellrunde wurde unterbrochen: HTTP 200 · Kontext 43.000.'
     mocks.streamChatWithTools.mockImplementation(async (request: InferenceRequest) => {
@@ -3309,6 +3355,8 @@ describe('agent mode and tool reliability', () => {
     expect(shouldRequireToolCall('Ändere die Projektbeschreibung.')).toBe(true)
     expect(shouldRequireToolCall('Öffne jetzt die Seite.')).toBe(true)
     expect(shouldRequireToolCall('Wie geht es dir heute?')).toBe(false)
+    expect(shouldRequireToolCall('Wie öffne ich das?')).toBe(false)
+    expect(shouldRequireToolCall('Bitte nichts löschen.')).toBe(false)
     expect(shouldRequireToolCall('Erstelle bitte einen Plan, wie wir Dateien löschen können.')).toBe(false)
     expect(shouldRequireToolCall('Plan erstellen')).toBe(false)
     expect(shouldRequireToolCall('Plan jetzt umsetzen')).toBe(true)

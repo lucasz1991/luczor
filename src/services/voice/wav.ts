@@ -39,6 +39,24 @@ export function resampleMono(
   const output = new Float32Array(outputLength)
   const ratio = sourceSampleRate / targetSampleRate
 
+  // Common microphone path (48 kHz to 16 kHz). Each output interval
+  // covers exactly three complete samples, except a possible short tail.
+  if (ratio === 3) {
+    // Both indexes are local loop counters over typed arrays in the audio hot path.
+    /* eslint-disable security/detect-object-injection */
+    let i = 0
+    for (; i * 3 + 2 < samples.length; i++) {
+      const start = i * 3
+      output[i] = (samples[start]! + samples[start + 1]! + samples[start + 2]!) / 3
+    }
+    if (i < outputLength) {
+      const start = i * 3
+      output[i] = (samples[start]! + (samples[start + 1] ?? 0)) / (samples.length - start)
+    }
+    /* eslint-enable security/detect-object-injection */
+    return output
+  }
+
   for (let outputIndex = 0; outputIndex < outputLength; outputIndex++) {
     const start = outputIndex * ratio
     const end = Math.min((outputIndex + 1) * ratio, samples.length)
@@ -88,7 +106,8 @@ export function encodeWavPCM16(
 
   let o = 44
   for (let i = 0; i < samples.length; i++, o += 2) {
-    const s = Math.max(-1, Math.min(1, samples[i] ?? 0))
+    const sample = samples[i]!
+    const s = sample < -1 ? -1 : sample > 1 ? 1 : sample
     view.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true)
   }
   return new Uint8Array(buffer)

@@ -9,3 +9,6 @@ GGML_F16C = "OFF"
 GGML_BMI2 = "OFF"
 GGML_SSE42 = "OFF"
 GGML_OPENMP = "OFF"
+# The portable CPU backend stays available. The project-specific hook adds
+# runtime-dispatched kernels to whisper.cpp only, never to the rest of Luczor.
+"CMAKE_PROJECT_whisper.cpp_INCLUDE" = { value = "src-tauri/voice-simd/dispatch.cmake", relative = true }

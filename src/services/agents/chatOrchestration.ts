@@ -125,6 +125,7 @@ export async function runChatAgentTeam(
       return [
         {
           requestId: result.requestId,
+          inferenceTarget: result.inferenceTarget,
           role,
           toolFailures: result.toolFailures,
           toolSuccesses: result.toolSuccesses,

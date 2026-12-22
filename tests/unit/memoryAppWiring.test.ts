@@ -191,32 +191,37 @@ describe('App memory wiring', () => {
     { interrupted: { code: 'user_stopped' }, handoff: undefined, remembered: false },
     { interrupted: undefined, handoff: { state: 'offered' }, remembered: false },
     { selectedImage: true, interrupted: undefined, handoff: undefined, remembered: false },
+    { dialog: true, interrupted: undefined, handoff: undefined, remembered: false },
   ])(
     'refreshes the review list at turn end without the exchange capture: %j',
-    ({ selectedImage, interrupted, handoff, remembered }) => {
+    ({ selectedImage, dialog, interrupted, handoff, remembered }) => {
       const rememberExchange = vi.fn(async () => undefined)
       const refreshMemoryCandidates = vi.fn(async () => undefined)
-      runInNewContext(statementAt("if (!captured.selectedImage && !interrupted && turnHandoff?.state !== 'offered')"), {
-        interrupted,
-        turnHandoff: handoff,
-        rememberExchange,
-        refreshMemoryCandidates,
-        pid: 'p1',
-        conversationId: 'chat',
-        resume: undefined,
-        goalInput: undefined,
-        captured: {
-          userMessageId: 'u1',
-          selectedImage: selectedImage ? new File(['pixels'], 'image.png', { type: 'image/png' }) : undefined,
-        },
-        assistant: { id: 'a1' },
-        checkpointMemoryPrincipal: 'device-local',
-        turnExecution: {},
-        canPersistData: () => true,
-        continuation: undefined,
-        workingContext: undefined,
-        ephemeralDataUsed: false,
-      })
+      runInNewContext(
+        statementAt("if (!dialog && !captured.selectedImage && !interrupted && turnHandoff?.state !== 'offered')"),
+        {
+          dialog,
+          interrupted,
+          turnHandoff: handoff,
+          rememberExchange,
+          refreshMemoryCandidates,
+          pid: 'p1',
+          conversationId: 'chat',
+          resume: undefined,
+          goalInput: undefined,
+          captured: {
+            userMessageId: 'u1',
+            selectedImage: selectedImage ? new File(['pixels'], 'image.png', { type: 'image/png' }) : undefined,
+          },
+          assistant: { id: 'a1' },
+          checkpointMemoryPrincipal: 'device-local',
+          turnExecution: {},
+          canPersistData: () => true,
+          continuation: undefined,
+          workingContext: undefined,
+          ephemeralDataUsed: false,
+        }
+      )
       expect(rememberExchange).toHaveBeenCalledTimes(remembered ? 1 : 0)
       expect(refreshMemoryCandidates).toHaveBeenCalledTimes(remembered ? 0 : 1)
     }

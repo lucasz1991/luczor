@@ -219,6 +219,8 @@ export type RunAgentOptions = {
   maxRounds?: number
   /** Adaptive assistance: the chat model chooses individual subtasks via tools. */
   agentMode?: boolean
+  /** Automatic transcripts cannot authorize a write, even if a word was misrecognized. */
+  spokenConversation?: boolean
   /** Explicit workflow graph execution only. Ordinary chat never forces the full team. */
   forceAgentTeam?: boolean
   /** In-memory root goal reporting; never inherited by delegated agents. */
@@ -413,6 +415,7 @@ export type AgentInterruption = {
 
 export type AgentRunEvaluation = {
   requestId: string
+  inferenceTarget: InferenceTarget | undefined
   role: 'planner' | 'worker' | 'reviewer'
   toolFailures: number
   toolSuccesses: number
@@ -448,6 +451,26 @@ export type RunAgentResult = {
 
 const RUNTIME_MODE_MARKER = '[LUCZOR-LAUFZEITMODUS]'
 const RUNTIME_TOOLS_MARKER = '[LUCZOR-LAUFZEITTOOLS]'
+function asksToRepeat(text: string): boolean {
+  const request = text
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?]+$/u, '')
+    .replace(/^(kannst|könntest|würdest) du /u, '')
+  const words = request.split(/\s+/u).filter(word => word !== 'bitte' && word !== 'das')
+  return /^(nochmal |noch mal )?(wiederholen|wiederhole|wiederhol)$/u.test(words.join(' '))
+}
+
+// A spoken request to repeat something can make a small model read the
+// runtime preamble aloud. Hold even a split marker until it is disambiguated.
+function spokenRuntimeEcho(text: string, streaming: boolean): boolean {
+  const start = text.lastIndexOf('[')
+  if (start < 0) return false
+  const upper = text.toUpperCase()
+  return [RUNTIME_MODE_MARKER, RUNTIME_TOOLS_MARKER].some(
+    marker => upper.includes(marker) || (streaming && marker.startsWith(text.slice(start).toUpperCase()))
+  )
+}
 const LEGACY_TOOL_LIST_PREFIX = 'Tatsächlich verfügbare Tools dieser Anfrage:'
 const PLANNING_CHAT_INSTRUCTION =
   'Planung besprichst du normalerweise im Chat: Kläre Ziel und Randbedingungen, schlage übersichtliche Punkte vor und gehe offene Fragen, Varianten und Entscheidungen gemeinsam mit dem Nutzer durch. Halte den aktuellen Entwurf im Gespräch fest. Das separate Planungsfenster ist optional und wird nur auf Wunsch verwendet. Eine Planbesprechung oder Zustimmung zu einer Variante ist noch kein Ausführungsauftrag. Beginne Änderungen, schreibende Agentenaufträge oder die Umsetzung erst nach einer klaren Aufforderung dazu; Modus, Freigaben, Projektgrenzen und Not-Aus bleiben verbindlich.'
@@ -587,14 +610,8 @@ export function shouldRequireToolCall(text: string): boolean {
   if (isPlanningDiscussion(text)) return false
   const normalized = text.trim().toLocaleLowerCase('de-DE')
   if (!normalized) return false
-  const negativeRequest = normalized.replace(/[.!?]$/u, '').split(/\s+/u)
-  if (negativeRequest[0] === 'bitte') negativeRequest.shift()
-  if (negativeRequest[0] === 'noch') negativeRequest.shift()
-  if (
-    negativeRequest.length === 2 &&
-    ['nicht', 'nichts'].includes(negativeRequest[0]!) &&
-    ['umsetzen', 'ausführen', 'implementieren', 'ändern', 'speichern'].includes(negativeRequest[1]!)
-  )
+  // A how-to question or a prohibition must not force a tool call just because it names the action.
+  if (/^(?:wie|warum|weshalb|wieso)\s/u.test(normalized) || /(?:^|\s)(?:nicht|nichts|niemals)\s+/u.test(normalized))
     return false
   const imperative =
     /(?:^|[^\p{L}\p{N}_])(speichere|erstelle|lege|setze|ändere|aktualisiere|lösche|markiere|prüfe|kontrolliere|öffne|klicke|schreibe|führe|implementiere|starte|stoppe|lies|lese|suche|finde|liste|scrolle|drücke|tippe|verschiebe|benenne)(?=$|[^\p{L}\p{N}_])/u
@@ -1182,6 +1199,26 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
   executionGate.assert(execution)
   signal.throwIfAborted()
   messages.splice(0, messages.length, ...profiledMessages)
+  // There is no preceding public turn to repeat. A system message is never
+  // a substitute. Retain the usual route, account and data-policy checks.
+  if (
+    opts.spokenConversation &&
+    opts.toolAccess === 'none' &&
+    !opts.continuation &&
+    asksToRepeat(latestUserMessage) &&
+    !messages.some(message => message.role === 'assistant' && message.content.trim()) &&
+    messages.filter(message => message.role === 'user').length === 1
+  ) {
+    return {
+      finalText: 'Welchen Teil soll ich wiederholen?',
+      toolFailures: 0,
+      toolSuccesses: 0,
+      ephemeralDataUsed,
+      inferenceTarget: inferenceGateway.target,
+      tokenUsage: tokenCounter.snapshot(),
+      workingContext: checkpoint(),
+    }
+  }
   const deviceAssistanceAllowed = () =>
     opts.contextEgress !== 'local_only' &&
     opts.routingSettings?.preference !== 'local_only' &&
@@ -1741,12 +1778,20 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
             })
             updateUsage(attempt, { messages: requestMessages, tools: availableTools }, content)
             if (
+              !(opts.spokenConversation && spokenRuntimeEcho(content, true)) &&
               !(guardStatusEcho && holdRuntimeStatusPrefix(publicAnswerText(content))) &&
               !(guardTextTools && (holdProtocolPrefix(content) || isTextToolOutput(content)))
             )
               publish(publicAnswerText(content))
           },
         })
+        if (opts.spokenConversation && spokenRuntimeEcho(res.content, false)) {
+          signal.throwIfAborted()
+          executionGate.assert(execution)
+          opts.onResponseReset?.({ round: round + 1 })
+          publish('')
+          res = { ...res, content: res.toolCalls.length ? '' : 'Kannst du mir kurz sagen, welchen Teil du meinst?' }
+        }
         if (guardStatusEcho && isRuntimeStatusEcho(publicAnswerText(res.content, true))) {
           signal.throwIfAborted()
           executionGate.assert(execution)
@@ -2251,7 +2296,8 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
           ? { ...selectedTool, dataHandling: 'ephemeral' as const }
           : selectedTool
       const category = tool?.category ?? 'custom'
-      const requiresApproval = !!tool?.requiresApproval
+      const confirmSpokenAction = !!opts.spokenConversation && !!(tool?.mutating || tool?.requiresApproval)
+      const requiresApproval = confirmSpokenAction || !!tool?.requiresApproval
       const dataHandling =
         tool?.retentionPolicy && tool.retentionPolicy !== 'syncable' ? 'ephemeral' : (tool?.dataHandling ?? 'syncable')
       if (debugOwner) {
@@ -2282,7 +2328,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
         throw new DOMException('Aborted', 'AbortError')
       }
       const initialStatus =
-        requiresApproval && !tool?.requiresHumanApproval && currentMode() === 'unrestricted'
+        requiresApproval && !confirmSpokenAction && !tool?.requiresHumanApproval && currentMode() === 'unrestricted'
           ? ('approved' as const)
           : ('proposed' as const)
 
@@ -2800,7 +2846,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
         continue
       }
 
-      // Vollzugriff bypasses regular approvals. A still image requires a person's decision.
+      // Full access bypasses ordinary approvals. Images and spoken changes still require a decision.
       const approvalMode = currentMode()
       const autoExecute = canAutoExecuteTool(executionPolicy, {
         mode: approvalMode,
@@ -2817,6 +2863,7 @@ async function runAgentWithResources(opts: RunAgentOptions, cleanup: Array<() =>
       // research grant do not, and neither does a tool session that approves automatically.
       let humanApproved = false
       if (
+        confirmSpokenAction ||
         tool.requiresHumanApproval ||
         (requiresApproval && approvalMode !== 'unrestricted' && !autoExecute && !researchGranted)
       ) {

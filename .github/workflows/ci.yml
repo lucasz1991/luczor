@@ -93,6 +93,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          key: voice-${{ hashFiles('src-tauri/voice-simd/**', '.cargo/config.toml') }}
           workspaces: src-tauri -> target
 
       - name: Check formatting

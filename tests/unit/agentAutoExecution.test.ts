@@ -367,6 +367,17 @@ describe('runAgent auto execution', () => {
     )
   })
 
+  it.each(['act', 'unrestricted'] as const)(
+    'requires a decision for a spoken write in %s even with auto execution',
+    async mode => {
+      arrangeApprovalGatedTool()
+      mocks.awaitApproval.mockResolvedValue(false)
+      await runAgent({ projectId: 'project-1', baseMessages: [], mode, spokenConversation: true })
+      expect(mocks.awaitApproval).toHaveBeenCalledOnce()
+      expect(mocks.execute).not.toHaveBeenCalled()
+    }
+  )
+
   it('never applies a research grant to a globally registered tool', async () => {
     arrangeApprovalGatedTool()
     const grant = vi.fn(() => true)

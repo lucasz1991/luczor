@@ -3,7 +3,7 @@ import type { ChatCommentary, Message } from '@/state/types'
 import { createCommentarySpeechQueue } from '@/services/voice/commentarySpeech'
 import { createProgressiveCommentary } from '@/services/voice/progressiveCommentary'
 
-type SpeechMessage = Pick<Message, 'content' | 'meta'>
+type SpeechMessage = Pick<Message, 'content' | 'meta' | 'raw'> & Partial<Pick<Message, 'parsed'>>
 type Speaker = Parameters<typeof createCommentarySpeechQueue>[0]['speak']
 
 function retained(content: string, round = 1, serverSpeechAllowed = true): ChatCommentary {
@@ -18,7 +18,13 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-function setup(options: { allowLocalContent?: () => boolean; canSpeak?: () => boolean | Promise<boolean> } = {}) {
+function setup(
+  options: {
+    allowLocalContent?: () => boolean
+    canSpeak?: () => boolean | Promise<boolean>
+    conversation?: boolean
+  } = {}
+) {
   let message: SpeechMessage | undefined
   const clips: { text: string; start: number; key: string }[] = []
   const speak = vi.fn<Speaker>(async (text, settings) => {
@@ -46,6 +52,7 @@ function setup(options: { allowLocalContent?: () => boolean; canSpeak?: () => bo
     answerKey: 'message:answer',
     queue,
     readMessage: () => message,
+    conversation: options.conversation,
   })
   return {
     queue,
@@ -59,6 +66,100 @@ function setup(options: { allowLocalContent?: () => boolean; canSpeak?: () => bo
 }
 
 describe('progressive commentary coordination', () => {
+  it.each([
+    { raw: 'Wir sehen uns morgen. ' },
+    { parsed: { complete: true, summary: 'Wir sehen uns morgen.', analysis: 'privat' } },
+  ])('restores a confirmed single sentence boundary from %j without speaking hidden fields', async metadata => {
+    const test = setup({ conversation: true })
+    const content = 'Wir sehen uns morgen.'
+    test.setMessage({ content, meta: { isLoading: true }, ...metadata })
+    test.coordinator.update()
+    await vi.waitFor(() => expect(test.clips).toHaveLength(1))
+    expect(test.clips[0]?.text).toBe(content)
+    expect(test.speak.mock.calls[0]?.[1].source?.snapshot().text).toBe(content)
+    test.setMessage({ content, meta: { isLoading: false } })
+    test.coordinator.completeAnswer()
+    await test.queue.drain()
+    expect(test.clips).toHaveLength(1)
+  })
+
+  it('prepares early but does not infer a boundary from a different raw string or an unfinished envelope', async () => {
+    const test = setup({ conversation: true })
+    const content = 'Die Adresse ist beispiel.'
+    test.setMessage({ content, raw: 'private analysis ', parsed: { complete: false }, meta: { isLoading: true } })
+    test.coordinator.update()
+    await vi.waitFor(() => expect(test.speak).toHaveBeenCalledOnce())
+    expect(test.clips).toHaveLength(0)
+    test.setMessage({ content: content + 'de.', meta: { isLoading: false } })
+    test.coordinator.completeAnswer()
+    await test.queue.drain()
+    expect(test.clips.map(clip => clip.text)).toEqual([content + 'de.'])
+  })
+
+  it('never sends a failure that replaced a prepared answer', async () => {
+    const test = setup({ conversation: true })
+    test.setMessage({ content: 'Der Termin bleibt morgen.', meta: { isLoading: true } })
+    test.coordinator.update()
+    await vi.waitFor(() => expect(test.speak).toHaveBeenCalledOnce())
+    test.setMessage({ content: '[Fehler] Modell nicht verfügbar', meta: { isLoading: false } })
+    test.coordinator.completeAnswer()
+    await test.queue.drain()
+    expect(test.clips).toHaveLength(0)
+  })
+
+  it('does not even prepare a private clause without consent and reads a later public answer only once', async () => {
+    const test = setup({ conversation: true, allowLocalContent: () => false })
+    const content = 'Der Termin bleibt morgen, weil wir Zeit haben.'
+    test.setMessage({ content, meta: { isLoading: true, serverSpeechAllowed: false } })
+    test.coordinator.update()
+    await test.queue.drain()
+    expect(test.speak).not.toHaveBeenCalled()
+    test.setMessage({ content, meta: { isLoading: false, serverSpeechAllowed: true } })
+    test.coordinator.completeAnswer()
+    await test.queue.drain()
+    expect(test.clips.map(clip => clip.text)).toEqual([content])
+  })
+
+  it('starts a conversational answer early with consent and appends the remaining text and question once', async () => {
+    const test = setup({ conversation: true })
+    const prefix = 'Bis 18.000 Euro. '
+    test.setMessage({ content: prefix + 'Ich', meta: { isLoading: true } })
+    test.coordinator.update()
+    await vi.waitFor(() => expect(test.clips).toHaveLength(1))
+    expect(test.clips[0]?.text).toBe(prefix.trimEnd())
+    test.setMessage({ content: prefix + 'Ich bleibe beim Kombi.', meta: { question: 'Wie viele Sitze?' } })
+    test.coordinator.completeAnswer()
+    await test.queue.drain()
+    expect(test.clips.map(clip => clip.text)).toEqual([prefix.trimEnd(), ' Ich bleibe beim Kombi.\n\nWie viele Sitze?'])
+    expect(test.speak).toHaveBeenCalledOnce()
+  })
+
+  it('skips tool commentary and waits for classification when streaming consent is absent in conversations', async () => {
+    const test = setup({ conversation: true, allowLocalContent: () => false })
+    test.coordinator.completeCommentary(retained('Werkzeugstatus.'))
+    test.setMessage({ content: 'Erstes Ergebnis. Noch', meta: { isLoading: true } })
+    test.coordinator.update()
+    await test.queue.drain()
+    expect(test.speak).not.toHaveBeenCalled()
+    test.setMessage({ content: 'Erstes Ergebnis. Noch ein Satz.', meta: { serverSpeechAllowed: true } })
+    test.coordinator.completeAnswer()
+    await test.queue.drain()
+    expect(test.clips.map(clip => clip.text)).toEqual(['Erstes Ergebnis. Noch ein Satz.'])
+  })
+
+  it('uses the separate question as a sentence boundary without speaking the question fragment', async () => {
+    const test = setup({ conversation: true })
+    const content = 'Es bleibt beim Kombi.'
+    test.setMessage({ content, meta: { isLoading: true, question: 'Wie viel' } })
+    test.coordinator.update()
+    await vi.waitFor(() => expect(test.clips).toHaveLength(1))
+    expect(test.clips[0]?.text).toBe(content)
+    test.setMessage({ content, meta: { question: 'Wie viele Sitze?' } })
+    test.coordinator.completeAnswer()
+    await test.queue.drain()
+    expect(test.clips.map(clip => clip.text).join('')).toBe(content + '\n\nWie viele Sitze?')
+  })
+
   it('retracts active speech, permits a fresh source even with the same prefix, and never speaks the reset', async () => {
     const test = setup()
     const prefix = 'Erster Absatz.\n\nZweiter Absatz.\n\n'

@@ -3,7 +3,15 @@ import { commentaryForSpeech } from '@/services/chatCommentary'
 import { createSpeechSource } from './speechSource'
 import type { createCommentarySpeechQueue, CommentarySpeechResult } from './commentarySpeech'
 
-type SpeechMessage = Pick<Message, 'content' | 'meta'>
+type SpeechMessage = Pick<Message, 'content' | 'meta' | 'raw'> & Partial<Pick<Message, 'parsed'>>
+
+/** Presentation strips trailing whitespace. Restore only the boundary, never raw model text. */
+function hasSummaryBoundary(message: SpeechMessage): boolean {
+  if (message.meta?.question?.trim()) return true
+  const parsed = message.parsed
+  if (parsed && typeof parsed === 'object' && 'complete' in parsed && parsed.complete === true) return true
+  return !!message.raw && /\s$/u.test(message.raw) && message.raw.trim() === message.content
+}
 
 /** Binds live public paragraphs to their retained comment/final answer, without reading them twice. */
 export function createProgressiveCommentary(options: {
@@ -11,6 +19,7 @@ export function createProgressiveCommentary(options: {
   answerKey: string
   queue: ReturnType<typeof createCommentarySpeechQueue>
   readMessage: () => SpeechMessage | undefined
+  conversation?: boolean
 }) {
   type Round = {
     source: ReturnType<typeof createSpeechSource>
@@ -25,13 +34,26 @@ export function createProgressiveCommentary(options: {
   function update(): void {
     if (cancelled) return
     const message = options.readMessage()
-    if (!message?.content || message.content.startsWith('[Fehler]')) return
+    if (!message?.content || message.content.trimStart().startsWith('[Fehler]')) {
+      if (options.conversation) resetCurrent()
+      return
+    }
     if (!round) {
-      round = { source: createSpeechSource('', { key: options.answerKey }), readMessage: options.readMessage }
+      round = {
+        source: createSpeechSource('', { key: options.answerKey, conversation: options.conversation }),
+        readMessage: options.readMessage,
+      }
       sources.add(round.source)
     }
-    round.source.update(message.content)
-    if (!round.result && round.source.ready) {
+    // The envelope trims the summary. A following question supplies a
+    // paragraph boundary, but its unfinished words must wait for finality.
+    const boundary = options.conversation && hasSummaryBoundary(message)
+    round.source.update(message.content, false, options.answerKey, boundary)
+    // Load the voice and destination while a short answer is still arriving.
+    // The queue checks consent first, and source.next() blocks synthesis until
+    // a real boundary or final classification. No guessed words or audio cues.
+    const prepare = options.conversation && (message.content.length >= 16 || /[.!?]$/u.test(message.content))
+    if (!round.result && (prepare || round.source.ready)) {
       const own = round
       own.result = options.queue.enqueueMessage({
         scope: options.scope,
@@ -56,6 +78,12 @@ export function createProgressiveCommentary(options: {
     }
     own.readMessage = readMessage
     const finalMessage = readMessage()
+    // A prepared speaker may already be awaiting its first source part. The
+    // queue's initial error check only saw the preceding, still valid draft.
+    if (finalMessage?.content.trimStart().startsWith('[Fehler]')) {
+      discard(own)
+      return
+    }
     const question = finalMessage?.meta?.question?.trim()
     const finalSource = (finalMessage?.content ?? '') + (question ? `\n\n${question}` : '')
     own.source.update(finalSource, true, key)
@@ -71,17 +99,24 @@ export function createProgressiveCommentary(options: {
     })
   }
 
+  function discard(own: Round) {
+    own.source.cancel()
+    options.queue.cancelSource(own.source)
+    sources.delete(own.source)
+  }
+
+  function resetCurrent() {
+    if (!round) return
+    const own = round
+    round = null
+    discard(own)
+  }
+
   return {
     update,
-    resetCurrent() {
-      if (!round) return
-      const own = round
-      round = null
-      own.source.cancel()
-      options.queue.cancelSource(own.source)
-      sources.delete(own.source)
-    },
+    resetCurrent,
     completeCommentary(entry: ChatCommentary) {
+      if (options.conversation) return resetCurrent()
       const key = options.answerKey.replace(/:answer$/u, `:${entry.id}`)
       finish(key, () => commentaryForSpeech(entry))
     },

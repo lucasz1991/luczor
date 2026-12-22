@@ -1,6 +1,7 @@
 import type { WireMessage } from './openrouter.service'
 import { cleanLocalHistory } from './inference/focusedTools'
 import type { Message } from '@/state/types'
+import { interruptedDialogPrefix, type DialogMessage, type DialogPlayback } from './voice/dialogContext'
 
 export const DEFAULT_EXTERNAL_HISTORY_TOKENS = 12_000
 export const MAX_EXTERNAL_HISTORY_TOKENS = 20_000
@@ -10,10 +11,12 @@ export const MAX_EXTERNAL_HISTORY_TOKENS = 20_000
  * must follow every derived answer, including one that does not call another tool.
  */
 export function conversationHistoryForInference(
-  messages: readonly Pick<Message, 'role' | 'content' | 'visibility' | 'meta'>[],
+  messages: readonly DialogMessage[],
   target: 'local' | 'external',
   options: {
     initialUserContext?: string
+    /** Playback ledger of this conversation session only. Never persisted with the message. */
+    playback?: ReadonlyMap<string, DialogPlayback>
     /** Device-local messages that still belong in this external projection (a Claude chat's own turns). */
     keepEphemeral?: (message: Pick<Message, 'role' | 'meta'>) => boolean
   } = {}
@@ -24,19 +27,57 @@ export function conversationHistoryForInference(
     if (message.visibility !== 'visible' || message.meta?.isLoading) continue
     if (message.role !== 'user' && message.role !== 'assistant') continue
     const ephemeral = message.meta?.dataHandling === 'ephemeral'
+    const localOnly =
+      ephemeral || message.meta?.retentionPolicy === 'local_only' || message.meta?.retentionPolicy === 'ephemeral'
     const kept = ephemeral && target === 'external' && options.keepEphemeral?.(message) === true
-    if (target === 'external' && ephemeral && !kept) continue
+    if (target === 'external' && localOnly && !kept) continue
     const parts: string[] = []
     if (message.role === 'assistant') {
-      for (const entry of message.meta?.commentary ?? []) {
+      // Check destination and message identity before consulting transient audio state.
+      // In particular, do not restore a question or options from an unplayed suffix.
+      const played = options.playback && interruptedDialogPrefix(message, options.playback)
+      if (played !== undefined) {
+        history.push({
+          role: 'assistant',
+          content: [played, '[Sprachausgabe unterbrochen.]'].filter(Boolean).join('\n\n'),
+        })
+        if (localOnly) ephemeralDataUsed = true
+        continue
+      }
+      // The spoken mode skips technical status and intermediate output entirely.
+      const commentary = message.id && options.playback?.has(message.id) ? [] : message.meta?.commentary
+      for (const entry of commentary ?? []) {
         if (!entry.content.trim() || (target === 'external' && !entry.serverSpeechAllowed && !kept)) continue
         if (!parts.includes(entry.content)) parts.push(entry.content)
         if (!entry.serverSpeechAllowed) ephemeralDataUsed = true
       }
     }
     if (message.content.trim() && !parts.includes(message.content)) parts.push(message.content)
+    if (message.role === 'assistant' && !message.meta?.retentionOmitted) {
+      // Structured replies put their question and clickable choices outside content.
+      // Plain text or completed intermediate rounds can already contain these lines.
+      const question = typeof message.meta?.question === 'string' ? message.meta.question.trim() : ''
+      const bullets = Array.isArray(message.meta?.bullets) ? message.meta.bullets : []
+      if (question || bullets.length) {
+        const known = new Set(
+          parts.flatMap(part => part.split('\n').map(line => line.trim().replace(/^[-*•]\s+/u, '')))
+        )
+        if (question && !known.has(question) && !parts.some(part => part.trimEnd().endsWith(question))) {
+          parts.push(question)
+          known.add(question)
+        }
+        const choices: string[] = []
+        for (const raw of bullets) {
+          const option = typeof raw === 'string' ? raw.trim() : ''
+          if (!option || known.has(option)) continue
+          known.add(option)
+          choices.push(`- ${option}`)
+        }
+        if (choices.length) parts.push(choices.join('\n'))
+      }
+    }
     if (!parts.length) continue
-    if (ephemeral) ephemeralDataUsed = true
+    if (localOnly) ephemeralDataUsed = true
     history.push({ role: message.role, content: parts.join('\n\n') })
   }
   if (history[0]?.role === 'assistant' && options.initialUserContext?.trim()) {

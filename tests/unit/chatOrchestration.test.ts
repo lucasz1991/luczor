@@ -503,6 +503,24 @@ it('does not attribute a worker continuation to a successful reviewer request', 
   ])
 })
 
+it('retains the actual inference target of each request for evaluation', async () => {
+  const targets = ['local_llama_cpp', 'laravel_proxy', 'local_llama_cpp'] as const
+  let index = 0
+  const response = await runChatAgentTeam(
+    { projectId: 'p', baseMessages: checkpoint.messages, mode: 'act', agentMode: true },
+    gateway,
+    { ...checkpoint },
+    async () => ({ ...result, requestId: `request-${index}`, inferenceTarget: targets[index++] })
+  )
+
+  expect(response.inferenceTarget).toBe('local_llama_cpp')
+  expect(response.agentRunEvaluations?.map(run => [run.requestId, run.inferenceTarget])).toEqual([
+    ['request-0', 'local_llama_cpp'],
+    ['request-1', 'laravel_proxy'],
+    ['request-2', 'local_llama_cpp'],
+  ])
+})
+
 it('keeps each local agent tool outcome attached to its own request', async () => {
   const execute = vi.fn(async () => {
     if (execute.mock.calls.length === 1)

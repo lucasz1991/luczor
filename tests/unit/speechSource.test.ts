@@ -10,6 +10,99 @@ async function collect(source: ReturnType<typeof createSpeechSource>) {
 }
 
 describe('progressive speech source', () => {
+  it.each([
+    ['Der Termin bleibt morgen,', ' weil wir noch', ' weil alle Zeit haben.'],
+    ['Wir bleiben unter 18.000,50 €,', ' aber die', ' aber die Farbe ist offen.'],
+    ['Die Farbe bleibt dunkelblau;', ' dazu', ' dazu passt Beige.'],
+    ['Die wichtigste Änderung steht fest:', ' Wir', ' Wir fahren morgens.'],
+    ['Für den Teig brauchst du:', ' 2 Eier', ' 2 Eier und ein halbes Kilo Mehl.'],
+    ['Die Rechnung enthält folgende Posten:', ' 12,50 Euro', ' 12,50 Euro für die Fahrt.'],
+    ['Beim ersten Versuch standen vier Kartons,', ' beim zweiten', ' beim zweiten sechs.'],
+  ])('releases one meaningful clause at %s and permits edits to its unspoken tail', async (first, draft, rest) => {
+    const source = createSpeechSource(first, { conversation: true })
+    expect(source.ready).toBe(false)
+    source.update(first + draft)
+    expect(source.ready).toBe(true)
+    expect(await source.next(signal())).toEqual({ text: first, start: 0 })
+    expect(source.ready).toBe(false)
+    source.update(first + rest, true)
+    expect(await collect(source)).toEqual([{ text: rest, start: first.length }])
+    const final = createSpeechSource(first + rest, { conversation: true, complete: true })
+    expect(await collect(final)).toEqual([{ text: first + rest, start: 0 }])
+  })
+
+  it.each([
+    'Klar, weil es',
+    'Die Summe bleibt bei 18.000,50',
+    'Wir haben uns dafür entschieden, we',
+    'Wir haben uns dafür entschieden, weil',
+    'Das neue Paket enthält Äpfel, Birnen',
+    'Wenn wir morgen früh anfangen, dann',
+    'Der Termin bleibt morgen um 13: 20',
+    'Die zweite Fahrt beginnt um 13: 20 Uhr',
+    'Für die Reise brauchst du: 12,',
+    'Für die Reise brauchst du: 12,50',
+    'Für die Reise brauchst du: 12: 30 Uhr',
+    'Wir haben miteinander geredet, beim Frühstück',
+    'Bitte besuche zuerst https://example.net: Seite',
+    'Hier ist [die Liste der Termine, weil sie',
+    'Wir sehen uns „am Mittwoch, aber nur',
+    'Das ist **ein langes Beispiel, weil dort',
+    'Das ist ein Codebeispiel `foo(bar, aber das',
+  ])('buffers unsafe clause boundaries in %s', prefix => {
+    const source = createSpeechSource(prefix, { conversation: true })
+    expect(source.ready).toBe(false)
+  })
+
+  it('starts on the first stable conversation sentence and groups the rest until completion', async () => {
+    const source = createSpeechSource('', { conversation: true })
+    const first = 'Die Grenze liegt bei ca. 18.000,50 €. '
+    const rest = 'Es gibt fünf Sitze. Was fehlt noch?'
+    for (let i = 1; i < first.length; i++) {
+      source.update(first.slice(0, i))
+      expect(source.ready).toBe(false)
+    }
+    source.update(first + 'Es')
+    expect(await source.next(signal())).toEqual({ text: first.trimEnd(), start: 0 })
+    source.update(first + rest)
+    expect(source.ready).toBe(false)
+    source.update(first + rest, true)
+    expect(await collect(source)).toEqual([{ text: ' ' + rest, start: first.trimEnd().length }])
+    // The existing reader retains its original fluent grouping.
+    const regular = createSpeechSource(first + rest, { complete: true })
+    expect(await collect(regular)).toEqual([{ text: first + rest, start: 0 }])
+  })
+
+  it.each([
+    'Am 22. Dezember spricht Dr. König um 8.30 Uhr. ',
+    'Dafür gibt es z. B. zwei Optionen. ',
+    'Die Version 2.9.13 läuft bei Prof. Müller. ',
+    'Sind es wirklich 18.000? ',
+    '„Das stimmt!“ ',
+    '**Alles klar.**\n\n',
+  ])('keeps German abbreviations, dates, prices and punctuation together in %s', async first => {
+    const source = createSpeechSource(first + 'Dann weiter.', { conversation: true, complete: true })
+    const split = first.trimEnd().length
+    expect(await collect(source)).toEqual([
+      { text: first.trimEnd(), start: 0 },
+      { text: first.slice(split) + 'Dann weiter.', start: split },
+    ])
+  })
+
+  it.each([
+    'Das sind 18.',
+    'Die Zahl ist 1.234,56',
+    'Er heißt z. B. Dr. M. Schneider',
+    'Ich will ... noch',
+    '```ts\nconst begruessung = "Hallo. Noch Text',
+    'Hier ist [die Liste. Weitere Hilfe',
+    '**Bitte warten. Späterer Text',
+    '1. Erster Punkt. Nächster',
+  ])('defers an ambiguous conversation prefix until it can be read safely: %s', text => {
+    const source = createSpeechSource(text, { conversation: true })
+    expect(source.ready).toBe(false)
+  })
+
   it('waits for two complete paragraphs and keeps the next incomplete paragraph buffered', async () => {
     const source = createSpeechSource('', { key: 'message:answer' })
     const received = vi.fn()

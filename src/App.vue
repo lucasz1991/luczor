@@ -182,10 +182,10 @@ import {
   runAgent,
   buildSystemPreamble,
   shouldRequireToolCall,
-  type AgentRunEvaluation,
   type RunAgentOptions,
   type RunAgentResult,
 } from '@/services/agent'
+import { evaluateChatRun, rateAssistantMessage } from '@/services/agents/chatEvaluation'
 import { presentEnvelopeStream } from '@/services/envelope'
 import { resolveApproval, hasPendingApproval } from '@/services/approvals'
 import { Store } from '@tauri-apps/plugin-store'
@@ -193,7 +193,16 @@ import { VoiceEngine } from '@/services/voice/voiceEngine'
 import { ensureVoiceRuntime, getVoiceConfig, handsFreeFromVoice, localStt } from '@/services/voice/localVoice'
 import { useVoiceInputOwnership } from '@/composables/useVoiceInputOwnership'
 import { loadAudioTriggers } from '@/services/voice/audioTriggers'
-import { streamSpeak, stopSpeak, type SpeakOptions } from '@/services/voice/speak'
+import {
+  streamSpeak,
+  stopSpeak,
+  pauseSpeechPlayback,
+  resumeSpeechPlayback,
+  type SpeakOptions,
+} from '@/services/voice/speak'
+import { createConversationSession, type ConversationTurn } from '@/services/voice/conversationSession'
+import { DIALOG_PROMPT, buildDialogPreamble, dialogHasOpenQuestion } from '@/services/voice/dialogContext'
+import ConversationBar from '@/components/ai/ConversationBar.vue'
 import { serverSpeechText } from '@/services/voice/messageSpeech'
 import { createCommentarySpeechQueue } from '@/services/voice/commentarySpeech'
 import { createProgressiveCommentary } from '@/services/voice/progressiveCommentary'
@@ -717,6 +726,7 @@ function openSettings(tab: SettingsStartTab = 'server') {
 
 watch(() => hud.killSwitch, publishMediaStop, { immediate: true, flush: 'sync' })
 const stopAccountRuns = () => {
+  stopAllVoice()
   clearPlaygroundMedia()
   announceMediaIdentityChange()
   clearResearch()
@@ -911,18 +921,20 @@ async function getTtsConfig(): Promise<{
   voiceId: string
 }> {
   const store = await Store.load('luczor.settings.json')
-  const rateRaw = Number(
-    (await store.get<number>('voice_tts_rate')) ?? (await store.get<number>('chat_auto_speech_rate')) ?? 1.0
-  )
-  const volRaw = Number(
-    (await store.get<number>('voice_tts_volume')) ?? (await store.get<number>('chat_auto_speech_volume')) ?? 90
-  )
-  const im = String((await store.get<string>('voice_interrupt_mode')) ?? 'on_speech')
+  const withLegacy = async (key: string, legacy: string) => (await store.get<number>(key)) ?? store.get<number>(legacy)
+  const [rate, volume, im, voiceId] = await Promise.all([
+    withLegacy('voice_tts_rate', 'chat_auto_speech_rate'),
+    withLegacy('voice_tts_volume', 'chat_auto_speech_volume'),
+    store.get<string>('voice_interrupt_mode'),
+    store.get<string>('voice_tts_voice_id'),
+  ])
+  const rateRaw = Number(rate ?? 1.0)
+  const volRaw = Number(volume ?? 90)
   return {
     rate: clampNumber(Number.isFinite(rateRaw) ? rateRaw : 1.0, 0.5, 2.0),
     volume: clampNumber(Number.isFinite(volRaw) ? volRaw : 90, 0, 100) / 100,
     interruptMode: im === 'off' || im === 'on_activation_phrase' ? (im as InterruptMode) : 'on_speech',
-    voiceId: String((await store.get<string>('voice_tts_voice_id')) || ''),
+    voiceId: String(voiceId || ''),
   }
 }
 
@@ -941,21 +953,39 @@ const speechOutputLabel = computed(() => {
 })
 let speechGeneration = 0
 const speechControllers = new Set<AbortController>()
-let activeSpeechScope: { id: string; projectId: string; generation: number } | null = null
+let activeSpeechScope: { id: string; projectId: string; generation: number; dialog?: ConversationTurn } | null = null
 const commentarySpeech = createCommentarySpeechQueue({
-  speak: (text, { signal, key, source, beforeChunk }) =>
-    speakWithVoiceMuted(text, signal, true, key, undefined, { source, beforeChunk }),
+  speak: (text, { signal, key, source, beforeChunk }) => {
+    const dialog = activeSpeechScope?.dialog
+    dialog?.timing.mark('speech_ready')
+    return speakWithVoiceMuted(text, signal, true, key, undefined, {
+      source,
+      beforeChunk,
+      conversation: !!dialog,
+      onFirstClip: dialog ? stage => dialog.timing.mark(stage) : undefined,
+      onPlayback: dialog ? progress => voiceConversation.playback(dialog, progress) : undefined,
+    })
+  },
   allowLocalContent: getLocalSpeechConsent,
-  onBlocked: () => undefined,
+  onBlocked: context => {
+    const dialog = activeSpeechScope?.dialog
+    if (dialog && context.key.endsWith(':answer')) voiceConversation.textOnly(dialog)
+  },
   canSpeak: async context => {
+    const dialog = activeSpeechScope?.dialog
+    // Starting "Mit Stimme" explicitly enables replies for this session only.
+    // Server eligibility and the per-destination local-content consent still apply per clip.
+    if (dialog) return dialog.withVoice && context.kind === 'message' && voiceConversation.isCurrent(dialog)
     const settings = await getAutoSpeechSettings()
     return settings.enabled && shouldSpeakAssistant(settings.mode) && (context.kind === 'message' || sending.value)
   },
   isCurrent: scope =>
     activeSpeechScope?.id === scope &&
     activeSpeechScope.projectId === activeProjectId.value &&
-    activeSpeechScope.generation === speechGeneration,
+    activeSpeechScope.generation === speechGeneration &&
+    (!activeSpeechScope.dialog || voiceConversation.isCurrent(activeSpeechScope.dialog)),
   onError: error => {
+    if (activeSpeechScope?.dialog) voiceConversation.textOnly(activeSpeechScope.dialog)
     void recordDebugEvent('error', 'auto_tts_failed', {
       message: error instanceof Error ? error.message : String(error),
     })
@@ -972,6 +1002,7 @@ function stopVoiceOutput() {
 }
 
 async function speakMessage(m: any) {
+  if (dialogView.value.active) voiceConversation.stop()
   try {
     const generation = speechGeneration
     const allowLocalContent = await getLocalSpeechConsent()
@@ -991,6 +1022,7 @@ async function speakMessage(m: any) {
 async function speakSelectedText(text: string) {
   const selected = text.replace(/\s+/gu, ' ').trim()
   if (!selected) return
+  voiceConversation.stop()
   try {
     const generation = speechGeneration
     if (!(await getLocalSpeechConsent())) {
@@ -1005,46 +1037,6 @@ async function speakSelectedText(text: string) {
       message: error instanceof Error ? error.message : String(error),
     })
   }
-}
-
-async function rateAssistantMessage(m: any, rating: 1 | -1) {
-  const requestId = String(m?.meta?.llmRequestId ?? '')
-  if (!requestId) return
-  const current = mutations.getProjectMessages(m.projectId ?? activeProjectId.value).find(x => x.id === m.id)
-  mutations.patchMessage(m.projectId ?? activeProjectId.value, m.id, {
-    meta: { ...(current?.meta ?? {}), userFeedback: rating } as any,
-  })
-  try {
-    await LuczorApi.evaluateLlmRun(requestId, {
-      evaluator_id: 'luczor.user.feedback.v1',
-      status: rating > 0 ? 'passed' : 'failed',
-      success_score: rating > 0 ? 1 : 0,
-      quality_score: rating > 0 ? 1 : 0,
-      user_feedback: rating,
-    })
-  } catch (e) {
-    console.warn('[evaluation] feedback sync failed:', e)
-  }
-}
-
-function evaluateAgentRun(run: AgentRunEvaluation) {
-  void LuczorApi.evaluateLlmRun(run.requestId, {
-    evaluator_id: 'luczor.client.outcome.v1',
-    status: run.interrupted || run.continuation || run.toolFailures > 0 ? 'needs_review' : 'unverified',
-    success_score:
-      run.interrupted || run.toolFailures > 0 ? 0.25 : run.continuation ? 0.4 : run.toolSuccesses > 0 ? 0.75 : 0.5,
-    payload: {
-      agent_role: run.role,
-      tool_failures: run.toolFailures,
-      tool_successes: run.toolSuccesses,
-      finish: run.interrupted
-        ? 'inference_interrupted'
-        : run.continuation
-          ? 'continuation_required'
-          : 'assistant_response',
-      interruption_code: run.interrupted?.code,
-    },
-  }).catch(e => console.warn('[evaluation] deferred:', e))
 }
 
 /* -------------------------------------------------
@@ -1256,6 +1248,7 @@ async function createNamedProject(name: string) {
 }
 async function newStandaloneChat() {
   try {
+    voiceConversation.stop()
     await voiceInputSession.stop()
     await createChatSpace({ standalone: true, settings: inheritedChatSettings() })
     scheduleSave(state)
@@ -1530,7 +1523,7 @@ function renameConversation(projectId: string, conversationId: string, title: st
   scheduleSave(state)
 }
 async function deleteConversation(projectId: string, conversationId: string, title: string) {
-  void voiceInputSession.stop()
+  stopAllVoice()
   const confirmation = await requestConfirmation(
     `„${title}“ wirklich löschen?\n\nDer Chat verschwindet aus der Liste; der Verlauf lässt sich hier nicht wiederherstellen.`
   )
@@ -1544,7 +1537,7 @@ async function deleteConversation(projectId: string, conversationId: string, tit
 }
 
 async function addProject() {
-  void voiceInputSession.stop()
+  stopAllVoice()
   const rootPath = await selectProjectWorkspaceDirectory('Projektordner als neues Luczor-Projekt öffnen')
   if (!rootPath) return
 
@@ -1637,10 +1630,105 @@ const voiceInputSession = createVoiceInputSession({
 })
 
 function stopAllVoice() {
+  dialogSetup.value = false
+  voiceConversation.stop()
   void voiceInputSession.stop()
   stopVoiceOutput()
 }
 const claimVoiceInput = useVoiceInputOwnership(stopAllVoice)
+const dialogSetup = ref(false)
+const voiceConversation: ReturnType<typeof createConversationSession> = createConversationSession({
+  engine: new VoiceEngine(),
+  scope: () => ({ projectId: activeProjectId.value, conversationId: activeConversationId.value }),
+  async prepare(signal) {
+    await voiceInputSession.stop()
+    signal.throwIfAborted()
+    stopVoiceOutput()
+    await claimVoiceInput()
+    signal.throwIfAborted()
+    const [principalId, config] = await Promise.all([resolveWorkspacePrincipalId(), getVoiceConfig()])
+    signal.throwIfAborted()
+    await ensureVoiceRuntime('stt')
+    return { principalId, language: config.localSttLanguage }
+  },
+  hasOpenQuestion: playback => dialogHasOpenQuestion(messages.value, playback),
+  transcribe: (wav, language) => localStt(wav, language, { conversation: true }),
+  async submit(turn) {
+    if (!voiceConversation.isCurrent(turn)) return
+    if (conversationBusy.value || activeConversation.value?.autonomousGoal?.active)
+      throw new Error('Der Chat ist beschäftigt.')
+    await send(true, undefined, undefined, undefined, turn)
+  },
+  stopRun: (runId, projectId) => {
+    const calls = getSafeRecordValue(state.pending.toolCallsByProject, projectId) ?? []
+    for (const call of calls) if (call.runId === runId && call.status === 'proposed') resolveApproval(call.id, false)
+    void chatRuns.stop(runId, executionAbortReason('user_stop'))
+  },
+  output: {
+    current: () => (readAlongState.value?.phase === 'playing' ? readAlongState.value : null),
+    pause: pauseSpeechPlayback,
+    resume: resumeSpeechPlayback,
+    stop: stopVoiceOutput,
+  },
+  report: text => pushToast(text, 'error'),
+})
+const dialogView = voiceConversation.view
+const modeConfirmationPending = ref(false)
+const dialogUnavailable = computed(
+  () =>
+    conversationBusy.value ||
+    !appReady.value ||
+    hud.killSwitch ||
+    appQuitting.value ||
+    modeConfirmationPending.value ||
+    !!deletion.value ||
+    !activeConversation.value ||
+    !!activeConversation.value.autonomousGoal?.active ||
+    !!voiceInputView.value.mode ||
+    !!attachedChatImage.value ||
+    !!speechPending.value
+)
+function startConversation(withVoice: boolean) {
+  if (dialogUnavailable.value) return
+  dialogSetup.value = false
+  void voiceConversation.start(withVoice)
+}
+function endConversation() {
+  dialogSetup.value = false
+  voiceConversation.stop()
+}
+// Discard outstanding transcripts synchronously, before a new route or privilege can use them.
+watch(
+  [
+    activeProjectId,
+    activeConversationId,
+    showSettings,
+    showPlanning,
+    showProjectSettings,
+    showWorkflows,
+    showCreateProject,
+    deletion,
+    showDeviceCluster,
+    showCloudProjects,
+    showSystemPanel,
+    modeConfirmationPending,
+    mode,
+    () => routeModeFor(activeConversationId.value),
+    () => claudeModelFor(activeConversationId.value)?.id,
+    () => modelUsageSettings.value.localModelId,
+    showAgentHub,
+    showToolCenter,
+    showMemoryExplorer,
+    appQuitting,
+    () => hud.killSwitch,
+    () => !!activeConversation.value?.autonomousGoal?.active,
+  ],
+  () => {
+    dialogSetup.value = false
+    voiceConversation.stop()
+  },
+  { flush: 'sync' }
+)
 // A one-off message left behind once dictation has actually stopped (confirmation, or a failure
 // from fail()) doesn't need its own dismiss-it-yourself bar above the composer — it's a toast.
 // While a mode is still active, notice/error stay inline next to the live recording controls.
@@ -1662,10 +1750,13 @@ watch(
 )
 
 async function startConfiguredVoice(mode: 'push_to_talk' | 'hands_free') {
+  dialogSetup.value = false
+  voiceConversation.stop()
   await voiceInputSession.start(mode)
 }
 
 function stopVoiceInputForSettings() {
+  voiceConversation.stop()
   localSpeechAllowed.value = false
   void getLocalSpeechConsent().catch(() => undefined)
   stopVoiceOutput()
@@ -1674,12 +1765,12 @@ function stopVoiceInputForSettings() {
 
 async function togglePushToTalk() {
   if (voiceInputView.value.mode === 'push_to_talk') await voiceInputSession.finish()
-  else await voiceInputSession.start('push_to_talk')
+  else await startConfiguredVoice('push_to_talk')
 }
 
 async function toggleListening() {
   if (listening.value) await voiceInputSession.stop('Zuhören gestoppt. Der bisherige Text bleibt zum Prüfen stehen.')
-  else await voiceInputSession.start('hands_free')
+  else await startConfiguredVoice('hands_free')
 }
 
 const voiceInputLabel = computed(() => {
@@ -1706,7 +1797,7 @@ async function speakWithVoiceMuted(
   queued = false,
   key = '',
   voiceId?: string,
-  progressive: Pick<SpeakOptions, 'source' | 'beforeChunk'> = {}
+  progressive: Pick<SpeakOptions, 'source' | 'beforeChunk' | 'conversation' | 'onPlayback' | 'onFirstClip'> = {}
 ): Promise<'completed' | 'cancelled'> {
   if (signal?.aborted) return 'cancelled'
   if (!queued) stopVoiceOutput()
@@ -1733,6 +1824,7 @@ async function speakWithVoiceMuted(
       signal: controller.signal,
       key,
       voiceId: voiceId ?? tts.voiceId,
+      startPaused: !!progressive.conversation && dialogView.value.hearing,
       ...progressive,
     })
   } catch (error) {
@@ -1764,7 +1856,7 @@ const pendingApprovals = computed(() => {
       c.conversationId === activeConversationId.value &&
       c.status === 'proposed' &&
       c.requiresApproval &&
-      (mode.value !== 'unrestricted' || getTool(c.name)?.requiresHumanApproval === true)
+      (mode.value !== 'unrestricted' || dialogView.value.active || getTool(c.name)?.requiresHumanApproval === true)
   )
 })
 
@@ -1804,7 +1896,6 @@ async function persistActiveMode(value: LuczorMode) {
   }
 }
 
-const modeConfirmationPending = ref(false)
 const modeConfirmationError = ref('')
 
 /** Called with the mode picked in the composer's dropdown; "unrestricted" still needs confirmation. */
@@ -2168,6 +2259,7 @@ function applyStreamedContent(pid: string, msgId: string, raw: string, done: boo
       summary: presented.envelope?.summary ?? '',
     },
   })
+  return Boolean(presented.content?.trim() || presented.question?.trim())
 }
 
 /** Click a suggestion chip -> send it as the next user message. */
@@ -2346,6 +2438,7 @@ async function restoreWorkingContexts(
   }
 }
 type CapturedChatTurn = {
+  dialog?: ConversationTurn
   diagnosticsScope?: string
   readOnlyReview: boolean
   pid: string
@@ -2692,7 +2785,8 @@ async function send(
   automaticVoice = false,
   resume?: ChatResume,
   miniInput?: { text: string; projectId: string; conversationId?: string },
-  goalInput?: { state: GoalRunState; signal: AbortSignal }
+  goalInput?: { state: GoalRunState; signal: AbortSignal },
+  dialog?: ConversationTurn
 ): Promise<GoalStepResult | undefined> {
   if (!appInitialized.value || appQuitting.value || hud.killSwitch) return
   const admissionEpoch = agentStopEpoch
@@ -2702,10 +2796,16 @@ async function send(
   // A goal round targets its own chat even while another chat or project is shown.
   const conversationId = miniInput?.conversationId ?? mutations.getActiveConversationId(pid)
   if (mutations.getConversation(conversationId)?.projectId !== pid) return
-  const selectedImageSlot = !resume && !goalInput && !miniInput ? composerImage.value : undefined
+  if (
+    dialog &&
+    (!voiceConversation.isCurrent(dialog) || dialog.projectId !== pid || dialog.conversationId !== conversationId)
+  )
+    return
+  if (!dialog && dialogView.value.active && conversationId === activeConversationId.value) voiceConversation.stop()
+  const selectedImageSlot = !resume && !goalInput && !miniInput && !dialog ? composerImage.value : undefined
   const selectedImage = selectedImageSlot?.value ?? undefined
-  const submittedText = miniInput?.text ?? input.value
-  const research = !selectedImage && !resume && !goalInput ? parseResearchEntry(submittedText) : null
+  const submittedText = dialog?.text ?? miniInput?.text ?? input.value
+  const research = !dialog && !selectedImage && !resume && !goalInput ? parseResearchEntry(submittedText) : null
   if (research) {
     await researchAction(() => submitResearch(research.topic, pid, conversationId, submittedText))
     return
@@ -2720,9 +2820,10 @@ async function send(
   })
   const rawText = submission.text
   if (!rawText || admittingConversations.value.has(conversationId)) return
-  const command = selectedImage ? null : planningCommandObjective(rawText)
+  const command = selectedImage || dialog ? null : planningCommandObjective(rawText)
   const text = command === null ? rawText : planningDiscussionMessage(command)
   const runId = crypto.randomUUID()
+  dialog?.bindRun(runId)
   let workspace: ProjectWorkspaceBinding | null =
     activeWorkspace.value?.projectId === pid ? { ...activeWorkspace.value } : null
   if (!workspace && miniInput?.conversationId) {
@@ -2740,7 +2841,7 @@ async function send(
   }
   const turnMode = modeFor(conversationId)
   const execution = executionGate.capture(
-    goalInput?.signal,
+    dialog?.signal ?? goalInput?.signal,
     {
       projectId: pid,
       conversationId,
@@ -2750,12 +2851,13 @@ async function send(
     turnMode
   )
   const prj = projects.value.find(project => project.id === pid)
-  const handoff = !resume && !goalInput ? pendingHandoffs.get(conversationId) : undefined
-  pendingHandoffs.delete(conversationId)
+  const handoff = !resume && !goalInput && !dialog ? pendingHandoffs.get(conversationId) : undefined
+  if (!dialog) pendingHandoffs.delete(conversationId)
   // Goal rounds, continuations and repeated hand-over requests always run on the local model.
   const admittedRouteMode: ChatRouteMode = selectedImage || resume || handoff ? 'local' : routeModeFor(conversationId)
   const claudeRouteMode = !goalInput && isClaudeRouteMode(admittedRouteMode) ? admittedRouteMode : undefined
   const captured: CapturedChatTurn = {
+    dialog,
     readOnlyReview:
       recoveryReviewDraft.value?.conversationId === conversationId && recoveryReviewDraft.value?.text === text,
     pid,
@@ -2777,7 +2879,7 @@ async function send(
       : undefined,
     handoff,
     expectedLocalModelId: modelUsageSettings.value.localModelId,
-    inputSource: miniInput || !submission.consumesDraft ? 'keyboard' : consumeInputSource(),
+    inputSource: dialog ? 'hands_free' : miniInput || !submission.consumesDraft ? 'keyboard' : consumeInputSource(),
     selectedImage,
   }
   admittingConversations.value = new Set([...admittingConversations.value, conversationId])
@@ -2786,6 +2888,10 @@ async function send(
     if (!goalInput && autonomousGoal.isRunning(conversationId)) await autonomousGoal.interrupt(conversationId)
     executionGate.assert(execution)
     captured.principalId = await resolveWorkspacePrincipalId()
+    if (captured.dialog && captured.principalId !== captured.dialog.principalId) {
+      voiceConversation.stop()
+      return
+    }
     const memoryAccount = await getVerifiedAccountSnapshot()
     if ((memoryAccount?.principalId ?? (await resolveWorkspacePrincipalId())) !== captured.principalId)
       throw new Error('Das Benutzerkonto des Auftrags hat sich geändert.')
@@ -2818,7 +2924,7 @@ async function send(
       const user = mutations
         .getConversationMessages(pid, conversationId)
         .find(item => item.id === captured.userMessageId)
-      if (user && !selectedImage)
+      if (user && !selectedImage && !dialog)
         void captureAutomaticChatMemory(
           {
             projectId: pid,
@@ -2854,6 +2960,7 @@ async function send(
     }
     if (
       submission.consumesDraft &&
+      !dialog &&
       !miniInput &&
       activeConversationId.value === conversationId &&
       input.value === submittedText
@@ -2861,17 +2968,21 @@ async function send(
       input.value = ''
     const chat = state.conversations?.find(item => item.id === conversationId)
     if (chat) {
-      if (submission.consumesDraft) chat.draft = ''
+      if (submission.consumesDraft && !dialog) chat.draft = ''
       chat.updatedAt = Date.now()
       if (chat.title === 'Neuer Chat') chat.title = text.slice(0, 80)
     }
     void nextTick(autoGrow)
-    void playSfx('submit')
+    if (!dialog) void playSfx('submit')
     const diagnosticsScope = await traceEnabled()
       .then(enabled => (enabled ? debugScope() : undefined))
       .catch(() => undefined)
     captured.diagnosticsScope = diagnosticsScope
     executionGate.assert(execution)
+    if (diagnosticsScope && dialog)
+      dialog.timing.observe((stage, elapsedMs) => {
+        void recordTrace('conversation.timing', { runId, stage, elapsedMs }, diagnosticsScope)
+      })
     if (selectedImage && selectedImageSlot?.value === selectedImage) selectedImageSlot.value = null
     const result = chatRuns.submit(
       { principalId: captured.principalId, projectId: pid, conversationId, runId },
@@ -2879,6 +2990,7 @@ async function send(
         responseStarted = true
         if (
           !captured.selectedImage &&
+          !captured.dialog &&
           !goalInput &&
           mutations.getConversation(conversationId)?.autonomousGoal?.active
         ) {
@@ -2915,7 +3027,7 @@ async function send(
       failure.meta = { ...failure.meta, runId, conversationId, dataHandling: 'ephemeral' }
       mutations.addMessage(failure)
     }
-    if (goalInput) throw error
+    if (goalInput || dialog) throw error
   } finally {
     if (admissionEpoch === agentStopEpoch)
       admittingConversations.value = new Set([...admittingConversations.value].filter(id => id !== conversationId))
@@ -2928,13 +3040,17 @@ async function executeChatTurn(
   goalInput?: { state: GoalRunState; signal: AbortSignal; foreground?: boolean }
 ): Promise<GoalStepResult | undefined> {
   const { pid, conversationId, text, prj, workspace, inputSource } = captured
+  const dialog = captured.dialog
+  const dialogueOnly = !!dialog && !dialog.allowTools
   const turnExecution = {
     ...captured.execution,
     signal: AbortSignal.any([captured.execution.signal, handle.signal, ...(goalInput ? [goalInput.signal] : [])]),
   }
   const turnThinking = captured.thinking
   const imageSource =
-    captured.selectedImage || resume || goalInput || captured.readOnlyReview ? undefined : requestedImageSource(text)
+    captured.selectedImage || resume || goalInput || captured.readOnlyReview || dialogueOnly
+      ? undefined
+      : requestedImageSource(text)
   // A Claude-led turn is prepared exactly like a local-only turn, so a hand-over to the
   // local specialist needs nothing rebuilt; the Claude run itself gets its own options.
   const turnRouteMode: 'local' | 'auto' | 'external' = isClaudeRouteMode(captured.routeMode)
@@ -2953,6 +3069,7 @@ async function executeChatTurn(
       ? cameraForChat(pid, conversationId, () => isVisible() && activeProjectId.value === pid && !hud.killSwitch)
       : undefined
   const assistant = mutations.makeMsg('assistant', '', pid, conversationId)
+  dialog?.bindAnswer(assistant.id)
   assistant.raw = ''
   assistant.parsed = null
   assistant.meta = {
@@ -2967,14 +3084,15 @@ async function executeChatTurn(
   }
   mutations.addMessage(assistant)
   const speechScope = `${pid}:${assistant.id}:${turnSpeechGeneration}`
-  if (isVisible()) activeSpeechScope = { id: speechScope, projectId: pid, generation: turnSpeechGeneration }
+  if (isVisible()) activeSpeechScope = { id: speechScope, projectId: pid, generation: turnSpeechGeneration, dialog }
   const progressiveSpeech = createProgressiveCommentary({
+    conversation: !!dialog,
     scope: speechScope,
     answerKey: `${assistant.id}:answer`,
     queue: commentarySpeech,
     readMessage: () => mutations.getProjectMessages(pid).find(message => message.id === assistant.id),
   })
-  if (isVisible())
+  if (isVisible() && !dialog)
     void commentarySpeech.enqueueStatus({ scope: speechScope, key: 'context', text: 'Kontext vorbereiten' })
   let checkpointMemoryPrincipal = ''
   let latestPublicCheckpoint = ''
@@ -2988,7 +3106,7 @@ async function executeChatTurn(
   let turnSettled = false
 
   const retainMemoryCheckpoint = (content: string, final = false, segmentId?: string): Promise<unknown> => {
-    if (!checkpointMemoryPrincipal || !content.trim()) return Promise.resolve()
+    if (dialog || !checkpointMemoryPrincipal || !content.trim()) return Promise.resolve()
     // Only source-safe public prose reaches this callback. Local/private tool
     // evidence can contain transient data; paraphrasing must not remove that protection.
     return captureAutomaticChatMemory(
@@ -3075,6 +3193,7 @@ async function executeChatTurn(
     // Device-local answers remain available to the next local request. External
     // requests get their own projection and never inherit that private history.
     const historyOptions = {
+      playback: dialog?.playback,
       initialUserContext: goalInput?.state.text ?? mutations.getConversation(conversationId)?.goal,
     }
     const localHistory = conversationHistoryForInference(fullHistory, 'local', historyOptions)
@@ -3172,23 +3291,22 @@ async function executeChatTurn(
       planning: packages.diagnostics,
     }
     const observeContextRequest = createContextUsageObserver(contextFragments, packages)
+    const systemPreamble = dialogueOnly
+      ? buildDialogPreamble(prj?.name ?? pid, appearance.assistantName)
+      : [buildSystemPreamble(captured.mode, prj?.name ?? pid, appearance.assistantName), dialog ? DIALOG_PROMPT : '']
+          .filter(Boolean)
+          .join('\n\n')
     const baseMessages: WireMessage[] = [
       {
         role: 'system',
-        content: composeProviderSystemPrompt(
-          buildSystemPreamble(captured.mode, prj?.name ?? pid, appearance.assistantName),
-          packages.local.text
-        ),
+        content: composeProviderSystemPrompt(systemPreamble, packages.local.text),
       },
       ...sanitizeInferenceMessagesForTarget(localConversationHistory(localHistory.messages), 'local_llama_cpp'),
     ]
     const externalBaseMessages: WireMessage[] = [
       {
         role: 'system',
-        content: composeProviderSystemPrompt(
-          buildSystemPreamble(captured.mode, prj?.name ?? pid, appearance.assistantName),
-          packages.external.text
-        ),
+        content: composeProviderSystemPrompt(systemPreamble, packages.external.text),
       },
       ...sanitizeInferenceMessagesForTarget(history, 'laravel_proxy'),
     ]
@@ -3211,7 +3329,7 @@ async function executeChatTurn(
     let firstVisibleOutputRecorded = false
     executionGate.assert(turnExecution)
     turnExecution.signal.throwIfAborted()
-    if (isVisible()) void playSfx('loading')
+    if (isVisible() && !dialog) void playSfx('loading')
     let turnHandoff: ClaudeTurnHandoff | undefined
     const markTurnLocalOnly = () => {
       // The request Claude did not answer stays on this device and out of every later provider packet.
@@ -3277,27 +3395,8 @@ async function executeChatTurn(
               : 'syncable'
           )
     turnDataPolicy = contextDataPolicy
-    const {
-      finalText,
-      requestId,
-      model,
-      provider,
-      useCase,
-      inferenceTarget,
-      routeDecisionId,
-      toolFailures,
-      toolSuccesses,
-      ephemeralDataUsed,
-      tokenUsage,
-      specialistOutcomes,
-      agentRunEvaluations,
-      continuation,
-      workingContext,
-      interrupted,
-      goalReport,
-      goalReviewVerified,
-      progressEvidenceFingerprint,
-    } = await runTurn({
+    dialog?.timing.mark('model')
+    const turnResult = await runTurn({
       ...turnThinking,
       imageSource,
       camera,
@@ -3336,8 +3435,9 @@ async function executeChatTurn(
         else delete next[assistant.id]
         thinkingBudgets.value = next
       },
-      agentMode: true,
-      toolAccess: captured.readOnlyReview ? 'read-only' : undefined,
+      agentMode: !dialogueOnly,
+      spokenConversation: !!dialog,
+      toolAccess: dialogueOnly ? 'none' : captured.readOnlyReview ? 'read-only' : undefined,
       goalTracking: goalInput
         ? {
             phase: goalInput.state.phase,
@@ -3352,7 +3452,7 @@ async function executeChatTurn(
             },
           }
         : undefined,
-      agentTeamPreset: turnTeamPreset,
+      agentTeamPreset: dialogueOnly ? undefined : turnTeamPreset,
       requestAgentTeamApproval: approval =>
         requestPayloadApproval(
           {
@@ -3404,7 +3504,13 @@ async function executeChatTurn(
         ),
       mode: captured.mode,
       getMode: () => modeFor(conversationId),
-      toolChoice: goalInput ? 'auto' : imageSource === 'camera' || shouldRequireToolCall(text) ? 'required' : 'auto',
+      toolChoice: dialogueOnly
+        ? 'none'
+        : goalInput
+          ? 'auto'
+          : imageSource === 'camera' || shouldRequireToolCall(text)
+            ? 'required'
+            : 'auto',
       taskType: promptContext.taskType,
       // The composer is a chat contract. The task type stays a context-retrieval
       // hint; it must not decide the signed capability, which used to change with
@@ -3439,7 +3545,7 @@ async function executeChatTurn(
         if (activity) updateChatActivity(activity, event)
         // Fixed application phase labels are public; do not read numeric token
         // ticks or raw tool payloads aloud on every update.
-        if (isVisible() && activity && event.phase === 'tools')
+        if (!dialog && isVisible() && activity && event.phase === 'tools')
           void commentarySpeech.enqueueStatus({
             scope: speechScope,
             key: `phase:${event.phase}`,
@@ -3505,10 +3611,30 @@ async function executeChatTurn(
             stopSfx('loading')
           } catch {}
         }
-        applyStreamedContent(pid, assistant.id, raw, false)
-        if (isVisible() && turnSpeechGeneration === speechGeneration) progressiveSpeech.update()
+        if (applyStreamedContent(pid, assistant.id, raw, false)) dialog?.timing.mark('first_text')
+        if (isVisible() && turnSpeechGeneration === speechGeneration && (!dialog || (dialogueOnly && dialog.withVoice)))
+          progressiveSpeech.update()
       },
     })
+    const {
+      finalText,
+      requestId,
+      model,
+      provider,
+      useCase,
+      inferenceTarget,
+      routeDecisionId,
+      toolFailures,
+      ephemeralDataUsed,
+      tokenUsage,
+      specialistOutcomes,
+      continuation,
+      workingContext,
+      interrupted,
+      goalReport,
+      goalReviewVerified,
+      progressEvidenceFingerprint,
+    } = turnResult
 
     if (isVisible()) {
       try {
@@ -3539,9 +3665,9 @@ async function executeChatTurn(
     }
     if (continuation || interrupted)
       await handle.interrupt('Fortschritt gesichert. Aktuellen Zustand prüfen und weiterarbeiten.', interrupted?.code)
-    applyStreamedContent(pid, assistant.id, finalText, true)
+    if (applyStreamedContent(pid, assistant.id, finalText, true)) dialog?.timing.mark('first_text')
     finishChatActivity(chatActivities.value[assistant.id]!, interrupted ? 'failed' : 'done')
-    // Attach the server-reported routing metadata to the assistant message.
+    // Keep the request ID and its origin together for later feedback.
     {
       const current = mutations.getProjectMessages(pid).find(m => m.id === assistant.id)
       mutations.patchMessage(pid, assistant.id, {
@@ -3551,6 +3677,8 @@ async function executeChatTurn(
           provider,
           useCase,
           inferenceTarget,
+          llmRequestId: requestId,
+          userFeedback: null,
           routeDecisionId,
           tokenUsage,
           specialistOutcomes: ephemeralDataUsed ? undefined : specialistOutcomes,
@@ -3593,33 +3721,19 @@ async function executeChatTurn(
         },
       })
     }
-    if (requestId) {
-      const current = mutations.getProjectMessages(pid).find(m => m.id === assistant.id)
-      mutations.patchMessage(pid, assistant.id, {
-        meta: { ...(current?.meta ?? {}), llmRequestId: requestId, userFeedback: null } as any,
-      })
+    void evaluateChatRun(turnResult)
+    const finishSpeech = () => {
+      if (isSilentLocalResponseFailure(interrupted?.code)) progressiveSpeech.cancel()
+      else if (isVisible() && turnSpeechGeneration === speechGeneration) progressiveSpeech.completeAnswer()
     }
-    const evaluations: AgentRunEvaluation[] = agentRunEvaluations?.length
-      ? agentRunEvaluations
-      : requestId
-        ? [
-            {
-              requestId,
-              role: 'worker',
-              toolFailures,
-              toolSuccesses,
-              continuation: Boolean(continuation),
-              interrupted,
-            },
-          ]
-        : []
-    for (const evaluation of evaluations) evaluateAgentRun(evaluation)
+    // At this point the final data policy and any local handoff have been
+    // applied. A short spoken reply can start during the final disk write.
+    if (dialog && !turnExecution.signal.aborted) finishSpeech()
     await saveAppStateStrict(state)
 
     if (isVisible()) setStatus('idle')
-    if (isSilentLocalResponseFailure(interrupted?.code)) progressiveSpeech.cancel()
-    else if (isVisible() && turnSpeechGeneration === speechGeneration) progressiveSpeech.completeAnswer()
-    if (!captured.selectedImage && !interrupted && turnHandoff?.state !== 'offered')
+    if (!dialog) finishSpeech()
+    if (!dialog && !captured.selectedImage && !interrupted && turnHandoff?.state !== 'offered')
       void rememberExchange(
         pid,
         conversationId,
@@ -3669,6 +3783,7 @@ async function executeChatTurn(
       }
     }
   } catch (e: any) {
+    if (dialog && activeSpeechScope?.id === speechScope) stopVoiceOutput()
     if (archiveScope) await runCoordinator.setState(archiveScope, 'interrupted').catch(() => undefined)
     progressiveSpeech.cancel()
     const ownsCurrentTurn = isVisible()
@@ -4394,6 +4509,11 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
                 <header>
                   <strong>{{ m.role === 'user' ? 'Du' : appearance.assistantName }}</strong
                   ><time>{{ formatChatTime(m.ts) }}</time
+                  ><span
+                    v-if="dialogView.interrupted.has(m.id)"
+                    class="ai-badge"
+                    title="Nur vollständig abgespielte Abschnitte zählen als gesprochen."
+                    >Unterbrochen</span
                   ><span v-if="m.meta.inputSource && m.meta.inputSource !== 'keyboard'" class="ai-badge"
                     >Gesprochen</span
                   ><span
@@ -4587,7 +4707,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
 
           <!-- A read-aloud failure becomes a toast too (see the speechError watcher above); this bar
            only ever shows while playback is actually running. -->
-          <div v-if="speechPending" class="speech-output" aria-live="polite">
+          <div v-if="speechPending && !dialogView.active" class="speech-output" aria-live="polite">
             <ReadAloudText
               v-if="
                 readAlongState &&
@@ -4604,6 +4724,17 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
             <button type="button" class="ai-button" @click="clearAttachedChatImage">Bild entfernen</button>
           </div>
           <div ref="composerShell" class="ai-main-composer">
+            <ConversationBar
+              v-if="dialogView.active || dialogSetup"
+              :view="dialogView"
+              :disabled="dialogUnavailable"
+              :awaiting-approval="!!pendingApprovals.length"
+              :preparing-audio="speechPending"
+              @start="startConversation"
+              @mute="voiceConversation.toggleMute"
+              @interrupt="voiceConversation.interrupt"
+              @end="endConversation"
+            />
             <div
               v-if="interruptedRun && !sending"
               class="ai-muted"
@@ -4640,12 +4771,22 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
               :busy="conversationBusy"
               :recording="isRecording"
               :listening="listening"
-              :voice-busy="voiceInputView.starting || voiceInputView.finishing"
+              :voice-busy="dialogView.active || voiceInputView.starting || voiceInputView.finishing"
+              :dialog-control="dialogView.active ? undefined : { open: dialogSetup, disabled: dialogUnavailable }"
               :context-label="standaloneChat ? undefined : activeWorkspace?.displayName || activeProject?.name"
               :commands="promptCommands"
+              @dialog-toggle="dialogSetup = !dialogSetup"
               @input="setComposerInput(input, 'keyboard')"
               @send="send"
-              @stop="sending ? stopGenerating() : planningBusy ? planningHub.cancel(activeProjectId) : stopGenerating()"
+              @stop="
+                dialogView.active
+                  ? voiceConversation.interrupt()
+                  : sending
+                    ? stopGenerating()
+                    : planningBusy
+                      ? planningHub.cancel(activeProjectId)
+                      : stopGenerating()
+              "
               @record="togglePushToTalk"
               @listen="toggleListening"
               @voice-start="startConfiguredVoice"

@@ -50,6 +50,7 @@ jobs:
         run: rustup target add aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
+          key: voice-${{ hashFiles('src-tauri/voice-simd/**', '.cargo/config.toml') }}
           workspaces: src-tauri -> target
       - run: pnpm install --frozen-lockfile
       - run: node scripts/prepare-voice-runtime.mjs

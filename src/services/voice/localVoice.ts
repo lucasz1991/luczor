@@ -256,18 +256,22 @@ export async function getSttEngine(): Promise<SttEngine> {
   return value === 'whisper_rs' ? 'whisper_rs' : 'whisper_local'
 }
 
-export async function localStt(base64: string, language?: string): Promise<string> {
-  await ensureVoiceRuntime()
+export async function localStt(
+  base64: string,
+  language?: string,
+  options: { conversation?: boolean } = {}
+): Promise<string> {
   if (isMiniVoice()) {
+    await ensureVoiceRuntime()
     const result = await invoke<{ text: string }>('voice_input_stt', {
       payload: { base64, language: language ?? 'de' },
     })
     return cleanSttTranscript(result.text)
   }
-  const engine = await getSttEngine()
-  const language_ = language ?? 'de'
+  const [engine] = await Promise.all([getSttEngine(), ensureVoiceRuntime()])
+  const payload = { base64, language: language ?? 'de', ...(options.conversation ? { conversation: true } : {}) }
   const run = async (command: string): Promise<string> => {
-    const response = await invoke<{ text: string }>(command, { payload: { base64, language: language_ } })
+    const response = await invoke<{ text: string }>(command, { payload })
     return cleanSttTranscript(response?.text)
   }
 

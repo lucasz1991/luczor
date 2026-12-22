@@ -2,6 +2,7 @@
 import { createApp, h, ref } from 'vue'
 import { mockIPC } from '@tauri-apps/api/mocks'
 import PromptBar from '@/components/ai/PromptBar.vue'
+import ConversationPreview from './ConversationPreview.vue'
 import MiniChatSurface from '@/components/mini/MiniChatSurface.vue'
 import { emptyMiniSnapshot } from '@/services/miniChat/types'
 import '@/styles/mini-chat.css'
@@ -28,6 +29,7 @@ mockIPC((command, args) => {
   throw new Error(`Unexpected fixture command: ${command}`)
 })
 Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+  configurable: true,
   value: async () => {
     const context = new AudioContext()
     const response = await fetch(`/tests/fixtures/audio-triggers/${source.value}.wav`)
@@ -49,6 +51,7 @@ Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
 createApp({
   setup() {
     const input = ref('')
+    if (new URLSearchParams(location.search).has('conversation')) return () => h(ConversationPreview)
     if (new URLSearchParams(location.search).has('mini')) {
       const snapshot = { ...emptyMiniSnapshot(), sessionId: 'synthetic-mini-session' }
       return () => h(MiniChatSurface, { snapshot, onAction: () => undefined })

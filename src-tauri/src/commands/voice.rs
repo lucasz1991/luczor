@@ -65,6 +65,8 @@ struct RuntimeState {
 pub struct LocalSttPayload {
     pub base64: String,
     pub language: Option<String>,
+    #[serde(default)]
+    pub conversation: bool,
 }
 
 #[derive(Debug, Serialize)]

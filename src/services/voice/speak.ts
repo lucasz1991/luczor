@@ -10,13 +10,44 @@ import {
 } from './readAlong'
 import { createSpeechSource, speechChunkEnd, type SpeechSource } from './speechSource'
 import { prepareSpokenText } from './spokenText'
+import { trimSpeechLead } from './speechLead'
 
-type SpeechSession = { controller: AbortController; stopAudio?: () => void; readAlongOwner: number }
+export type SpeechPlayback = {
+  key: string
+  /** Original source text up to the last fully played WAV, without guessing word times. */
+  played: string
+  pending: string
+  phase: 'playing' | 'completed' | 'interrupted'
+}
+
+type SpeechSession = {
+  controller: AbortController
+  readAlongOwner: number
+  paused: boolean
+  pauseAudio?: () => void
+  resumeAudio?: () => void
+  stopAudio?: () => void
+  report: (phase: SpeechPlayback['phase'], confirmedEnd?: number) => void
+}
 let active: SpeechSession | null = null
 let suspensionDepth = 0
 
 function current(session: SpeechSession): boolean {
   return active === session && !session.controller.signal.aborted
+}
+
+/** Hold the current owner, including a clip still being synthesized. */
+export function pauseSpeechPlayback(): void {
+  if (!active || active.paused) return
+  active.paused = true
+  active.pauseAudio?.()
+}
+
+/** A rejected interruption can resume the same clip after rechecking consent. */
+export function resumeSpeechPlayback(): void {
+  if (!active?.paused) return
+  active.paused = false
+  active.resumeAudio?.()
 }
 
 /** Group sentences/paragraphs into fluent clips with a bounded preparation time. */
@@ -36,6 +67,7 @@ function play(
   volume: number,
   session: SpeechSession,
   sourcePositions: number[],
+  permitted: () => Promise<boolean>,
   playbackRate = 1
 ): Promise<void> {
   if (!current(session)) return Promise.resolve()
@@ -54,6 +86,8 @@ function play(
     let settled = false
     let frame: number | undefined
     let playing = false
+    let started = false
+    let attempt = 0
     const updatePosition = () => {
       if (current(session) && playing)
         updateReadAlong(
@@ -85,6 +119,8 @@ function play(
       playing = false
       stopFrames()
       session.stopAudio = undefined
+      session.pauseAudio = undefined
+      session.resumeAudio = undefined
       audio.pause()
       audio.removeAttribute('src')
       audio.load()
@@ -93,20 +129,30 @@ function play(
       else resolve()
     }
     session.stopAudio = () => finish()
-    audio.onended = () => finish()
+    audio.onended = () => {
+      if (settled || !current(session)) return
+      // Commit here, before promise resolution. A stop in this same event
+      // loop turn must include the last real completion, never a prefetch.
+      session.report('playing', sourcePositions.at(-1))
+      finish()
+    }
     audio.onerror = () => finish(new Error('Audio-Wiedergabe fehlgeschlagen.'))
     audio.onplaying = () => {
-      if (current(session)) {
+      if (!settled && current(session) && !session.paused) {
         setStatus('speaking')
         playing = true
         stopFrames()
         tick()
+        if (!started) {
+          started = true
+          session.report('playing')
+        }
       }
     }
     audio.onwaiting = () => {
       playing = false
       stopFrames()
-      if (current(session)) {
+      if (!settled && current(session)) {
         setStatus('thinking')
         updateReadAlong(session.readAlongOwner, 'waiting')
       }
@@ -116,18 +162,48 @@ function play(
     }
     audio.ontimeupdate = updatePosition
     audio.ondurationchange = updatePosition
-    try {
-      void audio.play().catch(() => finish(new Error('Audio-Wiedergabe konnte nicht gestartet werden.')))
-    } catch {
-      finish(new Error('Audio-Wiedergabe konnte nicht gestartet werden.'))
+    const start = () => {
+      if (settled || !current(session) || session.paused) return
+      const owner = ++attempt
+      const failed = () => {
+        // pause() rejects a pending play() promise. Its eventual rejection
+        // must not kill a subsequent resume or a new playback session.
+        if (owner === attempt) finish(new Error('Audio-Wiedergabe konnte nicht gestartet werden.'))
+      }
+      try {
+        void audio.play().catch(failed)
+      } catch {
+        failed()
+      }
     }
+    session.pauseAudio = () => {
+      attempt++
+      playing = false
+      stopFrames()
+      audio.pause()
+      updateReadAlong(session.readAlongOwner, 'waiting')
+    }
+    session.resumeAudio = () => {
+      const owner = ++attempt
+      void permitted().then(
+        allowed => {
+          if (allowed && owner === attempt) start()
+        },
+        () => {
+          if (owner === attempt) finish(new Error('Audio-Wiedergabe konnte nicht freigegeben werden.'))
+        }
+      )
+    }
+    start()
   })
 }
 
 function cancelSession(session: SpeechSession | null): void {
-  session?.controller.abort()
-  session?.stopAudio?.()
-  if (session) endReadAlong(session.readAlongOwner)
+  if (!session) return
+  session.controller.abort()
+  session.stopAudio?.()
+  session.report('interrupted')
+  endReadAlong(session.readAlongOwner)
 }
 
 export type SpeakOptions = {
@@ -137,6 +213,10 @@ export type SpeakOptions = {
   key?: string
   voiceId?: string
   source?: SpeechSource
+  conversation?: boolean
+  startPaused?: boolean
+  onPlayback?: (progress: SpeechPlayback) => void
+  onFirstClip?: (stage: 'tts_request' | 'tts_audio') => void
   /** Revalidate settings, scope and local-content consent before each request/playback. */
   beforeChunk?: () => boolean | Promise<boolean>
 }
@@ -147,13 +227,33 @@ export async function streamSpeak(text: string, opts: SpeakOptions = {}): Promis
   if (suspensionDepth > 0) {
     throw new LuczorApiError(0, 'Die Server-Einstellungen werden gespeichert. Bitte danach erneut sprechen lassen.')
   }
-  if (opts.signal?.aborted) return 'cancelled'
+  if (opts.signal?.aborted || opts.source?.cancelled) return 'cancelled'
   if (!opts.source && !text?.trim()) return 'completed'
-  const source = opts.source ?? createSpeechSource(text, { complete: true, key: opts.key })
+  const source =
+    opts.source ?? createSpeechSource(text, { complete: true, key: opts.key, conversation: opts.conversation })
   cancelSession(active)
+  let playedUntil = 0
+  let reportedEnd = false
   const session: SpeechSession = {
     controller: new AbortController(),
     readAlongOwner: beginReadAlong(source.snapshot().key, source.snapshot().text),
+    paused: !!opts.startPaused,
+    report(phase, confirmedEnd) {
+      if (!opts.onPlayback || reportedEnd) return
+      reportedEnd = phase !== 'playing'
+      const snapshot = source.snapshot()
+      if (confirmedEnd !== undefined) playedUntil = Math.max(playedUntil, confirmedEnd)
+      try {
+        opts.onPlayback({
+          key: snapshot.key || opts.key || '',
+          played: snapshot.text.slice(0, playedUntil),
+          pending: snapshot.text.slice(playedUntil),
+          phase,
+        })
+      } catch {
+        // A consumer must not prevent cancellation, media cleanup or URL revocation.
+      }
+    },
   }
   active = session
   setStatus('thinking')
@@ -192,6 +292,7 @@ export async function streamSpeak(text: string, opts: SpeakOptions = {}): Promis
       }
       return current(session)
     }
+    let firstClip = true
     const prepareNext = async () => {
       while (!pieces.length && current(session)) {
         const part = await source.next(session.controller.signal)
@@ -226,12 +327,16 @@ export async function streamSpeak(text: string, opts: SpeakOptions = {}): Promis
       }
       const part = pieces.shift()
       if (!part || !(await permitted())) return null
+      if (firstClip) opts.onFirstClip?.('tts_request')
       const clip = await serverTts(part.text, config, {
         speed: v2 ? 1 : rate,
         signal: session.controller.signal,
         ...(voiceId ? { voiceId } : {}),
       })
-      return { clip, sourcePositions: part.sourcePositions }
+      const audio = firstClip && opts.conversation ? await trimSpeechLead(clip) : clip
+      if (firstClip && current(session)) opts.onFirstClip?.('tts_audio')
+      firstClip = false
+      return { clip: audio, sourcePositions: part.sourcePositions }
     }
     // Both outcomes are observed immediately, including a failed or cancelled prefetch.
     const next = () =>
@@ -250,8 +355,9 @@ export async function streamSpeak(text: string, opts: SpeakOptions = {}): Promis
       if (!(await permitted())) return 'cancelled'
       updateReadAlong(session.readAlongOwner, 'preparing', result.value.sourcePositions[0])
       pending = next()
-      await play(result.value.clip, volume, session, result.value.sourcePositions, v2 ? rate : 1)
+      await play(result.value.clip, volume, session, result.value.sourcePositions, permitted, v2 ? rate : 1)
     }
+    if (current(session)) session.report('completed')
     return current(session) ? 'completed' : 'cancelled'
   } catch (error) {
     if (!current(session)) return 'cancelled'
@@ -268,12 +374,11 @@ export async function streamSpeak(text: string, opts: SpeakOptions = {}): Promis
     }
     throw safeError
   } finally {
-    const wasCurrent = active === session
     unsubscribe()
     session.controller.signal.removeEventListener('abort', abort)
     opts.signal?.removeEventListener('abort', callerAbort)
     cancelSession(session)
-    if (wasCurrent) {
+    if (active === session) {
       active = null
       setStatus('idle')
     }
@@ -281,9 +386,10 @@ export async function streamSpeak(text: string, opts: SpeakOptions = {}): Promis
 }
 
 export function stopSpeak(): void {
-  cancelSession(active)
+  const session = active
   active = null
-  setStatus('idle')
+  cancelSession(session)
+  if (!active) setStatus('idle')
 }
 
 /** Block new snapshots during an API identity update that writes URL and key separately. */

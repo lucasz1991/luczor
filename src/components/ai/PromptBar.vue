@@ -32,6 +32,7 @@ const props = withDefaults(
     recording?: boolean
     listening?: boolean
     voiceBusy?: boolean
+    dialogControl?: { open: boolean; disabled: boolean }
     placeholder?: string
     contextLabel?: string
     commands?: SearchItem[]
@@ -39,6 +40,7 @@ const props = withDefaults(
   {
     placeholder: 'Was möchtest du als Nächstes tun?',
     commands: () => [],
+    dialogControl: undefined,
     contextLabel: '',
     externalAllowed: true,
     claudeAvailable: false,
@@ -68,6 +70,7 @@ const emit = defineEmits<{
   listen: []
   'voice-start': [mode: 'push_to_talk' | 'hands_free']
   'voice-stop': []
+  'dialog-toggle': []
   context: []
   command: [id: string]
 }>()
@@ -327,6 +330,29 @@ defineExpose({ focus: () => field.value?.focus() })
           />
         </div>
         <div>
+          <button
+            v-if="dialogControl"
+            type="button"
+            class="ai-button dialog-trigger"
+            :disabled="dialogControl.disabled && !dialogControl.open"
+            title="Gesprächsmodus öffnen"
+            aria-label="Gesprächsmodus öffnen"
+            :aria-expanded="dialogControl.open"
+            @click="emit('dialog-toggle')"
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path d="M2 7v2M5 4v8M8 1.8v12.4M11 5v6M14 7v2" /></svg
+            ><span>Gespräch</span>
+          </button>
           <button
             type="button"
             class="ai-icon-button"

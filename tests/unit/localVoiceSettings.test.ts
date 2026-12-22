@@ -166,6 +166,20 @@ describe('visible and runtime voice settings share one contract', () => {
 })
 
 describe('local speech input readiness is independent of server speech output', () => {
+  it.each(['whisper_local', 'whisper_rs'])('opts into conversational STT only per call for %s', async engine => {
+    fake.settings.set('voice_stt_engine', engine)
+    fake.invoke.mockImplementation(async (command: string) =>
+      command === 'voice_runtime_status' ? status(true, false) : { text: ' Fünf. ' }
+    )
+    const command = engine === 'whisper_rs' ? 'local_stt_rs' : 'local_stt'
+    await expect(localStt('dialog', 'de-DE', { conversation: true })).resolves.toBe('Fünf.')
+    expect(fake.invoke).toHaveBeenCalledWith(command, {
+      payload: { base64: 'dialog', language: 'de-DE', conversation: true },
+    })
+    await localStt('diktat', 'de')
+    expect(fake.invoke).toHaveBeenCalledWith(command, { payload: { base64: 'diktat', language: 'de' } })
+  })
+
   it('uses ready STT without downloading Piper even when the combined runtime is incomplete', async () => {
     fake.invoke.mockImplementation(async (command: string) =>
       command === 'voice_runtime_status' ? status(true, false) : { text: ' Hallo Welt ' }

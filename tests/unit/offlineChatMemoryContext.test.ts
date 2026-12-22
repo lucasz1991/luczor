@@ -50,21 +50,23 @@ const app = readFileSync('src/App.vue', 'utf8')
 const start = app.indexOf('captured.principalId = await resolveWorkspacePrincipalId()')
 const end = app.indexOf('executionGate.assert(execution)', start)
 const binding = ts.transpileModule(
-  `async function capturePrincipal() {
-  const captured = { principalId: '', memoryPrincipalId: '' }
+  `async function capturePrincipal(dialog) {
+  const captured = { principalId: '', memoryPrincipalId: '', dialog }
   ${app.slice(start, end)}
   return captured
 }
 capturePrincipal`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
 ).outputText
-const capturePrincipal = () =>
+const stopConversation = vi.fn()
+const capturePrincipal = (dialog?: { principalId: string }) =>
   (
     runInNewContext(binding, {
+      voiceConversation: { stop: stopConversation },
       resolveWorkspacePrincipalId: mocks.workspacePrincipal,
       getVerifiedAccountSnapshot: mocks.account,
-    }) as () => Promise<{ principalId: string; memoryPrincipalId: string }>
-  )()
+    }) as (dialog?: { principalId: string }) => Promise<{ principalId: string; memoryPrincipalId: string }>
+  )(dialog)
 
 describe('offline App memory contract', () => {
   afterEach(() => vi.unstubAllGlobals())
@@ -121,6 +123,13 @@ describe('offline App memory contract', () => {
       })
     ).toEqual([])
     expect(mocks.fetch).not.toHaveBeenCalled()
+  })
+
+  it('ends a conversation before admitting a transcript under a different principal', async () => {
+    await expect(capturePrincipal({ principalId: 'old-account' })).resolves.toBeUndefined()
+    expect(stopConversation).toHaveBeenCalledOnce()
+    expect(mocks.account).not.toHaveBeenCalled()
+    expect(mocks.files.size).toBe(0)
   })
 
   it('does not treat failed account verification as permission to capture into the offline namespace', async () => {

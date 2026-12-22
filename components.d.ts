@@ -41,6 +41,7 @@ declare module 'vue' {
     CodeBlock: typeof import('./src/components/ai/CodeBlock.vue')['default']
     ContextCards: typeof import('./src/components/ai/ContextCards.vue')['default']
     ContextInspector: typeof import('./src/components/ContextInspector.vue')['default']
+    ConversationBar: typeof import('./src/components/ai/ConversationBar.vue')['default']
     CreateProjectDialog: typeof import('./src/components/projects/CreateProjectDialog.vue')['default']
     DeleteProjectDialog: typeof import('./src/components/projects/DeleteProjectDialog.vue')['default']
     DesktopControlSettings: typeof import('./src/components/settings/DesktopControlSettings.vue')['default']

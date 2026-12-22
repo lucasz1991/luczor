@@ -110,6 +110,9 @@ describe('voice WAV encoding', () => {
     const samples = new Float32Array([0, 3, 6, 9, 12, 15])
 
     expect([...resampleMono(samples, 6, 2)]).toEqual([3, 12])
+    expect([...resampleMono(samples.subarray(0, 5), 48000)]).toEqual([3, 10.5])
+    expect([...resampleMono(samples.subarray(0, 4), 48000)]).toEqual([3])
+    expect([...resampleMono(new Float32Array([0.75]), 48000)]).toEqual([0.75])
   })
 
   it('writes 16 kHz mono headers by default', () => {
