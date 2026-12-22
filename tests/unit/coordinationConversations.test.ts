@@ -70,6 +70,26 @@ beforeEach(async () => {
   })
 })
 describe('append-only cross-device conversations', () => {
+  it('discards late message pages when the project was deleted during the request', async () => {
+    mock.request.mockImplementation(async (path: string) => {
+      if (path === '/conversations') return { data: [{ external_id: chatId, revision: 1 }] }
+      mock.state.projects = []
+      mock.state.conversations = []
+      return {
+        data: {
+          revision: 1,
+          messages: [{ id: messageId, role: 'assistant', content: 'Late result', created_at: 20 }],
+          next_cursor: null,
+        },
+      }
+    })
+    await syncConversations()
+    expect(mock.state.projects).toEqual([])
+    expect(mock.state.messages).toEqual([])
+    expect(mock.state.conversations).toEqual([])
+    expect(mock.save).not.toHaveBeenCalled()
+  })
+
   it('terminates an empty backend page whose cursor stays unchanged', async () => {
     await syncConversations()
     expect(mock.request).toHaveBeenCalledTimes(2)

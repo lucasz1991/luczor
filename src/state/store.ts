@@ -1,5 +1,5 @@
 // src/state/store.ts
-import { reactive } from 'vue'
+import { reactive, toRef, type Ref } from 'vue'
 import { DEFAULT_STATE } from '@/state/defaults'
 import type * as AppTypes from '@/state/types'
 import { migrateConversations } from '@/services/chatConversations'
@@ -68,6 +68,49 @@ function ensurePendingBucket(projectId: AppTypes.Id): AppTypes.PendingToolCall[]
   return bucket
 }
 
+/** Undo only this project's removal. Other chats can still receive messages while a save is pending. */
+function detachProjectRecords(projectId: AppTypes.Id): () => void {
+  const restore: Array<() => void> = []
+  function detach<Item>(items: Ref<Item[] | undefined>, matches: (item: Item) => boolean) {
+    const removed = new Map<number, Item>()
+    const kept = items.value?.filter((item, index) => {
+      if (!matches(item)) return true
+      removed.set(index, item)
+      return false
+    })
+    if (!removed.size) return
+    items.value = kept
+    restore.push(() => {
+      const current = [...(items.value ?? [])]
+      for (const [index, item] of removed) current.splice(index, 0, item)
+      items.value = current
+    })
+  }
+
+  // Remove the project first and restore it last so migration cannot recreate its initial chat.
+  const belongs = (item: { projectId: string | null }) => item?.projectId === projectId
+  detach(toRef(state, 'projects'), project => project.id === projectId)
+  detach(toRef(state, 'messages'), belongs)
+  detach(toRef(state, 'conversations'), belongs)
+  detach(toRef(state, 'todos'), belongs)
+  detach(toRef(state, 'todoSteps'), belongs)
+  detach(toRef(state, 'projectMemories'), belongs)
+  detach(toRef(state.global, 'memories'), belongs)
+  detach(toRef(state, 'summaries'), belongs)
+  detach(toRef(state, 'toolArtifacts'), belongs)
+
+  const calls = getSafeRecordValue(state.pending.toolCallsByProject, projectId)
+  const selections = state.global.ui?.lastConversationByProject
+  const selection = selections && getSafeRecordValue(selections, projectId)
+  deleteSafeRecordValue(state.pending.toolCallsByProject, projectId)
+  if (selections) deleteSafeRecordValue(selections, projectId)
+  return () => {
+    if (calls) setSafeRecordValue(state.pending.toolCallsByProject, projectId, calls)
+    if (selections && selection) setSafeRecordValue(selections, projectId, selection)
+    for (const undo of restore.reverse()) undo()
+  }
+}
+
 /* =========================================================
  * Message factories
  * ========================================================= */
@@ -134,6 +177,7 @@ export const mutations = {
     state.todos = fresh.todos ?? []
     state.todoSteps = fresh.todoSteps ?? []
     state.projectMemories = fresh.projectMemories ?? []
+    state.toolArtifacts = fresh.toolArtifacts
 
     state.summaries = fresh.summaries ?? []
 
@@ -228,16 +272,40 @@ export const mutations = {
   rollbackProjectCreation(projectId: AppTypes.Id) {
     if (state.global.ui?.lastProjectId === projectId)
       throw new Error('Das aktive Projekt kann nicht als unbestätigt verworfen werden.')
-    state.projects = state.projects.filter(project => project.id !== projectId)
-    state.messages = state.messages.filter(message => message.projectId !== projectId)
-    state.conversations = state.conversations?.filter(chat => chat.projectId !== projectId)
-    state.todos = state.todos.filter(item => item?.projectId !== projectId)
-    state.todoSteps = state.todoSteps.filter(item => item?.projectId !== projectId)
-    state.projectMemories = state.projectMemories.filter(item => item?.projectId !== projectId)
-    state.summaries = state.summaries.filter(summary => summary.projectId !== projectId)
-    deleteSafeRecordValue(state.pending.toolCallsByProject, projectId)
-    if (state.global.ui?.lastConversationByProject)
-      deleteSafeRecordValue(state.global.ui.lastConversationByProject, projectId)
+    detachProjectRecords(projectId)
+  },
+
+  /** The caller selects an accessible fallback, or leaves it unset if no other project is visible. */
+  deleteProject(projectId: AppTypes.Id, fallbackId?: AppTypes.Id): () => void {
+    const project = state.projects.find(item => item.id === projectId)
+    if (!isSafeRecordKey(projectId) || !project || project.archivedAt || project.kind === 'standalone-chat')
+      throw new Error('Das Projekt ist nicht verfügbar.')
+    if (
+      fallbackId !== undefined &&
+      (!isSafeRecordKey(fallbackId) ||
+        fallbackId === projectId ||
+        !state.projects.some(item => item.id === fallbackId && !item.archivedAt))
+    )
+      throw new Error('Das nächste Projekt ist nicht verfügbar.')
+
+    ensureGlobalUi()
+    const previousId = state.global.ui!.lastProjectId
+    const nextId = fallbackId ?? uid()
+    if (fallbackId === undefined) {
+      this.addProject({ id: nextId, name: 'Chat ohne Projekt', kind: 'standalone-chat' }, false)
+      this.renameConversation(nextId, this.getActiveConversationId(nextId), 'Neuer Chat')
+    }
+    // Synchronous watchers must always see a valid selection, including during rollback.
+    state.global.ui!.lastProjectId = nextId
+    const restore = detachProjectRecords(projectId)
+    let restored = false
+    return () => {
+      if (restored) return
+      restored = true
+      restore()
+      if (state.global.ui?.lastProjectId === nextId) state.global.ui.lastProjectId = previousId
+      if (fallbackId === undefined) detachProjectRecords(nextId)
+    }
   },
 
   touchProject(projectId: AppTypes.Id) {
@@ -270,7 +338,6 @@ export const mutations = {
    * Messages
    * ----------------------------- */
   getProjectMessages(projectId: AppTypes.Id, opts?: { includeHidden?: boolean }): AppTypes.Message[] {
-    ensureProjectExists(projectId)
     const includeHidden = opts?.includeHidden ?? false
 
     return state.messages
@@ -280,7 +347,7 @@ export const mutations = {
   },
 
   getActiveConversationId(projectId: AppTypes.Id): AppTypes.Id {
-    ensureProjectExists(projectId)
+    if (!state.projects.some(project => project.id === projectId)) return ''
     migrateConversations(state)
     return getSafeRecordValue(state.global.ui!.lastConversationByProject!, projectId) ?? ''
   },
@@ -300,6 +367,7 @@ export const mutations = {
     title = 'Neuer Chat',
     settings?: AppTypes.ConversationSettings
   ): AppTypes.Conversation {
+    ensureProjectExists(projectId)
     this.getActiveConversationId(projectId)
     const timestamp = now()
     const chat: AppTypes.Conversation = {

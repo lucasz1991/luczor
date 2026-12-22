@@ -851,13 +851,19 @@ fn verify_expected_binding(
     }
 }
 
-fn workspaces_overlap(left: &Path, right: &Path) -> bool {
-    #[cfg(windows)]
-    let (left, right) = (
-        PathBuf::from(left.to_string_lossy().to_lowercase()),
-        PathBuf::from(right.to_string_lossy().to_lowercase()),
+pub(super) fn workspaces_overlap(left: &Path, right: &Path) -> bool {
+    workspace_contains(left, right) || workspace_contains(right, left)
+}
+
+pub(super) fn workspace_contains(root: &Path, path: &Path) -> bool {
+    // Both platforms commonly use case-insensitive volumes. Compare path
+    // components so an unrelated sibling with a shared name prefix is allowed.
+    #[cfg(any(windows, target_os = "macos"))]
+    let (root, path) = (
+        PathBuf::from(root.to_string_lossy().to_lowercase()),
+        PathBuf::from(path.to_string_lossy().to_lowercase()),
     );
-    left.starts_with(&right) || right.starts_with(&left)
+    path.starts_with(root)
 }
 
 pub(crate) fn find_codex() -> Option<PathBuf> {
@@ -1704,7 +1710,7 @@ mod tests {
             Path::new("project"),
             Path::new("project-other")
         ));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         assert!(workspaces_overlap(
             Path::new("PROJECT"),
             Path::new("project/src")

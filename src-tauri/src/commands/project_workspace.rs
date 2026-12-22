@@ -59,6 +59,7 @@ pub struct WorkspaceBinding {
     principal_id: String,
     project_id: String,
     root_path: String,
+    supports_directory_deletion: bool,
     display_name: String,
     is_git_repository: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +79,8 @@ impl WorkspaceBinding {
             principal_id: bound.principal_id.clone(),
             project_id: bound.project_id.clone(),
             root_path: bound.root_path.to_string_lossy().to_string(),
+            // Older clients ignore unknown unbind fields even on a validation-only call.
+            supports_directory_deletion: true,
             display_name: bound.display_name.clone(),
             is_git_repository: git_root.is_some(),
             git_root_path: git_root.map(|path| path.to_string_lossy().to_string()),
@@ -103,10 +106,25 @@ pub struct WorkspaceIdentityPayload {
     project_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceUnbindPayload {
+    principal_id: String,
+    project_id: String,
+    #[serde(default)]
+    delete_directory: bool,
+    #[serde(default)]
+    validate_only: bool,
+    expected_root_path: Option<String>,
+    expected_workspace_updated_at: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceUnbindResult {
     removed: bool,
+    directory_validated: bool,
+    directory_deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -371,25 +389,251 @@ pub async fn project_workspace_get(
 pub async fn project_workspace_unbind(
     window: crate::commands::CallerWebview,
     app: AppHandle,
-    payload: WorkspaceIdentityPayload,
+    payload: WorkspaceUnbindPayload,
 ) -> Result<WorkspaceUnbindResult, String> {
     ensure_main_webview(&window)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _workspace = mutation_guard()?;
-        let connection = open_database(&app)?;
-        validate_identity(&payload.principal_id, &payload.project_id)?;
-        let removed = connection
-            .execute(
-                "DELETE FROM project_workspace_bindings WHERE principal_id = ?1 AND project_id = ?2",
-                params![payload.principal_id, payload.project_id],
+        let mut connection = open_database(&app)?;
+        unbind_workspace(&mut connection, &payload, |root| {
+            let paths = app.path();
+            let home = paths
+                .home_dir()
+                .ok()
+                .and_then(|path| path.canonicalize().ok())
+                .ok_or("Benutzerordner nicht ermittelbar.")?;
+            let app_data = paths
+                .app_data_dir()
+                .ok()
+                .and_then(|path| path.canonicalize().ok())
+                .ok_or("App-Ordner nicht ermittelbar.")?;
+            validate_deletion_target(
+                root,
+                &app_data,
+                [
+                    paths.desktop_dir(),
+                    paths.document_dir(),
+                    paths.download_dir(),
+                    paths.audio_dir(),
+                    paths.picture_dir(),
+                    paths.video_dir(),
+                    paths.public_dir(),
+                    paths.config_dir(),
+                    paths.data_dir(),
+                    paths.local_data_dir(),
+                    paths.temp_dir(),
+                    paths.resource_dir(),
+                    paths.app_local_data_dir(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.canonicalize().ok())
+                .chain([home]),
             )
-            .map_err(db_error)?
-            > 0;
-        if removed{super::execution::revoke_project_scopes(&payload.project_id)?;}
-        Ok(WorkspaceUnbindResult { removed })
+        })
     })
     .await
     .map_err(|error| format!("Workspace unbind task failed: {error}"))?
+}
+
+// Only the main webview reaches this path. Model tools remain restricted to
+// non-recursive removal of individual items below the workspace root.
+fn unbind_workspace(
+    connection: &mut Connection,
+    payload: &WorkspaceUnbindPayload,
+    validate_target: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<WorkspaceUnbindResult, String> {
+    validate_identity(&payload.principal_id, &payload.project_id)?;
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_error)?;
+    let directory = if payload.delete_directory {
+        let changed = "Die Zuordnung des Projektordners hat sich geändert. Bitte erneut prüfen.";
+        let bound =
+            get_workspace(&tx, &payload.principal_id, &payload.project_id)?.ok_or(changed)?;
+        validate_expected_workspace(
+            &bound,
+            payload.expected_root_path.as_deref().ok_or(changed)?,
+            payload.expected_workspace_updated_at.ok_or(changed)?,
+        )
+        .map_err(|_| changed)?;
+        let root = validate_bound_root(&bound.root_path)
+            .map_err(|_| "Der Projektordner ist nicht verfügbar oder wurde umgeleitet.")?;
+        let lease = super::codex::acquire_workspace_lease(&root, true).map_err(|_| {
+            "Der Projektordner wird noch verwendet. Bitte zuerst laufende Arbeiten beenden."
+        })?;
+        validate_target(&root)?;
+        check_other_bindings(&tx, &bound)?;
+        Some((root, lease))
+    } else {
+        None
+    };
+    if payload.validate_only {
+        return Ok(WorkspaceUnbindResult {
+            removed: false,
+            directory_validated: directory.is_some(),
+            directory_deleted: false,
+        });
+    }
+
+    let removed = tx
+        .execute(
+            "DELETE FROM project_workspace_bindings WHERE principal_id = ?1 AND project_id = ?2",
+            params![payload.principal_id, payload.project_id],
+        )
+        .map_err(db_error)?
+        > 0;
+    if removed {
+        super::execution::revoke_project_scopes(&payload.project_id)?;
+    }
+    if let Some((root, _lease)) = &directory {
+        // Use the canonical database path, never a caller-provided path. A
+        // filesystem failure rolls back the binding so the user can retry.
+        validate_bound_root(root)
+            .map_err(|_| "Der Projektordner wurde zwischenzeitlich geändert.")?;
+        fs::remove_dir_all(root).map_err(|error| {
+            format!("Der Projektordner konnte nicht vollständig gelöscht werden. {error}")
+        })?;
+    }
+    tx.commit().map_err(db_error)?;
+    Ok(WorkspaceUnbindResult {
+        removed,
+        directory_validated: directory.is_some(),
+        directory_deleted: directory.is_some(),
+    })
+}
+
+fn check_other_bindings(connection: &Connection, bound: &BoundWorkspace) -> Result<(), String> {
+    // Repository indexes use this same database, but their table is only
+    // initialized once a graph has been requested.
+    let mut sql = "SELECT root_path FROM project_workspace_bindings
+                   WHERE principal_id <> ?1 OR project_id <> ?2"
+        .to_owned();
+    if connection
+        .table_exists(None, "repository_bindings")
+        .map_err(db_error)?
+    {
+        sql.push_str(
+            " UNION ALL SELECT root_path FROM repository_bindings
+                       WHERE root_path <> '' AND (principal_id <> ?1 OR project_id <> ?2)",
+        );
+    }
+    let mut statement = connection.prepare(&sql).map_err(db_error)?;
+    let others = statement
+        .query_map(params![bound.principal_id, bound.project_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(db_error)?;
+    for path in others {
+        if super::codex::workspaces_overlap(&bound.root_path, Path::new(&path.map_err(db_error)?)) {
+            return Err("Der Ordner überschneidet sich mit einem anderen Projekt und kann nicht gelöscht werden.".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_deletion_target(
+    root: &Path,
+    app_data: &Path,
+    protected: impl IntoIterator<Item = PathBuf>,
+) -> Result<(), String> {
+    if super::codex::workspaces_overlap(root, app_data) {
+        return Err("Der Luczor-Datenordner ist geschützt.".into());
+    }
+    let blocked = "Dieser System- oder Benutzerordner ist geschützt.";
+    if root.parent().is_none()
+        || protected
+            .into_iter()
+            .any(|path| super::codex::workspace_contains(root, &path))
+    {
+        return Err(blocked.into());
+    }
+    let mut names = root.components().filter_map(|part| match part {
+        Component::Normal(name) => Some(name.to_string_lossy().to_lowercase()),
+        _ => None,
+    });
+    let first = names.next().ok_or(blocked)?;
+    #[cfg(windows)]
+    let system = matches!(
+        first.as_str(),
+        "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "$recycle.bin"
+            | "system volume information"
+            | "recovery"
+    );
+    #[cfg(not(windows))]
+    let system = matches!(
+        first.as_str(),
+        "bin"
+            | "boot"
+            | "dev"
+            | "etc"
+            | "lib"
+            | "lib64"
+            | "proc"
+            | "sbin"
+            | "sys"
+            | "usr"
+            | "system"
+            | "library"
+            | "applications"
+    );
+    if system
+        || (matches!(first.as_str(), "home" | "users") && names.clone().count() < 2)
+        || std::iter::once(first)
+            .chain(names)
+            .any(|name| matches!(name.as_str(), ".ssh" | ".gnupg" | ".aws" | ".git"))
+    {
+        return Err(blocked.into());
+    }
+    // remove_dir_all does not follow symlinks. Unix mount points, however,
+    // are ordinary directories to it and must be excluded before removal.
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = fs::read("/proc/self/mountinfo").map_err(|_| blocked)?;
+        if contains_mount(root, &String::from_utf8_lossy(&mounts)) {
+            return Err("Der Projektordner enthält ein eingebundenes Dateisystem.".into());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = fs::metadata(root.parent().ok_or(blocked)?)
+            .map_err(|_| blocked)?
+            .dev();
+        for item in WalkBuilder::new(root)
+            .standard_filters(false)
+            .follow_links(false)
+            .build()
+        {
+            let item = item.map_err(|_| blocked)?;
+            if item.file_type().is_some_and(|ty| ty.is_dir())
+                && item.metadata().map_err(|_| blocked)?.dev() != device
+            {
+                return Err("Der Projektordner enthält ein eingebundenes Dateisystem.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn contains_mount(root: &Path, mountinfo: &str) -> bool {
+    // Field five in mountinfo includes same-device bind mounts.
+    let escaped = root
+        .to_string_lossy()
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\n', "\\012")
+        .replace('\t', "\\011");
+    mountinfo
+        .lines()
+        .filter_map(|line| line.split_ascii_whitespace().nth(4))
+        .filter_map(|path| path.strip_prefix(escaped.as_str()))
+        .any(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 #[tauri::command]
@@ -2271,6 +2515,7 @@ mod tests {
         );
         assert_eq!(serialized["isGitRepository"], false);
         assert_eq!(serialized["status"], "ready");
+        assert_eq!(serialized["supportsDirectoryDeletion"], true);
         assert!(serialized.get("workspaceId").is_none());
         assert!(serialized.get("gitRootPath").is_none());
         assert!(validate_expected_workspace(
@@ -2296,6 +2541,205 @@ mod tests {
         assert_eq!(workspace_status(&root_a), "missing");
 
         fs::remove_dir_all(root_b).expect("cleanup b");
+    }
+
+    fn deletion_fixture(root: &Path) -> (Connection, WorkspaceUnbindPayload) {
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&connection).unwrap();
+        let bound = bind_workspace(&mut connection, "owner", "delete-test", root).unwrap();
+        let payload = serde_json::from_value(serde_json::json!({
+            "principalId": "owner",
+            "projectId": "delete-test",
+            "deleteDirectory": true,
+            "expectedRootPath": bound.root_path,
+            "expectedWorkspaceUpdatedAt": bound.updated_at,
+        }))
+        .unwrap();
+        (connection, payload)
+    }
+
+    fn validate_test_root(root: &Path) -> Result<(), String> {
+        assert!(root.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("luczor-workspace-"));
+        validate_deletion_target(root, &root.with_file_name("app-data"), [])
+    }
+
+    #[test]
+    fn unbind_without_opt_in_keeps_the_directory_and_all_contents() {
+        let root = temporary_workspace("keep");
+        let (mut connection, _) = deletion_fixture(&root);
+        fs::write(root.join("file.txt"), "keep").unwrap();
+        let payload = serde_json::from_value(serde_json::json!({
+            "principalId": "owner",
+            "projectId": "delete-test",
+        }))
+        .unwrap();
+        let result = unbind_workspace(&mut connection, &payload, |_| {
+            panic!("unexpected directory access")
+        })
+        .unwrap();
+        assert!(result.removed && !result.directory_validated && !result.directory_deleted);
+        assert!(get_workspace(&connection, "owner", "delete-test")
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deleting_requires_explicit_confirmation_and_preserves_unrelated_bindings() {
+        let root = temporary_workspace("remove");
+        let other = temporary_workspace("retain");
+        let (mut connection, mut payload) = deletion_fixture(&root);
+        bind_workspace(&mut connection, "owner", "other", &other).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/.hidden"), "test").unwrap();
+        fs::write(other.join("file.txt"), "other").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, root.join("link")).unwrap();
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(&other, root.join("link"));
+
+        payload.validate_only = true;
+        let result = unbind_workspace(&mut connection, &payload, validate_test_root).unwrap();
+        assert!(!result.removed && result.directory_validated && !result.directory_deleted);
+        assert!(get_workspace(&connection, "owner", "delete-test")
+            .unwrap()
+            .is_some());
+        assert!(root.join("nested/.hidden").is_file());
+        payload.validate_only = false;
+        let result = unbind_workspace(&mut connection, &payload, validate_test_root).unwrap();
+        assert!(result.removed && result.directory_validated && result.directory_deleted);
+        assert!(!root.exists());
+        assert!(get_workspace(&connection, "owner", "delete-test")
+            .unwrap()
+            .is_none());
+        assert!(get_workspace(&connection, "owner", "other")
+            .unwrap()
+            .is_some());
+        assert_eq!(fs::read_to_string(other.join("file.txt")).unwrap(), "other");
+        fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn deletion_rejects_missing_stale_and_shared_workspace_bindings_and_leases() {
+        let root = temporary_workspace("shared");
+        let child = root.join("nested");
+        fs::create_dir(&child).unwrap();
+        let (mut connection, mut payload) = deletion_fixture(&root);
+        let revision = payload.expected_workspace_updated_at.take().unwrap();
+        assert!(unbind_workspace(&mut connection, &payload, validate_test_root).is_err());
+        payload.expected_workspace_updated_at = Some(revision + 1);
+        assert!(unbind_workspace(&mut connection, &payload, validate_test_root).is_err());
+        payload.expected_workspace_updated_at = Some(revision);
+        payload.expected_root_path = Some(child.to_string_lossy().into_owned());
+        assert!(unbind_workspace(&mut connection, &payload, validate_test_root).is_err());
+        payload.expected_root_path = Some(root.to_string_lossy().into_owned());
+        let lease = super::super::codex::acquire_workspace_lease(&child, false).unwrap();
+        assert!(unbind_workspace(&mut connection, &payload, validate_test_root).is_err());
+        drop(lease);
+        assert!(
+            unbind_workspace(&mut connection, &payload, |path| validate_deletion_target(
+                path,
+                &root.with_file_name("app-data"),
+                [child.clone()]
+            ))
+            .is_err()
+        );
+        connection.execute_batch("CREATE TABLE repository_bindings(principal_id TEXT, project_id TEXT, root_path TEXT)").unwrap();
+        connection
+            .execute(
+                "INSERT INTO repository_bindings VALUES ('owner', 'other', ?1)",
+                [child.to_string_lossy()],
+            )
+            .unwrap();
+        assert!(unbind_workspace(&mut connection, &payload, validate_test_root).is_err());
+        connection
+            .execute("DELETE FROM repository_bindings", [])
+            .unwrap();
+        bind_workspace(
+            &mut connection,
+            "another-account",
+            "another-project",
+            &child,
+        )
+        .unwrap();
+        assert!(unbind_workspace(&mut connection, &payload, validate_test_root).is_err());
+        assert!(get_workspace(&connection, "owner", "delete-test")
+            .unwrap()
+            .is_some());
+        assert!(child.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deletion_blocks_critical_paths_and_replaced_roots() {
+        let root = temporary_workspace("protected");
+        let app_data = root.with_file_name("app-data");
+        assert!(validate_deletion_target(root.ancestors().last().unwrap(), &app_data, []).is_err());
+        assert!(validate_deletion_target(&root, &app_data, [root.clone()]).is_err());
+        assert!(validate_deletion_target(&root.join(".ssh"), &app_data, []).is_err());
+        fs::create_dir(root.join("project")).unwrap();
+        assert!(validate_deletion_target(&root.join("project"), &app_data, [root.clone()]).is_ok());
+        fs::remove_dir(root.join("project")).unwrap();
+        let (mut connection, payload) = deletion_fixture(&root);
+        // Change the root after validation. The SQL removal must be rolled back.
+        assert!(unbind_workspace(&mut connection, &payload, |path| {
+            validate_test_root(path)?;
+            fs::remove_dir(path).unwrap();
+            fs::write(path, "replacement").unwrap();
+            Ok(())
+        })
+        .is_err());
+        assert!(unbind_workspace(&mut connection, &payload, validate_test_root).is_err());
+        assert_eq!(fs::read_to_string(&root).unwrap(), "replacement");
+        assert!(get_workspace(&connection, "owner", "delete-test")
+            .unwrap()
+            .is_some());
+        fs::remove_file(root).unwrap();
+    }
+
+    #[test]
+    fn app_data_and_user_guards_allow_normal_projects_and_prefix_siblings() {
+        let home = temporary_workspace("profile");
+        let documents = home.join("Documents");
+        let app_data = home.join("AppData/Luczor");
+        let project = documents.join("Luczor");
+        let sibling = home.join("AppData/Luczor-project");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let validate = |root: &Path| {
+            validate_deletion_target(root, &app_data, [home.clone(), documents.clone()])
+        };
+        assert!(validate(&project).is_ok());
+        assert!(validate(&sibling).is_ok());
+        assert!(validate(&app_data).is_err());
+        assert!(validate(&app_data.join("local-context")).is_err());
+        assert!(validate(app_data.parent().unwrap()).is_err());
+        assert!(validate(&documents).is_err());
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert!(validate(&home.join("APPDATA/luczor")).is_err());
+            assert!(validate(&home.join("documents")).is_err());
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn mount_guard_distinguishes_nested_mounts_from_siblings() {
+        let mounts = "23 22 0:1 / /tmp/my\\040project/data rw - tmpfs tmpfs rw";
+        assert!(contains_mount(Path::new("/tmp/my project"), mounts));
+        assert!(contains_mount(Path::new("/tmp/my project/data"), mounts));
+        assert!(!contains_mount(Path::new("/tmp/my project/dat"), mounts));
+        assert!(!contains_mount(
+            Path::new("/tmp/my project/data/sub"),
+            mounts
+        ));
     }
 
     #[test]

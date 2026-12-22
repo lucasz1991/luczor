@@ -100,6 +100,14 @@ export function closePlaygroundTab(state: ChatPlaygroundState, tabId: string): v
   if (state.activeTabId === tabId) state.activeTabId = state.tabs[Math.max(0, index - 1)]?.id ?? 'files'
 }
 
+export function clearProjectPlaygrounds(projectId: string, conversationIds: string[]): void {
+  for (const conversationId of conversationIds) {
+    const key = JSON.stringify([projectId, conversationId])
+    scopedPlaygrounds.get(key)?.mediaFiles?.dispose()
+    scopedPlaygrounds.delete(key)
+  }
+}
+
 export function clearPlaygroundMedia(): void {
   for (const state of scopedPlaygrounds.values()) {
     const tab = state.tabs.find(item => item.kind === 'media')

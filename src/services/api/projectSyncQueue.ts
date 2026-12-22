@@ -56,6 +56,14 @@ export type ProjectSyncStageOptions = {
 let writes: Promise<void> = Promise.resolve()
 let flushes: Promise<unknown> = Promise.resolve()
 const activeOperations = new Set<string>()
+const deletingProjects = new Set<string>()
+
+/** Recovery must not unbind a folder while the user-confirmed removal is still reversible. */
+export function holdProjectSyncForDeletion(projectId: string): () => void {
+  if (deletingProjects.has(projectId)) throw new Error('Das Projekt wird bereits gelöscht.')
+  deletingProjects.add(projectId)
+  return () => deletingProjects.delete(projectId)
+}
 
 function normalizeText(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return ''
@@ -190,7 +198,7 @@ function shouldRecover(entry: StoredProjectSync): boolean {
 }
 
 function shouldDiscard(entry: StoredProjectSync): boolean {
-  if (activeOperations.has(entry.operationId)) return false
+  if (activeOperations.has(entry.operationId) || deletingProjects.has(entry.externalId)) return false
   return !hasCommittedLocalProject(entry.externalId)
 }
 
@@ -358,6 +366,7 @@ async function flushProjectSyncQueueOnce(options: ProjectSyncFlushOptions): Prom
 
   for (const candidate of candidates) {
     if (options.signal?.aborted) break
+    if (deletingProjects.has(candidate.externalId) || !hasCommittedLocalProject(candidate.externalId)) continue
     attempted++
     try {
       await LuczorApi.createProject(candidate.externalId, candidate.name, options.signal, config)

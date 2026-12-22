@@ -17,7 +17,7 @@ type Tab = 'folder' | 'graph' | 'display'
 const props = withDefaults(
   defineProps<{
     open: boolean
-    project: { id: string; name: string; goal?: string | null } | undefined
+    project: { id: string; name: string; goal?: string | null; kind?: string } | undefined
     workspace: ProjectWorkspaceBinding | null
     workspaceBusy?: boolean
     workspaceMessage?: string
@@ -35,6 +35,7 @@ const emit = defineEmits<{
   (event: 'change-folder'): void
   (event: 'reindex'): void
   (event: 'unbind'): void
+  (event: 'delete-project', projectId: string): void
   (event: 'update:policy', value: RepositoryExternalPolicy): void
   (event: 'rename', value: string): void
   (event: 'open-memory'): void
@@ -330,6 +331,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
                       <span class="mono">.luczorignore</span> im Ordner – beide gelten für Index und Graph.
                     </li>
                   </ul>
+                </div>
+                <div v-if="project && project.kind !== 'standalone-chat'" class="lz-actions">
+                  <button
+                    type="button"
+                    class="lz-btn lz-btn--ghost project-settings__danger"
+                    :disabled="workspaceBusy || graphBusy"
+                    @click="emit('delete-project', project.id)"
+                  >
+                    Projekt löschen
+                  </button>
                 </div>
               </div>
 

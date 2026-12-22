@@ -19,6 +19,7 @@ const emit = defineEmits<{
   selectChat: [projectId: string, conversationId: string]
   renameChat: [projectId: string, conversationId: string, title: string]
   deleteChat: [projectId: string, conversationId: string, title: string]
+  deleteProject: [projectId: string]
   newProjectChat: [projectId: string]
   rename: [id: string, name: string]
   newChat: []
@@ -452,6 +453,16 @@ const runLabels: Record<string, string> = {
               <AiIcon name="settings" :size="12" />
             </button>
             <button
+              v-if="editingId !== item.id"
+              type="button"
+              class="ai-sidebar__edit ai-sidebar__delete-project"
+              :aria-label="`Projekt ${item.label} löschen`"
+              title="Projekt löschen"
+              @click.stop="emit('deleteProject', item.id)"
+            >
+              <AiIcon name="trash" :size="13" />
+            </button>
+            <button
               type="button"
               class="ai-sidebar__edit ai-sidebar__fold"
               :aria-label="chatsOpen(item) ? `Chats in ${item.label} einklappen` : `Chats in ${item.label} anzeigen`"
@@ -776,6 +787,20 @@ const runLabels: Record<string, string> = {
 }
 .ai-sidebar .ai-sidebar__project-settings {
   opacity: 0.65;
+}
+.ai-sidebar .ai-sidebar__project > .ai-sidebar__edit {
+  width: 23px !important;
+  justify-content: center;
+}
+.ai-sidebar .ai-sidebar__delete-project:is(:focus-visible, :hover) {
+  color: var(--ai-red);
+}
+@media (pointer: coarse) {
+  .ai-sidebar .ai-sidebar__project > .ai-sidebar__edit {
+    opacity: 1;
+    width: 28px !important;
+    min-height: 40px !important;
+  }
 }
 .ai-sidebar .ai-sidebar__chat-new,
 .ai-sidebar .standalone-empty {

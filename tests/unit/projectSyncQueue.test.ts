@@ -33,6 +33,7 @@ import {
   commitProjectSync,
   enqueueProjectSync,
   flushProjectSyncQueue,
+  holdProjectSyncForDeletion,
   pendingProjectSyncCount,
   resetProjectSyncQueueRuntimeForTests,
 } from '@/services/api/projectSyncQueue'
@@ -126,6 +127,21 @@ describe('durable project-create synchronization queue', () => {
     harness.values.set('queue_v1', { version: 1, entries: [{ externalId: 'project-a' }] })
 
     await expect(pendingProjectSyncCount(config)).rejects.toThrow('ungültigen Eintrag')
+    expect(harness.createProject).not.toHaveBeenCalled()
+  })
+
+  it('leaves the binding alone during deletion and drops the stale create after commit', async () => {
+    const staged = await enqueueProjectSync('project-a', 'A', config, { workspacePrincipalId: 'owner' })
+    await commitProjectSync(staged, () => undefined)
+    const release = holdProjectSyncForDeletion('project-a')
+    harness.state.projects = []
+    try {
+      expect(await pendingProjectSyncCount(config)).toBe(1)
+      expect(harness.unbindProjectWorkspace).not.toHaveBeenCalled()
+    } finally {
+      release()
+    }
+    expect(await pendingProjectSyncCount(config)).toBe(0)
     expect(harness.createProject).not.toHaveBeenCalled()
   })
 

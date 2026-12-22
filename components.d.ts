@@ -42,6 +42,7 @@ declare module 'vue' {
     ContextCards: typeof import('./src/components/ai/ContextCards.vue')['default']
     ContextInspector: typeof import('./src/components/ContextInspector.vue')['default']
     CreateProjectDialog: typeof import('./src/components/projects/CreateProjectDialog.vue')['default']
+    DeleteProjectDialog: typeof import('./src/components/projects/DeleteProjectDialog.vue')['default']
     DesktopControlSettings: typeof import('./src/components/settings/DesktopControlSettings.vue')['default']
     DeviceCapture: typeof import('./src/components/media/DeviceCapture.vue')['default']
     DeviceClusterPanel: typeof import('./src/components/DeviceClusterPanel.vue')['default']

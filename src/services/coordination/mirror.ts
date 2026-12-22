@@ -78,6 +78,9 @@ export const projectMirrorState = reactive<
   >
 >({})
 const running = new Map<string, Promise<void>>()
+export function projectMirrorRunning(projectId: string): boolean {
+  return running.has(projectId)
+}
 const controllers = new Map<string, AbortController>()
 let store: Promise<Store> | undefined
 const storage = () => (store ??= Store.load('luczor.project-mirror.json'))

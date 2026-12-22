@@ -62,9 +62,12 @@ async function synchronize(signal?: AbortSignal) {
     signal?.throwIfAborted()
     return result.data
   }
-  for (const project of state.projects.filter(
+  projects: for (const project of state.projects.filter(
     item => item.cloud?.principalId === account.principalId && !item.cloud?.paused
   )) {
+    // This loop spans network requests. A deleted project must never be recreated by late results.
+    const stillLinked = () => state.projects.includes(project)
+    if (!stillLinked()) continue
     const externalId = project.cloud!.externalId
     mutations.getActiveConversationId(project.id)
     const namespace = `${account.principalId}:${externalId}`
@@ -80,6 +83,7 @@ async function synchronize(signal?: AbortSignal) {
         after: String(after),
         limit: '200',
       })
+      if (!stillLinked()) continue projects
       remote.push(...batch)
       if (batch.length < 200) break
       const next = batch.at(-1)?.id
@@ -90,6 +94,7 @@ async function synchronize(signal?: AbortSignal) {
     const created = new Set<string>()
     for (const [wireId, local] of locals)
       if (!known.has(wireId)) {
+        if (!stillLinked()) continue projects
         await request('/conversations', 'POST', {
           external_id: wireId,
           title: local.title,
@@ -106,6 +111,7 @@ async function synchronize(signal?: AbortSignal) {
         })
       }
     for (const conversation of remote) {
+      if (!stillLinked()) continue projects
       const key = `${namespace}:${conversation.external_id}`
       let local = locals.get(conversation.external_id)
       if (!local) {
@@ -135,6 +141,7 @@ async function synchronize(signal?: AbortSignal) {
       let after = 0 // Includes acknowledged messages so a lost local cursor cannot cause duplicate effects.
       while (true) {
         const page = await request<Page>(`${path}/messages`, 'GET', undefined, { after: String(after), limit: '200' })
+        if (!stillLinked()) continue projects
         revision = page.revision
         for (const message of page.messages) received.set(message.id, message)
         if (page.messages.length < 200 || page.next_cursor === null) break
@@ -165,6 +172,7 @@ async function synchronize(signal?: AbortSignal) {
       }
       const outgoing = [...localById].filter(([id]) => !received.has(id))
       for (let offset = 0; offset < outgoing.length; offset += 100) {
+        if (!stillLinked()) continue projects
         const result = await request<{ revision: number }>(`${path}/messages`, 'POST', {
           expected_revision: revision,
           messages: outgoing.slice(offset, offset + 100).map(([id, message]) => ({
@@ -176,6 +184,7 @@ async function synchronize(signal?: AbortSignal) {
         })
         revision = result.revision
       }
+      if (!stillLinked()) continue projects
       const changed = checkpoint
         ? local.title !== checkpoint.title || !!local.archivedAt !== checkpoint.archived
         : created.has(conversation.external_id) && !!local.archivedAt

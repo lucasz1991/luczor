@@ -39,6 +39,8 @@ import ChatProjectOverlay from './components/ChatProjectOverlay.vue'
 import SidebarNav from './components/ai/SidebarNav.vue'
 import WorkspaceHeaderActions from '@/components/ai/WorkspaceHeaderActions.vue'
 import CreateProjectDialog from '@/components/projects/CreateProjectDialog.vue'
+import DeleteProjectDialog from '@/components/projects/DeleteProjectDialog.vue'
+import { deleteLocalProject, prepareProjectDeletion, type ProjectDeletionTarget } from '@/services/projectDeletion'
 import { createChatSpace, isStandaloneChat } from '@/services/chatNavigation'
 import CloudProjectsPanel from './components/projects/CloudProjectsPanel.vue'
 import AutonomousGoalControl from './components/projects/AutonomousGoalControl.vue'
@@ -139,7 +141,12 @@ import { cameraStatusMessage } from '@/services/media/cameraPreview'
 import { debugScope, recordTrace, traceEnabled } from '@/services/debugTrace'
 import { useChatPlaygroundHost } from '@/composables/useChatPlaygroundHost'
 import { openPlaygroundNative } from '@/services/chatPlaygroundNative'
-import { cameraForChat, clearPlaygroundMedia, getChatPlaygroundState } from '@/services/chatPlayground'
+import {
+  cameraForChat,
+  clearPlaygroundMedia,
+  clearProjectPlaygrounds,
+  getChatPlaygroundState,
+} from '@/services/chatPlayground'
 import { announceMediaIdentityChange, publishMediaStop } from '@/services/media/windowControls'
 import { useMiniChatHost } from '@/composables/useMiniChatHost'
 import AssistantResponseFooter from '@/components/ai/AssistantResponseFooter.vue'
@@ -1080,7 +1087,7 @@ const activeProjectId = computed<string>({
   },
   set(id) {
     const project = state.projects.find(item => item.id === id)
-    if (project && !canAccessCloudProject(project)) return
+    if (!project || project.archivedAt || !canAccessCloudProject(project)) return
     mutations.setActiveProject(id)
   },
 })
@@ -1260,6 +1267,81 @@ async function showSidebarProjectSettings(id: string) {
   openProject(id)
   await nextTick()
   openProjectSettings('folder')
+}
+const deletion = shallowRef<{ project: Project; target?: ProjectDeletionTarget } | null>(null)
+const deletingProject = ref(false)
+const deletionError = ref('')
+function deletionFailure(error: unknown) {
+  return error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : 'Projekt konnte nicht gelöscht werden.'
+}
+async function requestProjectDeletion(id: string) {
+  const project = projects.value.find(item => item.id === id)
+  if (!project || isStandaloneChat(project) || deletion.value) return
+  const request = { project }
+  deletion.value = request
+  deletionError.value = ''
+  try {
+    const target = await prepareProjectDeletion(project)
+    if (deletion.value === request) deletion.value = { project, target }
+  } catch (error) {
+    if (deletion.value === request) deletionError.value = deletionFailure(error)
+  }
+}
+function assertProjectIdle({ project: { id }, principalId }: ProjectDeletionTarget) {
+  if (
+    getSafeRecordValue(projectActivity.value, id) ||
+    (activeProjectId.value === id && (workspaceBusy.value || localGraphBusy.value)) ||
+    state.conversations?.some(
+      chat => chat.projectId === id && (chat.autonomousGoal?.active || admittingConversations.value.has(chat.id))
+    ) ||
+    researchRuns.value.some(run => run.projectId === id && ['queued', 'running'].includes(run.status)) ||
+    ['analyzing', 'planning', 'executing'].includes(planningHub.get(id)?.status ?? '') ||
+    (principalId &&
+      (agentHub.listJobs(principalId, id).some(job => !agentHub.isSettled(job.id)) ||
+        agentTeams
+          .listRuns(principalId, id)
+          .some(run => ['running', 'cancelling', 'awaiting_approval'].includes(run.status))))
+  )
+    throw new Error('In diesem Projekt läuft noch ein Auftrag. Beende ihn vor dem Löschen.')
+}
+async function confirmProjectDeletion(deleteDirectory: boolean) {
+  const target = deletion.value?.target
+  if (!target || deletingProject.value) return
+  const { id, name } = target.project
+  deletingProject.value = true
+  deletionError.value = ''
+  try {
+    if (id === activeProjectId.value) await voiceInputSession.stop()
+    const chats = state.conversations?.filter(chat => chat.projectId === id).map(chat => chat.id) ?? []
+    const { indexCleanupFailed } = await deleteLocalProject(target, deleteDirectory, () => assertProjectIdle(target))
+    deletion.value = null
+    showProjectSettings.value = false
+    knownWorkspaceBindings.delete(id)
+    if (activeWorkspace.value?.projectId === id) activeWorkspace.value = null
+    if (lastRunContext.value?.projectId === id) lastRunContext.value = null
+    continuations.value = Object.fromEntries(
+      Object.entries(continuations.value).filter(([, run]) => run.scope.projectId !== id)
+    )
+    for (const chatId of chats) goalWorkingContexts.delete(chatId)
+    if (browserPanel.projectId === id) {
+      browserPanel.expanded = false
+      browserPanel.projectId = ''
+      browserPanel.conversationId = ''
+    }
+    clearProjectPlaygrounds(id, chats)
+    if (indexCleanupFailed)
+      pushToast(`„${name}“ gelöscht. Der lokale Graph-Index konnte nicht entfernt werden.`, 'error')
+    else
+      pushToast(deleteDirectory ? `„${name}“ und Projektverzeichnis gelöscht.` : `„${name}“ lokal gelöscht.`, 'success')
+  } catch (error) {
+    deletionError.value = deletionFailure(error)
+  } finally {
+    deletingProject.value = false
+  }
 }
 function headerAction(id: string) {
   switch (id) {
@@ -2615,6 +2697,8 @@ async function send(
   if (!appInitialized.value || appQuitting.value || hud.killSwitch) return
   const admissionEpoch = agentStopEpoch
   const pid = miniInput?.projectId ?? activeProjectId.value
+  if (!projects.value.some(item => item.id === pid) || (deletingProject.value && deletion.value?.project.id === pid))
+    return
   // A goal round targets its own chat even while another chat or project is shown.
   const conversationId = miniInput?.conversationId ?? mutations.getActiveConversationId(pid)
   if (mutations.getConversation(conversationId)?.projectId !== pid) return
@@ -2645,6 +2729,8 @@ async function send(
     // A goal round of a chat in another project still needs that project's folder binding.
     workspace = isTauri() ? await getProjectWorkspace(pid).catch(() => null) : null
     if (
+      !projects.value.some(item => item.id === pid) ||
+      (deletingProject.value && deletion.value?.project.id === pid) ||
       admittingConversations.value.has(conversationId) ||
       appQuitting.value ||
       hud.killSwitch ||
@@ -4067,6 +4153,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
     @change-folder="changeProjectWorkspace"
     @reindex="reindexRepository"
     @unbind="removeRepositoryBinding"
+    @delete-project="requestProjectDeletion"
     @update:policy="saveRepositoryPolicy($event)"
     @rename="renameProject(activeProjectId, $event)"
     @open-memory="
@@ -4104,6 +4191,7 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
       @select-chat="selectConversation"
       @rename-chat="renameConversation"
       @delete-chat="deleteConversation"
+      @delete-project="requestProjectDeletion"
       @new-project-chat="
         projectId => {
           openProject(projectId)
@@ -4132,6 +4220,18 @@ useCloudProjects(() => conversationBusy.value || Object.values(projectActivity.v
       :error="createProjectError"
       @close="showCreateProject = false"
       @create="createNamedProject"
+    />
+    <DeleteProjectDialog
+      v-if="deletion"
+      :name="deletion.project.name"
+      :cloud="!!deletion.project.cloud"
+      :workspace="deletion.target?.workspace ?? null"
+      :loading="!deletion.target"
+      :busy="deletingProject"
+      :error="deletionError"
+      @clear-error="deletionError = ''"
+      @close="deletion = null"
+      @confirm="confirmProjectDeletion"
     />
     <MemoryExplorerPage
       v-if="showMemoryExplorer"

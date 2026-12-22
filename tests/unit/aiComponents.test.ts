@@ -49,6 +49,7 @@ describe('AI component rendering contracts', () => {
     expect(html).toContain('My independent chat')
     expect(html).toContain('aria-label="Projekt erstellen"')
     expect(html).toContain('aria-label="Projekteinstellungen für My project"')
+    expect(html).toContain('aria-label="Projekt My project löschen"')
     expect(html).toContain('aria-label="Neuer Chat ohne Projekt"')
     expect(html).toContain('Freigabe nötig')
     expect(html).toContain('Neuer Chat im Projekt')

@@ -16,6 +16,7 @@ export type ProjectWorkspaceBinding = {
   status: ProjectWorkspaceStatus
   createdAt?: number
   updatedAt?: number
+  supportsDirectoryDeletion?: boolean
 }
 
 type NativeWorkspaceBinding = Partial<{
@@ -36,6 +37,7 @@ type NativeWorkspaceBinding = Partial<{
   createdAt: number
   updated_at: number
   updatedAt: number
+  supportsDirectoryDeletion: boolean
 }>
 
 let devicePrincipalPromise: Promise<string> | null = null
@@ -105,6 +107,7 @@ function normalizeBinding(value: NativeWorkspaceBinding): ProjectWorkspaceBindin
     status,
     createdAt: value.createdAt ?? value.created_at,
     updatedAt: value.updatedAt ?? value.updated_at,
+    ...(value.supportsDirectoryDeletion === true ? { supportsDirectoryDeletion: true } : {}),
   }
 }
 
@@ -163,6 +166,27 @@ export async function requireProjectWorkspace(
 export async function unbindProjectWorkspace(projectId: string, principalId?: string): Promise<void> {
   const principal = principalId ?? (await resolveWorkspacePrincipalId())
   await invoke('project_workspace_unbind', { payload: { principalId: principal, projectId } })
+}
+
+/** Only the project deletion dialog may opt in. Never send new flags to an old, unbind-only client. */
+export async function deleteProjectDirectory(
+  binding: ProjectWorkspaceBinding,
+  phase: 'validate' | 'delete'
+): Promise<void> {
+  if (!binding.supportsDirectoryDeletion || binding.status !== 'ready' || !Number.isSafeInteger(binding.updatedAt))
+    throw new Error('Das Projektverzeichnis kann auf diesem Gerät nicht gelöscht werden.')
+  const result = await invoke<{ directoryValidated: boolean; directoryDeleted: boolean }>('project_workspace_unbind', {
+    payload: {
+      principalId: binding.principalId,
+      projectId: binding.projectId,
+      deleteDirectory: true,
+      validateOnly: phase === 'validate',
+      expectedRootPath: binding.rootPath,
+      expectedWorkspaceUpdatedAt: binding.updatedAt,
+    },
+  })
+  if (result?.directoryValidated !== true || result.directoryDeleted !== (phase === 'delete'))
+    throw new Error('Luczor konnte die Verzeichnisaktion nicht bestätigen.')
 }
 
 /** Test-only reset for deterministic unit coverage. */
