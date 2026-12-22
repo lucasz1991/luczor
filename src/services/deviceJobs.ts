@@ -351,7 +351,8 @@ async function connectRealtime(
       wsPort: port,
       wssPort: port,
       forceTLS: secure,
-      enabledTransports: secure ? ['wss'] : ['ws'],
+      // pusher-js selects the 'ws' transport even for TLS. forceTLS chooses wss://.
+      enabledTransports: ['ws'],
       channelAuthorization: {
         customHandler: async ({ socketId, channelName: requestedChannel }, callback) => {
           const stale = () => new Error('Gerätekanalsitzung wurde beendet.')

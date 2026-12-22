@@ -221,6 +221,31 @@ describe('device job transport startup', () => {
     expect(pusherHarness.FakePusher.instances).toHaveLength(0)
   })
 
+  it('uses the TLS WebSocket transport and wakes the updater only while subscribed', async () => {
+    api.registerDevice.mockResolvedValue({ session: { token: 'token' } })
+    api.realtimeConfig.mockResolvedValue({ data: { key: 'key', host: 'push.example', scheme: 'https', port: 443 } })
+    const wake = vi.fn()
+    window.addEventListener('luczor:app-update-wake', wake)
+    const { startDeviceJobChannel, stopDeviceJobChannel } = await import('@/services/deviceJobs')
+    stop = await startDeviceJobChannel()
+    await vi.waitFor(() => expect(pusherHarness.FakePusher.instances).toHaveLength(1))
+    const instance = pusherHarness.FakePusher.instances[0]!
+    expect(instance.options).toMatchObject({
+      enabledTransports: ['ws'],
+      forceTLS: true,
+      wsHost: 'push.example',
+      wssPort: 443,
+    })
+    const handlers = instance.channel.handlers.get('desktop.release.published')
+    expect(handlers).toHaveLength(1)
+    const published = handlers![0]!
+    published({ version: '2.9.17', mode: 'auto' })
+    expect(wake).toHaveBeenCalledOnce()
+    stopDeviceJobChannel()
+    published({ version: '2.9.18', mode: 'auto' })
+    expect(wake).toHaveBeenCalledOnce()
+  })
+
   it('drops a realtime notification whose handler crosses the identity boundary', async () => {
     const handled = deferred<void>()
     api.registerDevice.mockResolvedValue({ session: { token: 'token' } })
