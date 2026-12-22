@@ -1,10 +1,10 @@
 {
   "src/App.vue": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 21
+      "count": 18
     },
     "id-length": {
-      "count": 27
+      "count": 24
     }
   },
   "src/components/Settings.vue": {
