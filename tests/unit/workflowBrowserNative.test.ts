@@ -272,6 +272,44 @@ describe('fixed native browser DOM protocol', () => {
     })
     expect(second).toMatchObject({ text: '😀', nextOffset: 21 })
   })
+  it('lists every element a scan selector matches, once, while effects still need one exact target', async () => {
+    const fixture = page()
+    const link = (href: string, innerText: string) => {
+      const element = new fixture.Select()
+      element.tagName = 'A'
+      element.attributes = { href }
+      element.innerText = innerText
+      return element
+    }
+    const nested = link('https://example.test/nested', 'Nested')
+    const links = [link('/one', 'One'), link('/two', 'Two'), nested]
+    links[1]!.children = [nested]
+    fixture.document.querySelectorAll.mockReturnValue(links)
+    const scan = await fixture.execute({ ...base, action: 'scan', selector: 'a' })
+    expect(scan).toMatchObject({ ok: true, total: 3, nextOffset: null })
+    expect((scan.elements as { name: string; href: string }[]).map(item => [item.name, item.href])).toEqual([
+      ['One', '/one'],
+      ['Two', '/two'],
+      ['Nested', 'https://example.test/nested'],
+    ])
+    for (const action of ['click', 'read'])
+      expect(await fixture.execute({ ...base, action, selector: 'a' })).toMatchObject({
+        ok: false,
+        code: 'browser_target_ambiguous',
+      })
+    expect(links.some(item => item.clicked)).toBe(false)
+  })
+  it('reports a scan selector without a match as an empty list', async () => {
+    const fixture = page()
+    fixture.document.querySelectorAll.mockReturnValue([])
+    expect(await fixture.execute({ ...base, action: 'scan', selector: 'a' })).toMatchObject({
+      ok: true,
+      elements: [],
+      total: 0,
+      nextOffset: null,
+    })
+    expect(await fixture.execute({ ...base, action: 'click', selector: 'a' })).toMatchObject({ ok: false })
+  })
   it('keeps download execution out of page JavaScript', async () => {
     const fixture = page()
     expect(

@@ -42,7 +42,7 @@ export const TOOL_BRANCHES: Branch[] = [
   branch(
     'computer/browser',
     'Luczor browser',
-    'browser web internet website seite webpage intern internal dom formular form surfen'
+    'browser web internet website seite webpage intern internal dom formular form surfen recherche recherchieren research websuche online google nachrichten news'
   ),
   branch('computer/external-browser', 'External browser', 'extern external chrome firefox edge fremd url link öffnen'),
   branch(
@@ -160,7 +160,7 @@ function branchFor(name: string): string {
   if (name.startsWith('fs_') || name === 'workspace_get') return 'files/local'
   if (name === 'project_terminal_run') return 'computer/terminal'
   if (name === 'os_open_url') return 'computer/external-browser'
-  if (name.startsWith('browser_')) return 'computer/browser'
+  if (name.startsWith('browser_') || name.startsWith('web_')) return 'computer/browser'
   if (name.startsWith('camera_')) return 'computer/camera'
   if (/^os_(move_mouse|click|type_text|press_key|scroll|hotkey)$/.test(name)) return 'computer/input'
   if (/^os_(environment|system_diagnostics|control_status)$/.test(name)) return 'computer/system'
@@ -241,6 +241,7 @@ const synonymGroups = [
   'read lesen lies auslesen',
   'list auflisten auflistung',
   'search find suchen suche durchsuchen finden',
+  'research recherche recherchen recherchieren recherchiere websuche',
   'write save speichern schreiben',
   'delete remove loschen loeschen entfernen',
   'open offnen oeffnen',

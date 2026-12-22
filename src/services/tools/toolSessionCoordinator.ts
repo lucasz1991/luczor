@@ -4,6 +4,7 @@ import { executionGate, executionPayload, onExecutionInvalidated, type Execution
 import { requireProjectWorkspace } from '@/services/projectWorkspace'
 import { captureWorkflowAccess } from '@/services/workflows/access'
 import { cleanupWorkflowBrowser, createWorkflowBrowser, type WorkflowArtifactScope } from '@/services/workflows/browser'
+import { chatBrowserFailure, openChatBrowserScope, type ChatBrowserScope } from './chatBrowserScope'
 import type { ToolContext } from './types'
 
 export type ToolSessionStatus = 'active' | 'stopped' | 'expired'
@@ -26,12 +27,16 @@ type InternalSession = {
   ownerToolSessionId?: string
   invokeTask: <T>(command: string, payload: Record<string, unknown>, mutating?: boolean) => Promise<T>
   browser?: ReturnType<typeof createWorkflowBrowser>
+  /** This session browses without a project folder. Its scope holds no project files. */
+  folderless?: boolean
 }
 
 const sessions = new Map<string, InternalSession>()
 const preparing = new Map<string, Promise<InternalSession>>()
 const closing = new Map<string, Promise<boolean>>()
 const activeRuns = new Map<string, number>()
+/** Folderless native grants, one per chat run, shared by its browser and image analysis. */
+const chatGrants = new Map<string, ChatBrowserScope & { run: string }>()
 const browserAvailabilityListeners = new Set<() => void>()
 let browserAdmission: Promise<unknown> = Promise.resolve()
 let browserPreparation: Promise<InternalSession> | undefined
@@ -117,6 +122,43 @@ export function findToolSession(ctx: ToolContext, kind: ToolSession['kind']): In
   return session
 }
 
+function runKey(ctx: ToolContext, ticket = ctx.execution): string {
+  return `${ticket?.sessionId}:${ticket?.generation}:${ctx.projectId}:${ticket?.scope?.runId ?? ctx.toolSessionId ?? 'legacy'}`
+}
+
+function currentChatGrant(key: string, ticket: ExecutionTicket): ChatBrowserScope | undefined {
+  const grant = chatGrants.get(key)
+  if (
+    !grant ||
+    grant.ticket.signal.aborted ||
+    grant.ticket.sessionId !== ticket.sessionId ||
+    grant.ticket.generation !== ticket.generation ||
+    // A panel grant owns a scope of its own; a chat run must still match its exact scope revision.
+    (ticket.scope?.runId === grant.ticket.scope?.runId && ticket.scopeGeneration !== grant.ticket.scopeGeneration)
+  )
+    return undefined
+  return grant
+}
+
+function releaseChatGrant(key: string): void {
+  const grant = chatGrants.get(key)
+  if (!grant) return
+  chatGrants.delete(key)
+  // Native release accepts only the original owner. A failed release leaves an unusable, revoked grant.
+  void grant.release?.().catch(() => {})
+}
+
+/** A grant ends with its run, unless the last page of that run is still open for inspection. */
+function releaseIdleChatGrants(): void {
+  for (const [key, grant] of chatGrants) {
+    // Keys match the browser session, so a session that is just being opened keeps its grant.
+    if (activeRuns.has(grant.run) || preparing.has(key)) continue
+    if ([...sessions.values()].some(session => session.meta.kind === 'browser' && session.scope === grant.scope))
+      continue
+    releaseChatGrant(key)
+  }
+}
+
 /** Retain the last page for inspection, but do not let a finished run monopolize the browser. */
 export function finishToolSessions(ctx: ToolContext): void {
   const ticket = ctx.execution
@@ -137,8 +179,7 @@ export function finishToolSessions(ctx: ToolContext): void {
 
 /** Nested agents sharing an execution scope must not expire their parent's session. */
 export function retainToolSessionRun(ctx: ToolContext): () => void {
-  const ticket = ctx.execution
-  const key = `${ticket?.sessionId}:${ticket?.generation}:${ctx.projectId}:${ticket?.scope?.runId ?? ctx.toolSessionId ?? 'legacy'}`
+  const key = runKey(ctx)
   activeRuns.set(key, (activeRuns.get(key) ?? 0) + 1)
   let released = false
   return () => {
@@ -149,6 +190,7 @@ export function retainToolSessionRun(ctx: ToolContext): () => void {
     else {
       activeRuns.delete(key)
       finishToolSessions(ctx)
+      releaseIdleChatGrants()
     }
   }
 }
@@ -174,6 +216,7 @@ export async function closeToolSession(id: string): Promise<boolean> {
     // Keep the handle on cleanup failure; do not lose the ability to release the native window.
     if (sessions.get(key) === session) sessions.delete(key)
     session.meta = { ...session.meta, status: 'stopped', updatedAt: Date.now() }
+    releaseIdleChatGrants()
     notify()
     return true
   })()
@@ -213,8 +256,8 @@ export async function getToolSession(
   const existing = sessions.get(key)
   if (existing && existing.ticket.sessionId === ticket.sessionId && existing.ticket.generation === ticket.generation) {
     executionGate.assert(existing.ticket, kind !== 'vision')
-    if ((ctx.researchScope?.researchId ?? '') !== (existing.scope.researchId ?? ''))
-      throw new Error('research_tool_scope_changed')
+    const boundResearch = existing.folderless ? '' : (existing.scope.researchId ?? '')
+    if ((ctx.researchScope?.researchId ?? '') !== boundResearch) throw new Error('research_tool_scope_changed')
     if (
       kind !== 'browser' &&
       allowedHosts.length &&
@@ -235,6 +278,8 @@ export async function getToolSession(
   } finally {
     if (preparing.get(key) === operation) preparing.delete(key)
     if (browserPreparation === operation) browserPreparation = undefined
+    // A grant whose session could not be opened must not outlive this attempt.
+    releaseIdleChatGrants()
   }
 
   async function createSession(): Promise<InternalSession> {
@@ -246,7 +291,14 @@ export async function getToolSession(
       }
     }
     let scope: WorkflowArtifactScope
-    if (ctx.researchScope) {
+    let owner = ticket
+    let folderless = false
+    const chat = ctx.researchScope ? null : await chatScope()
+    if (chat) {
+      scope = chat.scope
+      owner = chat.ticket
+      folderless = !!chat.release
+    } else if (ctx.researchScope) {
       if (
         !ctx.researchScope.researchId ||
         ctx.researchScope.researchId !== ctx.researchScope.runId ||
@@ -276,12 +328,14 @@ export async function getToolSession(
       })
     }
     const invokeTask = async <T>(command: string, payload: Record<string, unknown>, mutating = true): Promise<T> => {
-      executionGate.assert(ticket, mutating)
-      const execution = await executionPayload(ticket, mutating)
+      executionGate.assert(owner, mutating)
+      const execution = await executionPayload(owner, mutating)
       const result = await invoke<T>(command, {
         payload: { ...payload, execution: { ...execution, workflowExecutionId: scope.runId } },
+      }).catch(error => {
+        throw folderless ? chatBrowserFailure(error) : error
       })
-      executionGate.assert(ticket, mutating)
+      executionGate.assert(owner, mutating)
       return result
     }
     const meta: ToolSession = Object.freeze({
@@ -297,8 +351,9 @@ export async function getToolSession(
     })
     const internal: InternalSession = {
       meta,
-      ticket,
+      ticket: owner,
       scope,
+      ...(folderless ? { folderless } : {}),
       ...(ctx.toolSessionId ? { ownerToolSessionId: ctx.toolSessionId } : {}),
       invokeTask,
     }
@@ -310,10 +365,23 @@ export async function getToolSession(
       })
     }
     // Account, workspace and stop state can change while permissions are being resolved.
-    executionGate.assert(ticket, kind !== 'vision')
+    executionGate.assert(owner, kind !== 'vision')
     sessions.set(key, internal)
     notify()
     return internal
+  }
+
+  /** Chats browse with or without a project folder; terminal and model work stay folder-bound. */
+  async function chatScope(): Promise<ChatBrowserScope | null> {
+    if (ctx.workspaceScope || ctx.workflowScope || (kind !== 'browser' && kind !== 'vision')) return null
+    const grantKey = sessionKey(ctx.projectId, 'browser', ticket.scope?.runId ?? ctx.toolSessionId)
+    const active = currentChatGrant(grantKey, ticket)
+    // Image analysis reads artifacts of an existing folderless browser run, but never opens a grant.
+    if (active || kind === 'vision') return active ?? null
+    releaseChatGrant(grantKey)
+    const opened = await openChatBrowserScope(ctx, ticket)
+    if (opened?.release) chatGrants.set(grantKey, { ...opened, run: runKey(ctx, ticket) })
+    return opened
   }
 }
 
@@ -325,6 +393,7 @@ export function stopToolSession(id: string): boolean {
 }
 
 export function clearToolSessions(): void {
+  for (const key of [...chatGrants.keys()]) releaseChatGrant(key)
   if (!sessions.size) return
   for (const session of sessions.values()) {
     if (session.meta.kind === 'browser') void cleanupWorkflowBrowser(session.scope).catch(() => {})

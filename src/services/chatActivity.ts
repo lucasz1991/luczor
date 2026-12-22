@@ -164,7 +164,7 @@ const TOOL_STATUS: Record<PendingToolCall['status'], ActivityStatus> = {
   canceled: 'canceled',
 }
 export function presentToolCall(call: PendingToolCall): ActivityStep {
-  const capability = call.name.startsWith('browser_')
+  const capability = /^(?:browser|web)_/u.test(call.name)
     ? 'Browser'
     : call.name.startsWith('image_')
       ? 'Vision'

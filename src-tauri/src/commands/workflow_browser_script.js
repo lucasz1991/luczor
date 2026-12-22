@@ -110,14 +110,17 @@ async function luczorWorkflowBrowser(p) {
     return entry.el
   }
   // Bounded walk through open shadow roots and same-origin frames, preserving exact refs.
-  const walk = root => {
+  const walk = roots => {
     const nodes = [],
       frames = [],
-      stack = [root]
+      seen = new Set(),
+      stack = [...roots].reverse()
     let visited = 0
     while (stack.length && visited < 20000) {
       const el = stack.pop()
-      if (!el || tag(el) === 'luczor-browser-pointer') continue
+      // Several scan roots may contain each other; list every element once.
+      if (!el || seen.has(el) || tag(el) === 'luczor-browser-pointer') continue
+      seen.add(el)
       visited++
       if (el.nodeType === 1) nodes.push(el)
       const children = Array.from(el.children || [])
@@ -135,16 +138,12 @@ async function luczorWorkflowBrowser(p) {
     }
     return { nodes, frames, traversalLimited: stack.length > 0, visited }
   }
-  const resolve = selector => {
-    if (selector?.startsWith('ref:')) return fromRef(selector)
-    if (!selector) return document.body
+  const resolveAll = selector => {
+    if (selector?.startsWith('ref:')) return [fromRef(selector)]
+    if (!selector) return document.body ? [document.body] : []
     const semantic = /^(role|label|text)=([\s\S]+)$/u.exec(selector)
-    if (!semantic) {
-      const nodes = document.querySelectorAll(selector)
-      if (nodes.length > 1) throw new Error('browser_target_ambiguous')
-      return nodes[0] || null
-    }
-    const { nodes } = walk(document.body),
+    if (!semantic) return Array.from(document.querySelectorAll(selector))
+    const { nodes } = walk([document.body]),
       type = semantic[1],
       value = semantic[2]
     let matches
@@ -163,6 +162,11 @@ async function luczorWorkflowBrowser(p) {
       matches = nodes.filter(el => visible(el) && normalize(el.innerText || el.textContent) === normalize(value))
       matches = matches.filter(el => !matches.some(child => child !== el && el.contains(child)))
     }
+    return matches
+  }
+  // Reading one element, waiting for it or acting on it needs exactly one target.
+  const resolve = selector => {
+    const matches = resolveAll(selector)
     if (matches.length > 1) throw new Error('browser_target_ambiguous')
     return matches[0] || null
   }
@@ -216,10 +220,12 @@ async function luczorWorkflowBrowser(p) {
       return fail('browser_wait_timeout')
     }
     if (document.readyState === 'loading') return fail('browser_page_not_ready')
-    const el = locate()
-    if (!el) return fail('browser_target_missing_or_ambiguous')
+    // A scan only lists elements, so its selector is a filter and may match many of them or none.
+    const roots = p.action === 'scan' ? resolveAll(p.selector) : [locate()]
+    const el = roots[0]
+    if (!el && !(p.action === 'scan' && p.selector)) return fail('browser_target_missing_or_ambiguous')
     if (p.action === 'scan') {
-      const found = walk(el),
+      const found = walk(roots),
         query = normalize(p.query).toLocaleLowerCase(),
         offset = p.offset || 0,
         limit = p.limit || 80

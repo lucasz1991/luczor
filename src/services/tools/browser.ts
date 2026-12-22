@@ -1,6 +1,7 @@
 import type { ToolDef, ToolContext } from './types'
 import { acquireBrowserToolSession, closeToolSession, findToolSession, getToolSession } from './toolSessionCoordinator'
 import { researchBrowserQueue } from '@/services/research/browserQueue'
+import { ToolPreflightError } from './preflight'
 import { ToolArgumentError, validateToolArguments } from './validateArguments'
 import { workspaceRelativePath } from './filesystem'
 import { browserPanel, revealBrowserPanel } from '@/services/browserPanel'
@@ -77,6 +78,14 @@ function projectFilePath(value: unknown): string {
   }
 }
 
+/** Show the browser of this chat, unless its detached playground window already does. */
+export function revealRunBrowser(ctx: ToolContext): void {
+  const conversationId = ctx.execution?.scope?.conversationId ?? ''
+  const detachedPlaygroundOwnsBrowser =
+    browserPanel.detached && browserPanel.projectId === ctx.projectId && browserPanel.conversationId === conversationId
+  if (!detachedPlaygroundOwnsBrowser) revealBrowserPanel(ctx.projectId, conversationId)
+}
+
 async function browser(ctx: ToolContext, action: string, args: Record<string, unknown>) {
   const existing = findToolSession(ctx, 'browser')
   if (action === 'status') {
@@ -87,6 +96,7 @@ async function browser(ctx: ToolContext, action: string, args: Record<string, un
       system_pointer_used: false,
       preferred: control?.config?.preferInternalBrowser ?? true,
       navigation: 'all_http_https_domains_and_local_files',
+      project_folder_required: false,
       control: 'dom_first',
       native_readiness: 'not_checked',
       vision: 'explicit_browser_screenshot_with_optional_local_analysis',
@@ -98,7 +108,7 @@ async function browser(ctx: ToolContext, action: string, args: Record<string, un
           }
         : null,
       next_tool: existing ? 'browser_dom_scan' : 'browser_open',
-      guidance: `${existing ? 'This run owns session metadata; it does not prove the native page is ready. Use the latest successful action observation, or browser_dom_scan {} to refresh the existing page. Do not reopen or navigate to about:blank before scanning.' : 'This run has no browser session. Use browser_open with the task URL or project_path. For a requested basic test without a target, use browser_open {} and its returned observation. A new blank page has no interactive elements; this checks opening and observation, not form interaction. Navigate to the task URL or an existing project_path to test forms or links. Do not invent a website.'} Use observed refs for actions, then verify with the returned observation. Screenshot/vision is optional for canvas, inaccessible frames or visual checks; never required for ordinary actions.`,
+      guidance: `${existing ? 'This run owns session metadata; it does not prove the native page is ready. Use the latest successful action observation, or browser_dom_scan {} to refresh the existing page. Do not reopen or navigate to about:blank before scanning.' : 'This run has no browser session. Use browser_open with the task URL or project_path. Web addresses need no project folder. For a requested basic test without a target, use browser_open {} and its returned observation. A new blank page has no interactive elements; this checks opening and observation, not form interaction. Navigate to the task URL or an existing project_path to test forms or links. Do not invent a website.'} Use observed refs for actions, then verify with the returned observation. Screenshot/vision is optional for canvas, inaccessible frames or visual checks; never required for ordinary actions.`,
     }
   }
   if (action === 'close') {
@@ -110,6 +120,14 @@ async function browser(ctx: ToolContext, action: string, args: Record<string, un
     timeoutMs: typeof args.timeout_ms === 'number' ? args.timeout_ms : undefined,
   }
   const session = await getToolSession(ctx, 'browser')
+  if (session.folderless && typeof args.project_path === 'string') {
+    // The private browser directory of a folderless chat is not a project folder.
+    if (!session.browser?.hasAttemptedOpen()) await closeToolSession(session.meta.id).catch(() => {})
+    throw new ToolPreflightError(
+      'workspace_not_bound',
+      'Diesem Chat ist kein lokaler Projektordner zugeordnet. project_path ist hier nicht verfügbar; Webadressen funktionieren mit url auch ohne Ordner.'
+    )
+  }
   const target =
     typeof args.project_path === 'string'
       ? browserNavigationUrl(
@@ -208,12 +226,7 @@ function define(
           oneOfFields: ['url', 'project_path'],
         })
       if (typeof args.url === 'string') browserNavigationUrl(args.url)
-      const conversationId = ctx.execution?.scope?.conversationId ?? ''
-      const detachedPlaygroundOwnsBrowser =
-        browserPanel.detached &&
-        browserPanel.projectId === ctx.projectId &&
-        browserPanel.conversationId === conversationId
-      if (action === 'open' && !detachedPlaygroundOwnsBrowser) revealBrowserPanel(ctx.projectId, conversationId)
+      if (action === 'open') revealRunBrowser(ctx)
       browserPanel.error = ''
       try {
         // Reserve ownership before entering the operation FIFO; existing owners can still close while others wait.

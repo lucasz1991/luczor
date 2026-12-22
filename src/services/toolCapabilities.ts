@@ -83,6 +83,8 @@ const titles: Record<string, string> = {
   workflow_trigger_save: 'Workflow-Auslöser konfigurieren',
   workflow_trigger_delete: 'Workflow-Auslöser entfernen',
   workflow_automation_configure: 'Workflow-Automatisierung freigeben',
+  web_search: 'Im Web suchen',
+  web_read: 'Webseite lesen',
   browser_open: 'Luczor-Browser öffnen',
   browser_navigate: 'Browser navigieren',
   browser_dom_read: 'DOM lesen',
@@ -112,7 +114,7 @@ export function capabilityGroup(tool: ToolCapability): string {
   if (tool.name.startsWith('os_')) return 'Computer'
   if (tool.name.startsWith('fs_') || tool.name === 'workspace_get') return 'Dateien'
   if (tool.name.startsWith('agent_')) return 'Coding-Agenten'
-  if (tool.name.startsWith('browser_')) return 'Interner Browser'
+  if (tool.name.startsWith('browser_') || tool.name.startsWith('web_')) return 'Interner Browser'
   if (tool.name.startsWith('camera_')) return 'Medien'
   if (tool.name.startsWith('image_')) return 'Bildanalyse'
   if (tool.name.startsWith('model_')) return 'Modelle'

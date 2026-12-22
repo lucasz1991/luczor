@@ -88,14 +88,31 @@ pub fn apply(app: &AppHandle, browser: &Webview, project_id: &str) -> Result<(),
 }
 
 /// Target parent for the next project-scoped browser child. The detached window is selected
-/// only after that webview has explicitly published its own layout for the same project.
-pub fn target_window_label(project_id: &str) -> String {
+/// only after that webview has explicitly published its own layout for the same project, and
+/// only while it is still open. Otherwise the main window hosts the browser.
+pub fn target_window_label(app: &AppHandle, project_id: &str) -> String {
     layout()
         .lock()
         .ok()
-        .filter(|state| state.project_id == project_id)
-        .map(|state| state.window_label.clone())
+        .map(|state| host_label(&state, project_id, |label| app.get_window(label).is_some()))
         .unwrap_or_else(|| "main".into())
+}
+
+fn host_label(state: &PanelLayout, project_id: &str, is_open: impl Fn(&str) -> bool) -> String {
+    if state.project_id == project_id && is_open(&state.window_label) {
+        state.window_label.clone()
+    } else {
+        "main".into()
+    }
+}
+
+/// A closed window must not keep owning the placement of later browser children.
+pub fn forget_window(label: &str) {
+    if let Ok(mut state) = layout().lock() {
+        if state.window_label == label {
+            *state = PanelLayout::default();
+        }
+    }
 }
 
 #[tauri::command]
@@ -140,6 +157,20 @@ pub async fn browser_panel_status(window: CallerWebview, app: AppHandle) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_closed_playground_window_never_hosts_the_next_browser() {
+        let state = PanelLayout {
+            project_id: "project".into(),
+            window_label: "luczor-chat-playground".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_label(&state, "project", |_| true),
+            "luczor-chat-playground"
+        );
+        assert_eq!(host_label(&state, "project", |_| false), "main");
+        assert_eq!(host_label(&state, "other", |_| true), "main");
+    }
     #[test]
     fn rejects_invalid_native_bounds() {
         let mut state = PanelLayout {

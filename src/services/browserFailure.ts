@@ -111,6 +111,16 @@ const messages: Record<string, string> = {
   workflow_browser_url_invalid:
     'Eine HTTP(S)-Adresse, file://-URL oder einen absoluten Dateipfad ohne eingebettete Zugangsdaten verwenden.',
   workflow_browser_host_boundary_unavailable: 'Die sichere Browser-Steuerung ist auf diesem System nicht verfügbar.',
+  workflow_browser_start_timeout:
+    'Der interne Browser ist nicht rechtzeitig gestartet. Es wurde keine Seite geöffnet; browser_open kann einmal wiederholt werden.',
+  workflow_browser_storage_unavailable:
+    'Der private Browserbereich dieses Chats ist nicht verfügbar. Bleibt der Fehler nach einem neuen Auftrag bestehen, Speicherplatz und Zugriffsrechte des Luczor-Datenordners prüfen.',
+  browser_panel_host_unavailable:
+    'Das Fenster für den internen Browser ist nicht mehr geöffnet. Das Luczor-Hauptfenster öffnen und den Aufruf einmal wiederholen.',
+  browser_panel_layout_unavailable:
+    'Die Anzeige des internen Browsers ist gestört. Luczor neu starten, wenn der Fehler bestehen bleibt.',
+  browser_panel_bounds_invalid:
+    'Der Browserbereich hat keine gültige Größe. Den Bereich einmal schließen und wieder öffnen.',
   workflow_browser_requires_windows_webview2: 'Diese Browser-Funktion benötigt Windows/WebView2.',
   workflow_browser_session_unavailable:
     'Dieser Auftrag besitzt keine Browsersitzung. Zuerst browser_open mit der Adresse oder Datei aus dem Auftrag ausführen. Für einen angeforderten Grundtest ohne Ziel: browser_open {}. Der Aufruf liefert den DOM unter observation mit. Eine neue leere Seite enthält keine interaktiven Elemente; damit sind nur Öffnen und Lesen, keine Formularaktionen geprüft. Keine Website erfinden.',

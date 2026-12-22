@@ -141,6 +141,8 @@ const TOOL_CONTRACT = [
   { name: 'os_open_url', category: 'os', mutating: true, requiresApproval: true },
   { name: 'os_environment', category: 'os', mutating: false, requiresApproval: true },
   { name: 'os_observe_desktop', category: 'os', mutating: false, requiresApproval: true },
+  { name: 'web_search', category: 'app', mutating: true, requiresApproval: true },
+  { name: 'web_read', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_status', category: 'app', mutating: false, requiresApproval: false },
   { name: 'browser_close', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_open', category: 'app', mutating: true, requiresApproval: true },
@@ -202,8 +204,8 @@ const TOOL_CONTRACT = [
 ] as const
 
 // Model-facing contracts include the chat camera and the local analysis paths for captured images.
-const TOOL_SCHEMA_SHA256 = '2fd096c9190b3d150e21d5cef74a90f54132e61698b4783babeca5d409b5346d'
-const CORE_TOOL_SCHEMA_SHA256 = '879ca66d264ee2ce0e90fcf94bade01049768d037612f926b6b3d179b665a20d'
+const TOOL_SCHEMA_SHA256 = '16f05a1bfdb563d0113bbd7527425197148ac395379d27e8f2f4fea13b022419'
+const CORE_TOOL_SCHEMA_SHA256 = '69e8c8b034900a2fb456d2331087603e78251a7d7d7dbf227c9f5876be637115'
 const PROJECT_CONTEXT = { projectId: 'project-1' }
 
 describe('tool registry contract', () => {

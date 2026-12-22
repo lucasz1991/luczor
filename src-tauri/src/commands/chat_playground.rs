@@ -373,6 +373,7 @@ pub fn chat_playground_window_close(
 }
 
 pub fn on_window_destroyed(app: &AppHandle, state: &ChatPlaygroundState) {
+    super::browser_panel::forget_window(CHAT_PLAYGROUND_LABEL);
     let binding = state.0.lock().ok().and_then(|mut state| state.take());
     if let Some(binding) = binding {
         if super::workflow_browser::panel_project_id().as_deref()

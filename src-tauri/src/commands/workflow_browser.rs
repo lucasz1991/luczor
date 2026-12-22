@@ -690,7 +690,8 @@ async fn run(
     // A missing/changed desktop monitor or overlay cannot block internal browsing.
     gate.check()?;
     if input.action == BrowserOperation::Open && app.get_webview(BROWSER_WEBVIEW_LABEL).is_none() {
-        diagnostic.phase = "navigation_start";
+        // Until the first navigation is dispatched below, only an empty webview exists. A failure
+        // here stays in the admission phase, so the same address may be opened again.
         let target = input.url.as_deref().map(url).transpose()?.unwrap_or(
             tauri::Url::parse("about:blank").map_err(|_| "workflow_browser_url_invalid")?,
         );
@@ -729,7 +730,7 @@ async fn run(
                 tauri::webview::NewWindowResponse::Deny
             }
         });
-        let host_label = super::browser_panel::target_window_label(&session.scope.project_id);
+        let host_label = super::browser_panel::target_window_label(app, &session.scope.project_id);
         let host = app
             .get_window(&host_label)
             .ok_or("browser_panel_host_unavailable")?;
@@ -744,6 +745,7 @@ async fn run(
         super::browser_panel::apply(app, &browser, &session.scope.project_id)?;
         install_navigation_tracking(&browser, app.clone(), session.clone()).await?;
         check(app, session, gate)?;
+        diagnostic.phase = "navigation_start";
         navigation_generation = Some(
             session
                 .navigation
@@ -1119,6 +1121,11 @@ async fn evaluate(
     .await
 }
 
+/// The first WebView2 start of a session can take several seconds on a busy machine, for example
+/// while a local model is loading. The wait stays revocable through the session check.
+#[cfg(windows)]
+const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Track actual navigation completion; WebView security and IPC isolation remain unchanged.
 #[cfg(windows)]
 async fn install_navigation_tracking(
@@ -1187,13 +1194,18 @@ async fn install_navigation_tracking(
         })
         .map_err(|_| "workflow_browser_host_boundary_unavailable")?;
     tauri::async_runtime::spawn_blocking(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + BROWSER_START_TIMEOUT;
         loop {
             check_session(&app, &session)?;
             match receiver.recv_timeout(Duration::from_millis(40)) {
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-                _ => return Err("workflow_browser_host_boundary_unavailable".into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("workflow_browser_start_timeout".into())
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("workflow_browser_host_boundary_unavailable".into())
+                }
             }
         }
     })

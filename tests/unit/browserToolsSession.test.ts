@@ -13,7 +13,14 @@ vi.mock('@/services/projectWorkspace', () => ({
     rootPath: workspace.rootPath,
     updatedAt: 10,
   })),
+  resolveWorkspacePrincipalId: vi.fn(async () => 'owner'),
+  getProjectWorkspace: vi.fn(async () => ({
+    status: 'ready',
+    rootPath: workspace.rootPath,
+    updatedAt: 10,
+  })),
 }))
+vi.mock('@/state/store', () => ({ state: { projects: [{ id: 'project' }] } }))
 import { browserTools } from '@/services/tools/browser'
 import {
   clearToolSessions,

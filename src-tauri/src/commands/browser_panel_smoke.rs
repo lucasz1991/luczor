@@ -553,6 +553,37 @@ async fn research_probe(
         let text = serde_json::to_value(text).unwrap();
         assert!(text["content"].as_str().unwrap().contains("User-agent"));
         println!("NATIVE_RESEARCH_LIVE_WEB_OK: Python public robots.txt read and native HTTPS download/export/hash verified");
+        // Same page and selector as the chat tool web_search. The search engine may
+        // demand a human confirmation at any time, so this reports instead of failing.
+        workflow_browser::wf_browser_action(
+            app.clone(),
+            caller(app),
+            action(
+                "navigate",
+                json!({"url":"https://html.duckduckgo.com/html/?q=WebView2","timeoutMs":30000}),
+            ),
+        )
+        .await?;
+        let found = workflow_browser::wf_browser_action(
+            app.clone(),
+            caller(app),
+            action("scan", json!({"selector":"a","limit":200})),
+        )
+        .await?;
+        let hits = found.data["elements"].as_array().map_or(0, |items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item["href"]
+                        .as_str()
+                        .is_some_and(|href| href.contains("uddg="))
+                })
+                .count()
+        });
+        println!(
+            "NATIVE_RESEARCH_LIVE_SEARCH: {hits} result links, next offset {}",
+            found.data["nextOffset"]
+        );
     }
     assert!(
         workflow_browser::wf_browser_action(

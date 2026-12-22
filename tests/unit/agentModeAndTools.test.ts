@@ -71,6 +71,7 @@ import { buildSystemPreamble, looksLikeInternalReasoningLeak, runAgent, shouldRe
 import { LocalInferenceError } from '@/services/inference/localModelManager'
 import { ChatEffectJournalError } from '@/services/chatEffectJournal'
 import { executionGate } from '@/services/executionGate'
+import { runResourceCoordinator } from '@/services/runs/resourceCoordinator'
 import { modelUsageSettings } from '@/services/inference/modelUsageSettings'
 import type { InferenceRequest } from '@/services/inference/types'
 import { resetAssistantProfile } from '@/services/assistantProfile'
@@ -277,6 +278,91 @@ describe('agent mode and tool reliability', () => {
     expect(result.workingContext?.toolAccess).toBe('read-only')
     expect(result.workingContext?.uncertainMutations).toContain(mutationKey('browser_navigate', unknownTarget))
     expect(result.finalText).toContain('frühere Navigation bleibt ungeklärt')
+  })
+
+  it('repeats a failed web read without holding project or desktop resources or leaving an open effect', async () => {
+    const before = vi.fn()
+    const occupied: string[][] = []
+    const execute = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        occupied.push(runResourceCoordinator.snapshot().occupied)
+        return { ok: false, code: 'workflow_browser_navigation_timeout', error: 'Zu langsam.', guidance: 'Retry once.' }
+      })
+      .mockImplementationOnce(async () => {
+        occupied.push(runResourceCoordinator.snapshot().occupied)
+        return { ok: true, url: 'https://example.com/', text: 'Belegter Inhalt' }
+      })
+    const definition = {
+      name: 'web_read',
+      category: 'app',
+      description: 'web_read',
+      mutating: true,
+      requiresApproval: true,
+      dataHandling: 'ephemeral',
+      effects: ['input'],
+      parameters: { type: 'object', properties: { url: { type: 'string' } } },
+      execute,
+    }
+    mocks.toOpenAITools.mockReturnValue([
+      {
+        type: 'function',
+        function: { name: 'web_read', description: 'web_read', parameters: definition.parameters },
+      },
+    ])
+    mocks.getTool.mockImplementation(name => (name === 'web_read' ? definition : undefined))
+    mocks.awaitApproval.mockResolvedValue(true)
+    const target = { url: 'https://example.com/' }
+    mocks.streamChatWithTools
+      .mockResolvedValueOnce(browserAgentCall('read-1', 'web_read', target))
+      .mockResolvedValueOnce(browserAgentCall('read-2', 'web_read', target))
+      .mockResolvedValueOnce({ content: 'Laut example.com: Belegter Inhalt.', toolCalls: [], rawToolCalls: [] })
+    const result = await runAgent({
+      projectId: 'project-2',
+      mode: 'act',
+      maxRounds: 4,
+      effectJournal: { before },
+      baseMessages: [{ role: 'user', content: 'Recherchiere example.com' }],
+      inferenceGateway: {
+        id: 'local-browser-test',
+        target: 'local_llama_cpp',
+        streamChatWithTools: mocks.streamChatWithTools,
+      },
+    })
+    expect(execute).toHaveBeenCalledTimes(2)
+    // Each call still needs its own decision outside full access.
+    expect(mocks.awaitApproval).toHaveBeenCalledTimes(2)
+    expect(before).not.toHaveBeenCalled()
+    expect(occupied).toEqual([[], []])
+    expect(result.workingContext?.uncertainMutations ?? []).toEqual([])
+    expect(result.finalText).toContain('Belegter Inhalt')
+  })
+
+  it('keeps web reads locked in observe mode', async () => {
+    const execute = vi.fn()
+    mocks.getTool.mockReturnValue({
+      name: 'web_search',
+      category: 'app',
+      mutating: true,
+      requiresApproval: true,
+      parameters: { type: 'object', properties: { query: { type: 'string' } } },
+      execute,
+    })
+    mocks.streamChatWithTools
+      .mockResolvedValueOnce(browserAgentCall('search', 'web_search', { query: 'x' }))
+      .mockResolvedValueOnce({ content: 'Im Beobachten-Modus gesperrt.', toolCalls: [], rawToolCalls: [] })
+    await runAgent({
+      projectId: 'project-2',
+      mode: 'observe',
+      maxRounds: 2,
+      baseMessages: [{ role: 'user', content: 'Suche x' }],
+    })
+    expect(execute).not.toHaveBeenCalled()
+    const request = mocks.streamChatWithTools.mock.calls[1]![0] as InferenceRequest
+    expect(JSON.parse(request.messages.find(message => message.role === 'tool')!.content)).toMatchObject({
+      ok: false,
+      output: { code: 'tool_mode_restricted' },
+    })
   })
 
   it('passes actionable validation back to the model without executing the invalid tool', async () => {
@@ -3354,6 +3440,9 @@ describe('agent mode and tool reliability', () => {
     expect(shouldRequireToolCall('Du sollst die Aufgaben speichern')).toBe(true)
     expect(shouldRequireToolCall('Ändere die Projektbeschreibung.')).toBe(true)
     expect(shouldRequireToolCall('Öffne jetzt die Seite.')).toBe(true)
+    expect(shouldRequireToolCall('Recherchiere die aktuellen Strompreise.')).toBe(true)
+    expect(shouldRequireToolCall('Kannst du das bitte im Internet recherchieren?')).toBe(true)
+    expect(shouldRequireToolCall('Ist Google besser als Bing?')).toBe(false)
     expect(shouldRequireToolCall('Wie geht es dir heute?')).toBe(false)
     expect(shouldRequireToolCall('Wie öffne ich das?')).toBe(false)
     expect(shouldRequireToolCall('Bitte nichts löschen.')).toBe(false)

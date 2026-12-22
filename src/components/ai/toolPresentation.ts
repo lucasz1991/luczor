@@ -2,6 +2,8 @@ import type { ActivityStatus, ActivityStep } from './types'
 
 const toolLabels = new Map<string, string>(
   Object.entries({
+    web_search: 'Im Web suchen',
+    web_read: 'Webseite lesen',
     browser_open: 'Browser öffnen',
     browser_close: 'Browser beenden',
     browser_status: 'Browser-Sitzung prüfen',
@@ -96,7 +98,7 @@ export function toolDisplayLabel(label: string): string {
 
 export function toolDisplayIcon(tool: ActivityStep): string {
   const name = tool.label
-  if (name.startsWith('browser_')) return 'panel'
+  if (name.startsWith('browser_') || name === 'web_read') return 'panel'
   if (name.startsWith('agent_')) return 'spark'
   if (name.startsWith('fs_') || name.startsWith('project_cloud_') || name === 'workspace_get') return 'folder'
   if (name.startsWith('model_') || name.startsWith('local_model')) return 'settings'

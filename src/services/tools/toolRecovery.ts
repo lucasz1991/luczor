@@ -1,5 +1,6 @@
 import { compactToolOutput } from '@/services/inference/contextBudget'
 import { getBrowserFailure } from '@/services/browserFailure'
+import { isWebRead } from './webReads'
 
 type Outcome = { ok: boolean; error?: string; output?: unknown }
 type Recovery = {
@@ -150,6 +151,13 @@ function recovery(name: string, outcome: Outcome): Recovery | undefined {
         guidance:
           "Use the task's HTTP(S) URL, file URL or absolute local file path without embedded credentials. Correct the invalid URL before another attempt; status and cleanup cannot repair it.",
       }
+    if (code === 'workflow_browser_start_timeout')
+      return {
+        code,
+        guidance:
+          'The browser engine started too slowly; no page was opened. Repeat the same browser_open call once. If it fails again, report this code instead of trying other tools.',
+        next_tool: 'browser_open',
+      }
     if (/host_|hosts_|monitor_|requires_windows_webview2/u.test(code))
       return {
         code,
@@ -256,6 +264,8 @@ export class ToolRecoveryGuard {
   // Closing or observing a session does not establish whether an earlier input took effect.
   private uncertainBrowserOutcome = false
   private closeFailures = 0
+  /** Consecutive failures per tool. A failed page read may be repeated, but not without end. */
+  private webFailures = new Map<string, number>()
   private localVisionUnavailable = false
   private fileSelectionFailures = 0
   private observedFiles = new Map<string, { path: string; file_ref?: string }>()
@@ -324,6 +334,7 @@ export class ToolRecoveryGuard {
     if (this.uncertainBrowserOutcome && browserEffects.has(name) && name !== 'browser_close') return false
     if (name.startsWith('fs_') && this.prerequisiteBlocks.has('workspace')) return false
     if (name === 'os_screen_capture' && this.prerequisiteBlocks.has('screen')) return false
+    if (isWebRead(name)) return (this.webFailures.get(name) ?? 0) < (name === 'web_search' ? 3 : 5)
     if (
       !this.uncertainBrowserOutcome &&
       this.missingSessionObservations > 0 &&
@@ -367,6 +378,17 @@ export class ToolRecoveryGuard {
     }
     const repeated = this.repeatedRead(name, args)
     if (repeated) return repeated
+    if (isWebRead(name) && !this.canOffer(name))
+      return {
+        ok: false,
+        error: 'Dieser Webzugriff ist nach mehreren Fehlschlägen in Folge für den Auftrag pausiert.',
+        output: {
+          code: 'web_read_paused',
+          executed: false,
+          guidance:
+            'Answer from the pages already read, or report that the web research failed together with the last error code. Do not present remembered facts as researched.',
+        },
+      }
     if (name === 'fs_read' && this.fileSelectionFailures >= 2) {
       const observed = [...this.observedFiles.values()].some(file =>
         args.file_ref !== undefined
@@ -441,6 +463,10 @@ export class ToolRecoveryGuard {
     mutating = false,
     assistanceState = ''
   ): Outcome {
+    if (isWebRead(name)) {
+      if (outcome.ok) this.webFailures.delete(name)
+      else this.webFailures.set(name, (this.webFailures.get(name) ?? 0) + 1)
+    }
     if (outcome.ok) {
       const readiness = details(outcome.output)
       if (name === 'workspace_get' && readiness?.bound === true && readiness.status === 'ready')

@@ -23,6 +23,40 @@ const observedPage = {
 }
 
 describe('tool failure recovery', () => {
+  it('lets failed web reads repeat, but pauses the path after several failures in a row', () => {
+    const guard = new ToolRecoveryGuard()
+    const failure = { ok: false, error: 'Zu langsam.', output: { code: 'workflow_browser_navigation_timeout' } }
+    for (let index = 0; index < 2; index++) guard.record('web_search', { query: 'x' }, failure)
+    expect(guard.blocked('web_search', { query: 'x' })).toBeUndefined()
+    guard.record('web_search', { query: 'x' }, { ok: true, output: { results: [] } })
+    for (let index = 0; index < 3; index++) guard.record('web_search', { query: 'x' }, failure)
+    expect(guard.canOffer('web_search')).toBe(false)
+    expect(guard.blocked('web_search', { query: 'y' })).toMatchObject({ output: { code: 'web_read_paused' } })
+    // A blocked search engine does not take away known addresses or the browser itself.
+    expect(guard.blocked('web_read', { url: 'https://example.com/' })).toBeUndefined()
+    expect(guard.canOffer('browser_open')).toBe(true)
+  })
+  it('recommends opening again after a slow browser start', () => {
+    const guard = new ToolRecoveryGuard()
+    const outcome = guard.record(
+      'browser_open',
+      { url: 'https://example.test' },
+      browserFailureOutcome({
+        version: 1,
+        code: 'workflow_browser_start_timeout',
+        phase: 'admission',
+        operation: 'open',
+        backend: 'webview2',
+        elapsedMs: 12000,
+        outcome: 'not_started',
+      })
+    )
+    expect(outcome).toMatchObject({
+      error: expect.stringContaining('keine Seite geöffnet'),
+      output: { recovery: { code: 'workflow_browser_start_timeout', next_tool: 'browser_open' } },
+    })
+    expect(guard.blocked('browser_open', { url: 'https://example.test' })).toBeUndefined()
+  })
   it('suppresses repeat agent attempts only for the same capabilities and admission state', () => {
     const guard = new ToolRecoveryGuard()
     const args = { target: 'device', device_id: 'laptop', role: 'review', tools: ['fs_read', 'fs_stat'] }

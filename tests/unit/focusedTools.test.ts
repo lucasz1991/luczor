@@ -119,6 +119,45 @@ describe('focused local tool context', () => {
     expect(selected).toContain('browser_dom_scan')
     expect(focus.select([], [], 6, ['browser_open'])).toEqual([])
   })
+  it.each([
+    'Recherchiere bitte die aktuellen Strompreise',
+    'Kannst du im Internet nach WebView2 suchen?',
+    'Google mal nach der Adresse',
+    'Mach eine Websuche zu Tauri 3',
+  ])('offers search and reading first for the research request "%s"', objective => {
+    for (const budget of [6, 8]) {
+      const selected = focusedTools(objective, () => [])
+        .select(toOpenAITools(), [], budget)
+        .map(tool => tool.function.name)
+      expect(selected).toEqual(expect.arrayContaining(['web_search', 'web_read']))
+      expect(selected.some(name => name.startsWith('os_'))).toBe(false)
+    }
+  })
+  it('keeps a web lookup available for questions that never mention the web, behind every better match', () => {
+    const usage = toOpenAITools()
+      .filter(tool => tool.function.name.startsWith('fs_'))
+      .map(tool => ({ name: tool.function.name, calls: 50, successes: 50, failures: 0, durationMs: 1 }))
+    expect(usage.length).toBeGreaterThan(6)
+    for (const budget of [6, 8]) {
+      const selected = focusedTools('Wer hat gestern in der Bundesliga gewonnen?', () => [])
+        .select(toOpenAITools(), usage, budget)
+        .map(tool => tool.function.name)
+      expect(selected).toEqual(expect.arrayContaining(['web_search', 'web_read']))
+    }
+    const files = focusedTools('Lies die Datei README', () => [])
+      .select([...pool, ...toOpenAITools().filter(tool => tool.function.name.startsWith('web_'))])
+      .map(tool => tool.function.name)
+    expect(files).toContain('fs_read')
+    expect(files.slice(0, files.indexOf('fs_read'))).not.toContain('web_search')
+  })
+  it('finds web research through the tool catalog', async () => {
+    const focus = focusedTools('Hallo', () => [])
+    focus.select(toOpenAITools())
+    for (const query of ['recherche', 'recherchieren', 'websuche', 'research online'])
+      expect(await focus.selector.execute({ query }, { projectId: 'project' })).toMatchObject({
+        available: expect.arrayContaining([expect.objectContaining({ name: 'web_search' })]),
+      })
+  })
   it('does not offer an external OS browser just because its description mentions the internal browser', () => {
     const definitions = [
       ...pool,

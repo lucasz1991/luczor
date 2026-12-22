@@ -311,6 +311,11 @@ export function focusedTools(
       )
       const text = objective.toLowerCase()
       const browserObjective = /browser|web|url|internet|seite/.test(text)
+      // Finding something out needs search and reading, not a sequence of browser actions.
+      const researchObjective =
+        /recherch|\bresearch|\binternet\b|\bonline\b|im netz\b|\bgoogl|duckduckgo|web ?such|web ?search|\bnews\b|schlagzeilen|aktuelle[nrs]? (?:nachricht|meldung|preis|kurs)/.test(
+          text
+        )
       const desktopObjective =
         /desktop|bildschirm|screen|fenster|window|maus|mouse|tastatur|keyboard|extern|chrome|firefox|edge|hardware|diagnos|system/.test(
           text
@@ -324,6 +329,7 @@ export function focusedTools(
           : []
       if (/datei|repo|code|file|ordner|software/.test(text))
         preferred.push('fs_list', 'fs_read', 'fs_search', 'project_terminal_run')
+      if (researchObjective || browserObjective) preferred.push('web_search', 'web_read')
       if (browserObjective)
         preferred.push('browser_status', 'browser_open', 'browser_dom_scan', 'browser_click', 'browser_fill')
       if (/gerät|system|linux|windows|leistung|hardware/.test(text))
@@ -360,12 +366,17 @@ export function focusedTools(
           ...exact,
           // Opening is a prerequisite for every page read. A high lexical rank
           // for status/read/screenshot must not hide open or the first DOM scan.
+          ...(researchObjective ? ['web_search', 'web_read'] : []),
           ...(browserObjective ? ['browser_open', 'browser_dom_scan'] : []),
           ...repositoryFirst,
           ...(compactSelection ? taskPreferred : []),
           ...matched,
           ...preferred,
           ...(compactSelection ? pinned.map(tool => tool.function.name) : []),
+          // Questions about current facts rarely name the web. Without a better match, offer the lookup
+          // instead of leaving the model to claim that it has no access.
+          'web_search',
+          'web_read',
           ...topToolUsage(pool, usage).map(tool => tool.name),
           ...(pool.length <= (archive ? 8 : 9) ? pool.map(tool => tool.function.name) : []),
         ]),
@@ -373,7 +384,7 @@ export function focusedTools(
       const selected = order
         .filter(
           name =>
-            !browserObjective ||
+            !(browserObjective || researchObjective) ||
             desktopObjective ||
             !name.startsWith('os_') ||
             requested.includes(name) ||
