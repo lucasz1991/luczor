@@ -1,6 +1,6 @@
 [package]
 name = "tauri-app"
-version = "2.9.16"
+version = "2.9.17"
 description = "A Tauri App"
 authors = ["Luczor"]
 edition = "2021"
