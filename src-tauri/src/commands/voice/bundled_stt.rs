@@ -186,8 +186,9 @@ fn audio_context_frames(samples: usize, timed_speech: bool) -> i32 {
 /// Check unpadded 20 ms frames before prompting. A steady tone or a fan
 /// followed by silence can otherwise produce a plausible one-word reply.
 fn has_speech_energy(samples: &[f32]) -> bool {
-    let mut levels: Vec<f32> = samples
-        .chunks_exact(320)
+    let (frames, _) = samples.as_chunks::<320>();
+    let mut levels: Vec<f32> = frames
+        .iter()
         .filter_map(|frame| {
             let mean = frame.iter().sum::<f32>() / 320.0;
             let energy = frame.iter().map(|x| (x - mean).powi(2)).sum::<f32>();
