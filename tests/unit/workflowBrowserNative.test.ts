@@ -634,6 +634,11 @@ describe('workflow session and image IPC contracts', () => {
     expect(
       await run({ clicked: true, settle: { navigated: true, arrived: false, loading: false } })
     ).not.toHaveProperty('guidance')
+    expect(await run({ clicked: true, settle: { navigated: false, waiting: false } })).not.toHaveProperty('guidance')
+    expect(await run({ clicked: true, settle: { navigated: false, waiting: true } })).toMatchObject({
+      status: 'ok',
+      guidance: expect.stringContaining('Do not repeat the action'),
+    })
     expect(await run({ clicked: true, settle: { navigated: true, arrived: true, loading: true } })).toMatchObject({
       guidance: expect.stringContaining('still loading'),
     })

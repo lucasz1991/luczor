@@ -161,9 +161,11 @@ export function createWorkflowBrowser(context: {
             ? 'This is an empty blank page. To test forms or links, use browser_navigate with the task URL or an existing project_path returned by fs_write/fs_list, then use its observation. A screenshot cannot add interactive elements.'
             : settle?.navigated === true && settle.arrived === false && settle.loading === true
               ? 'The action started a page change that has not arrived yet; this observation still shows the previous page. Do not repeat the action. Use browser_dom_scan to see the new page.'
-              : settle?.loading === true || result.data.readiness === 'interactive'
-                ? 'The page is usable but still loading. If something expected is missing, use browser_dom_scan once more before acting.'
-                : undefined
+              : settle?.waiting === true
+                ? 'The action was carried out, but the page still waits for an answer from its server; this observation may show the state before it. Do not repeat the action. Use browser_dom_scan to see the result.'
+                : settle?.loading === true || result.data.readiness === 'interactive'
+                  ? 'The page is usable but still loading. If something expected is missing, use browser_dom_scan once more before acting.'
+                  : undefined
       return {
         ...result,
         observation: {

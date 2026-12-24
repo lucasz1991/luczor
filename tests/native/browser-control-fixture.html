@@ -99,6 +99,8 @@
       >
         Loeschen
       </button>
+      <a id="spa" href="/control-async-page">Zugaenge</a>
+      <button id="async" type="button">Zugang anlegen</button>
       <p id="out">Bereit</p>
       <button id="buy" type="button" onclick="this.textContent = 'Gekauft'">Kaufen</button>
     </main>
@@ -107,6 +109,17 @@
       <button type="button" onclick="document.getElementById('cookie').remove()">Alle akzeptieren</button>
     </div>
     <script>
+      // Like Livewire, Vue or React: the result comes with a background request, not a new page.
+      document.getElementById('async').addEventListener('click', async () => {
+        const answer = await (await fetch('/control-async')).text()
+        document.getElementById('out').textContent = answer
+      })
+      document.getElementById('spa').addEventListener('click', async event => {
+        event.preventDefault()
+        const answer = await (await fetch('/control-async')).text()
+        history.pushState({}, '', '/control-async-page')
+        document.querySelector('main').innerHTML = '<h1 id="hit">Seite: ' + answer + '</h1>'
+      })
       document.getElementById('md').addEventListener('mousedown', () => {
         document.getElementById('menu').hidden = false
       })

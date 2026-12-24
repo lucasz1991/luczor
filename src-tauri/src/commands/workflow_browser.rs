@@ -5,6 +5,7 @@ use super::BROWSER_WEBVIEW_LABEL;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,10 +20,52 @@ struct Session {
     gate: Mutex<Option<ExecutionLease>>,
     policy_violation: AtomicBool,
     navigation: Mutex<NavigationTracker>,
+    /// Background requests of the page, to see the answer to an action that loads no new page.
+    requests: Mutex<RequestTracker>,
     /// Page dialogs that were answered during the running operation, oldest first.
     dialogs: Mutex<Vec<Value>>,
     /// Whether the running operation answers a confirmation question of the page with OK.
     accept_confirm: AtomicBool,
+}
+
+/// Script requests (fetch, XHR) that are still unanswered, each with its position in the
+/// session. Livewire, Vue or React pages show the result of a click only once such a request
+/// has been answered. WebKitGTK reports none, so nothing is waited for there.
+#[derive(Default)]
+struct RequestTracker {
+    sequence: u64,
+    pending: HashMap<String, u64>,
+}
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl RequestTracker {
+    fn started(&mut self, id: &str, kind: &str) {
+        // A redirect repeats the same ID and stays one request.
+        if matches!(kind, "Fetch" | "XHR")
+            && self.pending.len() < 500
+            && !self.pending.contains_key(id)
+        {
+            self.sequence = self.sequence.saturating_add(1);
+            self.pending.insert(id.to_string(), self.sequence);
+        }
+    }
+    fn finished(&mut self, id: &str) {
+        self.pending.remove(id);
+    }
+    /// Whether a request that began after this position still waits for its answer.
+    fn waiting_since(&self, position: u64) -> bool {
+        self.pending.values().any(|sequence| *sequence > position)
+    }
+    fn event(&mut self, name: &str, event: &Value) {
+        let Some(id) = event["requestId"].as_str() else {
+            return;
+        };
+        match name {
+            "Network.requestWillBeSent" => self.started(id, event["type"].as_str().unwrap_or("")),
+            // An event stream stays open by design and never counts as an answer to wait for.
+            "Network.responseReceived" if event["response"]["mimeType"] != "text/event-stream" => {}
+            _ => self.finished(id),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -698,6 +741,7 @@ async fn browser_action_inner(
                 gate: Mutex::new(None),
                 policy_violation: AtomicBool::new(false),
                 navigation: Mutex::new(NavigationTracker::default()),
+                requests: Mutex::new(RequestTracker::default()),
                 dialogs: Mutex::new(Vec::new()),
                 accept_confirm: AtomicBool::new(false),
             });
@@ -952,7 +996,15 @@ async fn run(
             };
             // Pages keep building after they report ready; the observation that follows
             // should show the finished page.
-            quiet(app, session, gate, &browser, Duration::from_millis(1200)).await?;
+            quiet(
+                app,
+                session,
+                gate,
+                &browser,
+                Duration::from_millis(1200),
+                REST,
+            )
+            .await?;
             json!({"opened":true,"readiness":readiness})
         }
         BrowserOperation::Download => {
@@ -1064,6 +1116,11 @@ async fn run(
                 .lock()
                 .map(|tracker| (tracker.started_count, tracker.committed_count))
                 .map_err(|_| "workflow_browser_navigation_unavailable")?;
+            let requests_before = session
+                .requests
+                .lock()
+                .map(|tracker| tracker.sequence)
+                .unwrap_or(u64::MAX);
             // Admission is rechecked after waiting. The effect phase is never retried.
             check(app, session, gate)?;
             diagnostic.phase = if matches!(
@@ -1112,8 +1169,14 @@ async fn run(
                     gate,
                     &browser,
                     navigation_before,
+                    requests_before,
                     &current_url,
                     timeout.min(SETTLE_BUDGET),
+                    if input.action == BrowserOperation::Fill {
+                        TYPING_REST
+                    } else {
+                        REST
+                    },
                 )
                 .await?;
             }
@@ -1165,6 +1228,13 @@ async fn run(
 const USABLE_DOCUMENT_GRACE: Duration = Duration::from_millis(2500);
 /// The longest wait for the result of a click, key press or form submission to show.
 const SETTLE_BUDGET: Duration = Duration::from_secs(10);
+/// The longest wait for a background request that the action set off. A page that keeps a
+/// request open on purpose costs this much once per action.
+const REQUEST_PATIENCE: Duration = Duration::from_secs(8);
+/// A page counts as at rest once its content has not changed for this long.
+const REST: Duration = Duration::from_millis(250);
+/// Search fields usually wait 150 to 300 ms for further typing before they ask their server.
+const TYPING_REST: Duration = Duration::from_millis(450);
 /// Obstacles such as a banner over a button rarely go away by themselves.
 const OBSTACLE_PATIENCE: Duration = Duration::from_millis(2500);
 /// A target that is not on the page yet may still be rendered by the page's scripts.
@@ -1207,11 +1277,12 @@ async fn quiet(
     gate: &ExecutionLease,
     browser: &Webview,
     limit: Duration,
+    rest: Duration,
 ) -> Result<(), String> {
     if let Ok(current) = browser.url() {
         let _ = dom_call(
             browser,
-            json!({"action":"settle","expectedUrl":current.as_str(),"timeoutMs":limit.as_millis(),"quietMs":250}),
+            json!({"action":"settle","expectedUrl":current.as_str(),"timeoutMs":limit.as_millis(),"quietMs":rest.as_millis()}),
             app.clone(),
             session.clone(),
             gate.clone(),
@@ -1222,17 +1293,72 @@ async fn quiet(
     check(app, session, gate)
 }
 
-/// After an action, wait for what it set in motion: a navigation it started has to arrive and
-/// a page that keeps building has to come to rest. The observation that follows then shows the
+/// Wait for the answers to the background requests an action set off and for the page to show
+/// them. An answer may trigger the next request, so this repeats a few times. Returns whether
+/// an answer is still missing at the end.
+async fn answered(
+    app: &AppHandle,
+    session: &Arc<Session>,
+    gate: &ExecutionLease,
+    browser: &Webview,
+    navigations_before: u64,
+    requests_before: u64,
+    limit: Duration,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + limit;
+    let waiting = || {
+        session
+            .requests
+            .lock()
+            .is_ok_and(|tracker| tracker.waiting_since(requests_before))
+    };
+    for _ in 0..4 {
+        if !waiting() {
+            return Ok(false);
+        }
+        while waiting() {
+            check(app, session, gate)?;
+            // A real page change replaces the document and is awaited on its own.
+            if session
+                .navigation
+                .lock()
+                .is_ok_and(|tracker| tracker.started_count != navigations_before)
+            {
+                return Ok(false);
+            }
+            if Instant::now() >= deadline {
+                return Ok(true);
+            }
+            pause(50).await?;
+        }
+        quiet(
+            app,
+            session,
+            gate,
+            browser,
+            Duration::from_millis(1000),
+            REST,
+        )
+        .await?;
+    }
+    // A page that asks its server all the time is not waiting for this action.
+    Ok(false)
+}
+
+/// After an action, wait for what it set in motion: a background request has to be answered, a
+/// navigation it started has to arrive and a page that keeps building has to come to rest. The observation that follows then shows the
 /// result of the action instead of the page as it was before.
+#[allow(clippy::too_many_arguments)]
 async fn settle(
     app: &AppHandle,
     session: &Arc<Session>,
     gate: &ExecutionLease,
     browser: &Webview,
     before: (u64, u64),
+    requests_before: u64,
     source_url: &str,
     budget: Duration,
+    rest: Duration,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + budget;
     quiet(
@@ -1241,6 +1367,17 @@ async fn settle(
         gate,
         browser,
         budget.min(Duration::from_millis(1500)),
+        rest,
+    )
+    .await?;
+    let waiting = answered(
+        app,
+        session,
+        gate,
+        browser,
+        before.0,
+        requests_before,
+        budget.min(REQUEST_PATIENCE),
     )
     .await?;
     let navigation = || {
@@ -1261,7 +1398,7 @@ async fn settle(
         .url()
         .is_ok_and(|current| current.as_str() != source_url);
     if !started && !moved {
-        return Ok(json!({"navigated":false}));
+        return Ok(json!({"navigated":false,"waiting":waiting}));
     }
     let mut usable_since: Option<Instant> = None;
     let (arrived, loading) = loop {
@@ -1300,9 +1437,17 @@ async fn settle(
         pause(50).await?;
     };
     if arrived {
-        quiet(app, session, gate, browser, Duration::from_millis(1000)).await?;
+        quiet(
+            app,
+            session,
+            gate,
+            browser,
+            Duration::from_millis(1000),
+            REST,
+        )
+        .await?;
     }
-    Ok(json!({"navigated":true,"arrived":arrived,"loading":loading}))
+    Ok(json!({"navigated":true,"arrived":arrived,"loading":loading,"waiting":waiting}))
 }
 
 #[path = "workflow_browser_download.rs"]
@@ -1384,6 +1529,52 @@ async fn evaluate(
 /// while a local model is loading. The wait stays revocable through the session check.
 #[cfg(windows)]
 const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Follow the start and end of the page's requests. Only their ID and kind are kept, never an
+/// address or content, and the browser keeps no copy of the answers for this either.
+#[cfg(windows)]
+unsafe fn track_requests(
+    webview: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    session: &Arc<Session>,
+) -> windows::core::Result<()> {
+    for name in [
+        "Network.requestWillBeSent",
+        "Network.responseReceived",
+        "Network.loadingFinished",
+        "Network.loadingFailed",
+    ] {
+        let session = session.clone();
+        let handler = webview2_com::DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+            move |_, args| {
+                if let Some(args) = args {
+                    let mut raw = windows::core::PWSTR::null();
+                    args.ParameterObjectAsJson(&mut raw)?;
+                    let text = webview2_com::take_pwstr(raw);
+                    if let Ok(event) = serde_json::from_str::<Value>(&text) {
+                        if let Ok(mut tracker) = session.requests.lock() {
+                            tracker.event(name, &event);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+        let event = webview2_com::CoTaskMemPWSTR::from(name);
+        let mut token = 0;
+        webview
+            .GetDevToolsProtocolEventReceiver(*event.as_ref().as_pcwstr())?
+            .add_DevToolsProtocolEventReceived(&handler, &mut token)?;
+    }
+    let method = webview2_com::CoTaskMemPWSTR::from("Network.enable");
+    let parameters = webview2_com::CoTaskMemPWSTR::from(
+        r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#,
+    );
+    webview.CallDevToolsProtocolMethod(
+        *method.as_ref().as_pcwstr(),
+        *parameters.as_ref().as_pcwstr(),
+        &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+    )
+}
 
 /// Track actual navigation completion; WebView security and IPC isolation remain unchanged.
 #[cfg(windows)]
@@ -1515,6 +1706,10 @@ async fn install_navigation_tracking(
                         .and_then(|settings| settings.SetAreDefaultScriptDialogsEnabled(false))
                         .and_then(|_| webview.add_ScriptDialogOpening(&dialog, &mut dialog_token))
                         .map_err(|_| "workflow_browser_dialog_handling_unavailable")?;
+                    // Without these events the browser still works; it only looks earlier.
+                    if let Err(error) = track_requests(&webview, &callback_session) {
+                        eprintln!("workflow_browser_request_tracking_unavailable: {error}");
+                    }
                 }
                 Ok(())
             })();
@@ -1749,6 +1944,7 @@ mod tests {
             gate: Mutex::new(None),
             policy_violation: AtomicBool::new(false),
             navigation: Mutex::new(NavigationTracker::default()),
+            requests: Mutex::new(RequestTracker::default()),
             dialogs: Mutex::new(Vec::new()),
             accept_confirm: AtomicBool::new(false),
         });
@@ -2192,6 +2388,38 @@ mod tests {
         assert_eq!(tracker.in_flight, Some(3));
         tracker.finished(3, true);
         assert_eq!(tracker.in_flight, None);
+    }
+
+    #[test]
+    fn only_script_requests_begun_after_an_action_are_waited_for() {
+        let mut tracker = RequestTracker::default();
+        let begin = |id: &str, kind: &str| json!({"requestId":id,"type":kind});
+        // A request from before the action, for example a long poll, never delays it.
+        tracker.event("Network.requestWillBeSent", &begin("poll", "XHR"));
+        let before = tracker.sequence;
+        tracker.event("Network.requestWillBeSent", &begin("image", "Image"));
+        assert!(!tracker.waiting_since(before));
+        tracker.event("Network.requestWillBeSent", &begin("click", "Fetch"));
+        // A redirect repeats the ID.
+        tracker.event("Network.requestWillBeSent", &begin("click", "Fetch"));
+        assert!(tracker.waiting_since(before));
+        tracker.event(
+            "Network.responseReceived",
+            &json!({"requestId":"click","response":{"mimeType":"application/json"}}),
+        );
+        assert!(tracker.waiting_since(before), "the body is still arriving");
+        tracker.event("Network.loadingFinished", &json!({"requestId":"click"}));
+        assert!(!tracker.waiting_since(before));
+        tracker.event("Network.requestWillBeSent", &begin("stream", "Fetch"));
+        tracker.event(
+            "Network.responseReceived",
+            &json!({"requestId":"stream","response":{"mimeType":"text/event-stream"}}),
+        );
+        assert!(!tracker.waiting_since(before));
+        tracker.event("Network.requestWillBeSent", &begin("broken", "Fetch"));
+        tracker.event("Network.loadingFailed", &json!({"requestId":"broken"}));
+        assert!(!tracker.waiting_since(before));
+        assert_eq!(tracker.pending.len(), 1);
     }
 
     #[test]

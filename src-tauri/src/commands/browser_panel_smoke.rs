@@ -96,6 +96,9 @@ fn native_probe(research_only: bool, live_public: bool, isolated_acceptance: boo
                         include_str!("../../../tests/native/browser-control-fixture.html")
                             .to_string(),
                     )
+                } else if request.starts_with("GET /control-async ") {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    ("text/plain", "Antwort vom Server".to_string())
                 } else if request.starts_with("GET /control-slow ") {
                     std::thread::sleep(Duration::from_millis(1500));
                     (
@@ -665,6 +668,32 @@ async fn control_probe(app: &AppHandle, host: &str, base: &Value) -> Result<(), 
         started.elapsed().as_millis()
     );
 
+    // Pages that answer a click with a background request (Livewire, Vue, React): the
+    // observation right after the click must show the answer, not the state before it.
+    act("navigate", json!({"url":control})).await?;
+    let started = std::time::Instant::now();
+    let answered = act("click", json!({"selector":"#async"})).await?;
+    let seen = act("read", json!({"selector":"#out"})).await?;
+    assert_eq!(
+        seen.data["text"], "Antwort vom Server",
+        "{}",
+        answered.data
+    );
+    assert_eq!(answered.data["settle"]["waiting"], false);
+    println!(
+        "CONTROL_PROBE_BACKGROUND_REQUEST_MS={}",
+        started.elapsed().as_millis()
+    );
+    let moved = act("click", json!({"selector":"role=link[name=\"Zugaenge\"]"})).await?;
+    assert!(
+        moved.url.ends_with("/control-async-page"),
+        "{} {}",
+        moved.url,
+        moved.data
+    );
+    assert_eq!(moved.data["settle"]["arrived"], true, "{}", moved.data);
+    assert_eq!(text("#hit").await?, "Seite: Antwort vom Server");
+
     // A page whose image never arrives is usable instead of a navigation timeout.
     let started = std::time::Instant::now();
     let hang = act(
@@ -683,7 +712,7 @@ async fn control_probe(app: &AppHandle, host: &str, base: &Value) -> Result<(), 
         "CONTROL_PROBE_HANGING_PAGE_MS={}",
         started.elapsed().as_millis()
     );
-    println!("NATIVE_BROWSER_CONTROL_OK: names and state, banner, dialogs, mousedown, hidden checkbox, select by label, submit, Enter, slow link, hanging resource");
+    println!("NATIVE_BROWSER_CONTROL_OK: names and state, banner, dialogs, mousedown, hidden checkbox, select by label, submit, Enter, slow link, background request, in-page navigation, hanging resource");
     Ok(())
 }
 
