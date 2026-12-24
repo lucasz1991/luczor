@@ -82,7 +82,9 @@ fn shell_command(shell: Shell, text: &str) -> Result<Command, String> {
             command
                 .args(["/D", "/V:ON", "/S", "/C"])
                 .raw_arg(format!(
-                    "\"chcp 65001>nul & \"{}\" /D /V:OFF /S /C \"!LUCZOR_SHELL_COMMAND!\"\"",
+                    // The full path: with an incomplete PATH, umlauts would arrive garbled.
+                    "\"\"{}\" 65001>nul & \"{}\" /D /V:OFF /S /C \"!LUCZOR_SHELL_COMMAND!\"\"",
+                    system_executable("chcp.com").display(),
                     cmd.display()
                 ))
                 .env("LUCZOR_SHELL_COMMAND", text);
@@ -204,6 +206,19 @@ mod tests {
             output.stdout
         );
         assert!(shell_command(Shell::Cmd, "echo a\necho b").is_err());
+        // UTF-8 output must not depend on the PATH of the app.
+        let mut command = shell_command(Shell::Cmd, "echo Größe").unwrap();
+        command
+            .current_dir(working_directory(None).unwrap())
+            .env("PATH", "");
+        let output = super::super::process::run_bounded_command(
+            command,
+            None,
+            Duration::from_secs(30),
+            MAX_OUTPUT,
+        )
+        .unwrap();
+        assert!(output.stdout.contains("Größe"), "{}", output.stdout);
     }
     #[test]
     fn prompts_cannot_wait_and_timeouts_stop_the_command() {
