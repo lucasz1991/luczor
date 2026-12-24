@@ -63,6 +63,9 @@ fn native_probe(research_only: bool, live_public: bool, isolated_acceptance: boo
         let mut unanswered = Vec::new();
         while !server_stop.load(Ordering::Acquire) {
             if let Ok((mut socket, _)) = listener.accept() {
+                // Windows hands the listener's non-blocking mode to the accepted socket. Reading
+                // before the request arrived would then answer it with the wrong page.
+                let _ = socket.set_nonblocking(false);
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(1)));
                 let mut request = [0u8; 4096];
                 let _ = socket.read(&mut request);
