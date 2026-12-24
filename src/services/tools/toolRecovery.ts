@@ -29,7 +29,11 @@ function details(output: unknown): Record<string, unknown> | undefined {
 
 /** Only the host's confirmed action envelope can carry an automatic observation. */
 function actionObservation(name: string, output: unknown): { status: 'ok' | 'unavailable'; code?: string } | undefined {
-  if (!['browser_open', 'browser_navigate', 'browser_click', 'browser_fill', 'browser_select'].includes(name))
+  if (
+    !['browser_open', 'browser_navigate', 'browser_click', 'browser_fill', 'browser_select', 'browser_press'].includes(
+      name
+    )
+  )
     return undefined
   const action = details(output)
   const observation = details(action?.observation)
@@ -112,6 +116,38 @@ function recovery(name: string, outcome: Outcome): Recovery | undefined {
       }
     }
     if (code === 'workflow_browser_session_unavailable') return missingBrowserSession()
+    if (code === 'browser_target_covered')
+      return {
+        code,
+        guidance:
+          'No action ran: something lies over the target, usually a cookie or consent banner or a dialog. browser_dom_scan reports that layer as overlay with its buttons. Answer it first (click one of its buttons, or browser_press Escape), then repeat the action.',
+        next_tool: 'browser_dom_scan',
+        next_arguments: {},
+      }
+    if (code === 'browser_target_disabled' || code === 'browser_target_readonly')
+      return {
+        code,
+        guidance:
+          'No action ran: the page has switched this element off. It usually becomes usable once required fields are filled or an option is chosen. Check the page with browser_dom_scan; do not repeat the same action unchanged.',
+        next_tool: 'browser_dom_scan',
+        next_arguments: {},
+      }
+    if (code === 'browser_target_hidden' || code === 'browser_target_outside_viewport')
+      return {
+        code,
+        guidance:
+          'No action ran: the element exists but is not shown, for example inside a closed menu, tab or section. Open what contains it first; browser_dom_scan lists what is visible now.',
+        next_tool: 'browser_dom_scan',
+        next_arguments: {},
+      }
+    if (code === 'browser_option_missing')
+      return {
+        code,
+        guidance:
+          'No action ran: the select field has no such option. Use one of the labels listed under options for this field in browser_dom_scan.',
+        next_tool: 'browser_dom_scan',
+        next_arguments: {},
+      }
     const targetError = /browser_(ref_stale|target_|selector_|page_not_ready)/u.test(code)
     if (
       targetError ||
@@ -206,6 +242,7 @@ const browserEffects = new Set([
   'browser_click',
   'browser_fill',
   'browser_select',
+  'browser_press',
   'browser_download',
   'browser_close',
 ])

@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <title>Browser control fixture</title>
+    <style>
+      body {
+        font: 15px system-ui;
+        margin: 0;
+      }
+      header {
+        background: #eee;
+        padding: 6px;
+      }
+      main {
+        padding: 10px;
+      }
+      .hidden-input {
+        position: absolute;
+        opacity: 0;
+        width: 0;
+        height: 0;
+      }
+      .switch {
+        display: inline-block;
+        padding: 4px 8px;
+        border: 1px solid #888;
+        cursor: pointer;
+      }
+      .btn {
+        display: inline-block;
+        padding: 4px 10px;
+        background: #06c;
+        color: #fff;
+        cursor: pointer;
+      }
+      #buy {
+        position: fixed;
+        left: 20px;
+        bottom: 20px;
+      }
+      #cookie {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 90px;
+        background: #222;
+        color: #fff;
+        z-index: 9;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <nav><a href="/control">Start</a> <a href="/control-slow">Langsam</a></nav>
+      <form action="/control-search" method="get" role="search">
+        <input type="search" name="q" placeholder="Produkte suchen" />
+      </form>
+    </header>
+    <main>
+      <h1>Steuerung</h1>
+      <form action="/control-search" method="get">
+        <label>E-Mail <input type="email" name="email" /></label>
+        <label
+          >Interesse
+          <select name="topic">
+            <option value="">Bitte waehlen</option>
+            <option value="w">Werkzeug</option>
+            <option value="g">Garten</option>
+          </select>
+        </label>
+        <input class="hidden-input" type="checkbox" id="agb" name="agb" /><label for="agb" class="switch"
+          >AGB akzeptieren</label
+        >
+        <input type="submit" value="Anmelden" />
+      </form>
+      <div class="btn" id="more" onclick="document.getElementById('out').textContent = 'Zusatz geladen'">
+        Mehr laden
+      </div>
+      <button id="md" type="button">Menue</button>
+      <ul id="menu" hidden>
+        <li><a href="/control">Mein Konto</a></li>
+      </ul>
+      <button
+        id="al"
+        type="button"
+        onclick="
+          alert('Hinweis')
+          document.getElementById('out').textContent = 'Alert bestaetigt'
+        "
+      >
+        Hinweis zeigen
+      </button>
+      <button
+        id="cf"
+        type="button"
+        onclick="document.getElementById('out').textContent = confirm('Wirklich?') ? 'Bestaetigt' : 'Abgelehnt'"
+      >
+        Loeschen
+      </button>
+      <p id="out">Bereit</p>
+      <button id="buy" type="button" onclick="this.textContent = 'Gekauft'">Kaufen</button>
+    </main>
+    <div id="cookie">
+      <span>Wir verwenden Cookies.</span>
+      <button type="button" onclick="document.getElementById('cookie').remove()">Alle akzeptieren</button>
+    </div>
+    <script>
+      document.getElementById('md').addEventListener('mousedown', () => {
+        document.getElementById('menu').hidden = false
+      })
+    </script>
+  </body>
+</html>

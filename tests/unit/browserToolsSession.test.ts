@@ -84,11 +84,12 @@ describe('chat browser native session', () => {
     ['browser_open', ['url', 'project_path', 'timeout_ms', 'allowed_hosts']],
     ['browser_navigate', ['url', 'project_path', 'timeout_ms', 'allowed_hosts']],
     ['browser_dom_scan', ['selector', 'query', 'offset', 'limit', 'timeout_ms', 'allowed_hosts']],
-    ['browser_dom_read', ['selector', 'allowed_hosts']],
+    ['browser_dom_read', ['selector', 'offset', 'max_chars', 'allowed_hosts']],
     ['browser_screenshot', ['name', 'allowed_hosts']],
-    ['browser_click', ['selector', 'timeout_ms', 'allowed_hosts']],
-    ['browser_fill', ['selector', 'value', 'timeout_ms', 'allowed_hosts']],
+    ['browser_click', ['selector', 'accept_dialog', 'timeout_ms', 'allowed_hosts']],
+    ['browser_fill', ['selector', 'value', 'submit', 'timeout_ms', 'allowed_hosts']],
     ['browser_select', ['selector', 'value', 'timeout_ms', 'allowed_hosts']],
+    ['browser_press', ['key', 'selector', 'timeout_ms', 'allowed_hosts']],
     ['browser_download', ['url', 'name', 'timeout_ms', 'allowed_hosts']],
   ])('offers only the arguments used by %s plus legacy compatibility', (name, fields) => {
     const parameters = browserTools.find(tool => tool.name === name)!.parameters
@@ -263,15 +264,104 @@ describe('chat browser native session', () => {
     ).toEqual(['open', 'scan'])
     expect(browserPanel.error).toBe('')
   })
-  it('requires full refs with their suffix or an observed unique semantic selector', () => {
+  it('requires full refs with their suffix and still accepts semantic targets', () => {
     const tool = browserTools.find(candidate => candidate.name === 'browser_click')!
-    expect(tool.description).toContain('returned unique semantic selector')
     expect(tool.description).toContain('entire ref including its suffix unchanged')
     expect(tool.parameters.properties).toMatchObject({
       selector: {
-        description: expect.stringContaining('Never truncate the nonce or suffix'),
+        description: expect.stringContaining('Never invent or shorten a ref'),
       },
     })
+    expect(Reflect.get(tool.parameters.properties as object, 'selector').description).toContain('role=button[name=')
+  })
+  it('presses keys, submits after filling and answers a confirmation only on request', async () => {
+    await execute('browser_open', {})
+    await execute('browser_press', { key: 'Enter' })
+    await execute('browser_press', { key: 'Escape', selector: 'ref:current' })
+    await execute('browser_fill', { selector: 'ref:current', value: 'Stichsäge', submit: true })
+    await execute('browser_fill', { selector: 'ref:current', value: 'Stichsäge' })
+    await execute('browser_click', { selector: 'ref:current', accept_dialog: true })
+    await execute('browser_click', { selector: 'ref:current' })
+    const actions = native.invoke.mock.calls
+      .filter(([command]) => command === 'wf_browser_action')
+      .map(([, input]) => input.payload)
+      .filter(payload => !['open', 'scan'].includes(payload.action))
+    expect(
+      actions.map(({ action, key, selector, submit, acceptDialog }) => [action, key, selector, submit, acceptDialog])
+    ).toEqual([
+      ['press', 'Enter', undefined, undefined, undefined],
+      ['press', 'Escape', 'ref:current', undefined, undefined],
+      ['fill', undefined, 'ref:current', true, undefined],
+      ['fill', undefined, 'ref:current', undefined, undefined],
+      ['click', undefined, 'ref:current', undefined, true],
+      ['click', undefined, 'ref:current', undefined, undefined],
+    ])
+    // Text is entered with browser_fill; a key that is not on the list never reaches the page.
+    const before = native.invoke.mock.calls.length
+    await expect(execute('browser_press', { key: 'a' })).rejects.toThrow()
+    await expect(execute('browser_press', {})).rejects.toThrow()
+    expect(native.invoke.mock.calls.length).toBe(before)
+  })
+  it('gives the model the compact page list and keeps the checked envelope', async () => {
+    const original = native.invoke.getMockImplementation()!
+    native.invoke.mockImplementation(async (command, input) => {
+      const result = await original(command, input)
+      if (input?.payload?.action !== 'scan') return result
+      return {
+        ...result,
+        data: {
+          ...result.data,
+          documentUrl: 'https://example.test',
+          title: 'Example',
+          elements: [
+            {
+              ref: 'ref:current',
+              role: 'button',
+              name: 'Next',
+              tag: 'button',
+              disabled: false,
+              editable: false,
+              selector: 'role=button[name="Next"]',
+            },
+          ],
+          vision: { automatic: false, reason: null },
+          limitations: ['closed_shadow_roots_not_exposed'],
+        },
+      }
+    })
+    const opened = (await execute('browser_open', {})) as { observation: { data: unknown } }
+    expect(opened).toMatchObject({ ok: true, sessionId: 'native-session', tabId: 'luczor-browser' })
+    expect(opened.observation).toMatchObject({ status: 'ok', sessionId: 'native-session', tabId: 'luczor-browser' })
+    expect(opened.observation.data).toEqual({
+      version: 1,
+      title: 'Example',
+      elements: [{ ref: 'ref:current', role: 'button', name: 'Next' }],
+      offset: 0,
+      nextOffset: null,
+    })
+    const scanned = (await execute('browser_dom_scan', {})) as { data: { elements: unknown } }
+    expect(scanned.data.elements).toEqual([{ ref: 'ref:current', role: 'button', name: 'Next' }])
+  })
+  it('reads page text in parts that fit the context', async () => {
+    await execute('browser_open', {})
+    expect(await execute('browser_dom_read', {})).toEqual({
+      ok: true,
+      sessionId: 'native-session',
+      tabId: 'luczor-browser',
+      url: 'https://example.test',
+      text: 'page',
+      offset: 0,
+      next_offset: null,
+      truncated: false,
+    })
+    await execute('browser_dom_read', { selector: 'main', offset: 8000, max_chars: 2000 })
+    const reads = native.invoke.mock.calls
+      .map(([, input]) => input?.payload)
+      .filter(payload => payload?.action === 'read')
+    expect(reads.map(({ selector, offset, maxChars }) => [selector, offset, maxChars])).toEqual([
+      [undefined, undefined, 8000],
+      ['main', 8000, 2000],
+    ])
   })
   it('keeps a successful first open and its session when the attached read fails', async () => {
     const original = native.invoke.getMockImplementation()!

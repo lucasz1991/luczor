@@ -179,6 +179,111 @@ describe('focused local tool context', () => {
       .map(tool => tool.function.name)
     expect(explicit).toContain('os_open_url')
   })
+  describe('page controls', () => {
+    const all = toOpenAITools()
+    const offered = (objective: string, history: WireMessage[] = [], budget = 8) =>
+      focusedTools(objective, () => history)
+        .select(all, [], budget)
+        .map(tool => tool.function.name)
+    const controls = [
+      'browser_open',
+      'browser_dom_scan',
+      'browser_click',
+      'browser_fill',
+      'browser_select',
+      'browser_dom_read',
+    ]
+    const browserResult = (name: string, id: string): WireMessage[] => [
+      { role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name, arguments: '{}' } }] },
+      { role: 'tool', name, tool_call_id: id, content: '{"ok":true}' },
+    ]
+    const opened: WireMessage[] = [
+      { role: 'user', content: 'Öffne example.com' },
+      ...browserResult('browser_open', 'c1'),
+      { role: 'assistant', content: 'Die Seite ist offen.' },
+    ]
+
+    // A task that names a page but none of the words browser, web or Seite got no way to click or type.
+    it.each([
+      'Melde mich auf http://127.0.0.1:8080/ für den Newsletter an: E-Mail test@example.com, Land Österreich.',
+      'Gehe auf http://127.0.0.1:8080/ und lege den Bohrhammer in den Warenkorb.',
+      'Fülle das Kontaktformular auf https://example.org/kontakt/index.html aus und sende es ab.',
+      'Wähle im Shop www.werkzeugwelt.de die Sortierung "Preis aufsteigend" aus.',
+      'Bestelle bei shop.example.de den Newsletter ab.',
+      'Öffne die Website example.com und klicke auf Kontakt.',
+      'Suche im Browser nach einem Akkuschrauber.',
+    ])('offers every page control for "%s"', objective => {
+      const names = offered(objective)
+      expect(names).toEqual(expect.arrayContaining(controls))
+      expect(names.some(name => name.startsWith('os_'))).toBe(false)
+      expect(names).toHaveLength(10)
+    })
+
+    it('offers the plain reader next to the controls when a page is named', () => {
+      expect(offered('Fasse https://example.com/artikel zusammen.')).toEqual(
+        expect.arrayContaining(['web_read', 'browser_open', 'browser_dom_read'])
+      )
+      // A search task keeps both lookup tools in front.
+      expect(offered('Recherchiere auf https://example.com die aktuellen Preise').slice(0, 2)).toEqual([
+        'web_search',
+        'web_read',
+      ])
+    })
+
+    it('keeps the controls on offer while a browser session is open', () => {
+      const followUp = ['browser_dom_scan', 'browser_click', 'browser_fill', 'browser_select']
+      for (const objective of ['Klick auf Kontakt.', 'Wähle Österreich aus.', 'Und jetzt absenden.'])
+        expect(offered(objective, opened).slice(0, 4)).toEqual(followUp)
+      expect(offered('Klick auf Kontakt.')).not.toContain('browser_click')
+      // A status query opens nothing, and closing ends the session.
+      expect(offered('Und jetzt absenden.', [...opened, ...browserResult('browser_status', 'c2')]).slice(0, 4)).toEqual(
+        followUp
+      )
+      expect(offered('Und jetzt absenden.', browserResult('browser_status', 'c1'))).not.toContain('browser_click')
+      expect(offered('Und jetzt absenden.', [...opened, ...browserResult('browser_close', 'c2')])).not.toContain(
+        'browser_click'
+      )
+      // Twelve messages later the session no longer decides.
+      const later = Array.from({ length: 12 }, (_, index): WireMessage => ({ role: 'user', content: `Notiz ${index}` }))
+      expect(offered('Und jetzt absenden.', [...opened, ...later])).not.toContain('browser_click')
+    })
+
+    it('leaves another kind of task its tools although a browser session is open', () => {
+      const file = offered('Lies die Datei README.md im Projekt.', opened)
+      expect(file).toContain('fs_read')
+      expect(file.some(name => name.startsWith('browser_'))).toBe(false)
+      const desktop = offered('Mach einen Screenshot vom Desktop.', opened)
+      expect(desktop).not.toContain('browser_fill')
+      expect(offered('Recherchiere die aktuellen Strompreise', opened).slice(0, 2)).toEqual(['web_search', 'web_read'])
+    })
+
+    it('does not take a file task or an e-mail address for a page', () => {
+      const edit = offered('Ersetze in config.ts die URL https://api.example.com durch https://api2.example.com')
+      expect(edit).toContain('fs_search')
+      expect(edit).not.toContain('browser_click')
+      expect(offered('Lade https://example.com/data.json herunter und speichere es im Projektordner')).not.toContain(
+        'browser_fill'
+      )
+      expect(offered('Erstelle eine Webseite mit HTML und CSS als Datei index.html')).not.toContain('browser_click')
+      const mail = offered('Schreibe eine Mail an max@firma.de mit dem Betreff Angebot')
+      expect(mail.some(name => name.startsWith('browser_'))).toBe(false)
+      // An external browser is reached through the desktop, not through the internal page controls.
+      const external = offered('Öffne https://example.com in Chrome und klicke auf Kontakt')
+      expect(external).not.toContain('browser_fill')
+      expect(external.some(name => name.startsWith('os_'))).toBe(true)
+    })
+
+    it('fits opening, scanning, clicking and typing into the small budget', () => {
+      const names = offered('Melde mich auf http://127.0.0.1:8080/ für den Newsletter an.', [], 6)
+      expect(names.slice(0, 4)).toEqual(['browser_open', 'browser_dom_scan', 'browser_click', 'browser_fill'])
+      expect(names).toHaveLength(8)
+      expect(offered('Klick auf Kontakt.', opened, 6).slice(0, 3)).toEqual([
+        'browser_dom_scan',
+        'browser_click',
+        'browser_fill',
+      ])
+    })
+  })
   it('offers DOM scanning for web tasks before visual fallback', () => {
     const selected = focusedTools('browser web website', () => [])
       .select(pool)

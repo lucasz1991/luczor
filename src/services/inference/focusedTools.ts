@@ -37,6 +37,21 @@ function catalogQueryKey(query: string): string {
 }
 
 /** Selection only: the caller supplies its already authorized tool pool. */
+/** A link or a www name. */
+const linkPattern = /https?:\/\/\S+|\bwww\.\S+/g
+/** A bare domain such as example.com. The part after the @ of an e-mail address is none. */
+const domainPattern = /(^|[^@\w.-])[a-z0-9][a-z0-9.-]*\.(?:de|com|org|net|at|ch|eu|info|shop)\b(?![\w-])/g
+
+/** The latest browser action in the recent conversation decides, and closing ends the session. */
+function browserSessionOpen(archive?: () => readonly WireMessage[]): boolean {
+  const latest = [...(archive?.().slice(-12) ?? [])]
+    .reverse()
+    .find(
+      message => message.role === 'tool' && message.name?.startsWith('browser_') && message.name !== 'browser_status'
+    )
+  return latest?.role === 'tool' && latest.name !== 'browser_close'
+}
+
 export function focusedTools(
   objective: string,
   archive?: () => readonly WireMessage[],
@@ -310,7 +325,10 @@ export function focusedTools(
         )
       )
       const text = objective.toLowerCase()
-      const browserObjective = /browser|web|url|internet|seite/.test(text)
+      // Addresses are set aside before the wording is judged: "index.html" in a link is no file task.
+      const prose = text.replace(linkPattern, ' ').replace(domainPattern, '$1 ')
+      const address = prose !== text
+      const browserObjective = address || /browser|web|url|internet|seite/.test(text)
       // Finding something out needs search and reading, not a sequence of browser actions.
       const researchObjective =
         /recherch|\bresearch|\binternet\b|\bonline\b|im netz\b|\bgoogl|duckduckgo|web ?such|web ?search|\bnews\b|schlagzeilen|aktuelle[nrs]? (?:nachricht|meldung|preis|kurs)/.test(
@@ -320,6 +338,17 @@ export function focusedTools(
         /desktop|bildschirm|screen|fenster|window|maus|mouse|tastatur|keyboard|extern|chrome|firefox|edge|hardware|diagnos|system/.test(
           text
         )
+      // A named source or text file outside a link is file work, even when the task also quotes an address.
+      const fileObjective =
+        /datei|repo|code|file|ordner|software/.test(prose) ||
+        /\.(?:[cm]?[jt]sx?|json|py|rs|php|vue|html?|s?css|md|ya?ml|toml|sql|txt|csv|xml)\b/.test(prose)
+      // A page is to be operated when the task names an address or the browser. Without these
+      // controls the model can open a page but neither click nor type on it. A task that names
+      // Chrome or the desktop means an external window, which these controls cannot reach.
+      const pageControl = (address || /browser/.test(prose)) && !fileObjective && !desktopObjective
+      // "Click on contact" after a page was opened names neither. The open session is the signal.
+      const pageFollowUp =
+        !pageControl && !fileObjective && !researchObjective && !desktopObjective && browserSessionOpen(archive)
       const preferred = ['project_get_state', 'workspace_get', 'agent_assist']
       const repositoryFirst =
         /\b(repo(?:sitory)?|code|quellcode|codegraph|graph|lsp|symbole?s?|funktion(?:en)?|functions?|imports?|references?|referenzen|aufrufer|callers?|abhängigkeiten)\b/u.test(
@@ -368,6 +397,18 @@ export function focusedTools(
           // for status/read/screenshot must not hide open or the first DOM scan.
           ...(researchObjective ? ['web_search', 'web_read'] : []),
           ...(browserObjective ? ['browser_open', 'browser_dom_scan'] : []),
+          ...(pageControl
+            ? [
+                'browser_click',
+                'browser_fill',
+                ...(compactSelection ? [] : ['browser_select', 'browser_dom_read']),
+                // Only reading a named page needs no session at all.
+                ...(address && !compactSelection ? ['web_read'] : []),
+              ]
+            : []),
+          ...(pageFollowUp
+            ? ['browser_dom_scan', 'browser_click', 'browser_fill', ...(compactSelection ? [] : ['browser_select'])]
+            : []),
           ...repositoryFirst,
           ...(compactSelection ? taskPreferred : []),
           ...matched,

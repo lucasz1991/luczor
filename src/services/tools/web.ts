@@ -131,8 +131,9 @@ function pause(milliseconds: number, signal?: AbortSignal): Promise<void> {
 /** Returns false when the page kept loading. Slow ads or trackers do not make its text unreadable. */
 async function load(browser: Browser, url: string): Promise<boolean> {
   try {
-    await browser.open(url, { timeoutMs: LOAD_TIMEOUT_MS })
-    return true
+    const opened = await browser.open(url, { timeoutMs: LOAD_TIMEOUT_MS })
+    // A page whose last resource hangs is readable long before it would time out.
+    return opened?.data?.readiness !== 'interactive'
   } catch (error) {
     if (getBrowserFailure(error)?.code !== 'workflow_browser_navigation_timeout') throw error
     return false

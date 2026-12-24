@@ -23,6 +23,9 @@ type Params = {
   query?: string
   offset?: number
   limit?: number
+  key?: string
+  submit?: boolean
+  quietMs?: number
 }
 function page() {
   class Element {
@@ -180,7 +183,7 @@ describe('fixed native browser DOM protocol', () => {
         selector: String(prepared.ref),
         prepared: true,
       })
-    ).toMatchObject({ ok: false, code: 'browser_target_not_actionable' })
+    ).toMatchObject({ ok: false, code: 'browser_target_moving' })
     expect(fixture.element.clicked).toBe(false)
   })
   it('fills through the native setter and treats code-like content as literal data', async () => {
@@ -387,6 +390,154 @@ describe('fixed native browser DOM protocol', () => {
   })
 })
 
+describe('browser control as a person would use it', () => {
+  it('says why a target cannot be used instead of one catch-all refusal', async () => {
+    const fixture = page()
+    fixture.element.disabled = true
+    expect(await fixture.execute({ ...base, action: 'click' })).toEqual({ ok: false, code: 'browser_target_disabled' })
+    fixture.element.disabled = false
+    fixture.element.readOnly = true
+    expect(await fixture.execute({ ...base, action: 'fill', value: 'x' })).toEqual({
+      ok: false,
+      code: 'browser_target_readonly',
+    })
+    fixture.element.readOnly = false
+    fixture.context.getComputedStyle = () => ({ visibility: 'hidden', display: 'block' })
+    expect(await fixture.execute({ ...base, action: 'click' })).toEqual({ ok: false, code: 'browser_target_hidden' })
+    expect(fixture.element.clicked).toBe(false)
+  })
+  it('names what covers a target and reports that layer with the next scan', async () => {
+    const fixture = page()
+    const banner = new (fixture.element.constructor as new () => typeof fixture.element)()
+    banner.attributes['aria-label'] = 'Cookies akzeptieren'
+    fixture.document.elementFromPoint = () => banner
+    expect(await fixture.execute({ ...base, action: 'prepare', operation: 'click' })).toEqual({
+      ok: false,
+      code: 'browser_target_covered',
+    })
+    expect(await fixture.execute({ ...base, action: 'click' })).toEqual({ ok: false, code: 'browser_target_covered' })
+    expect(fixture.element.clicked).toBe(false)
+    const scan = await fixture.execute({ expectedUrl: base.expectedUrl, action: 'scan' })
+    expect(scan.overlay).toMatchObject({
+      coversCenter: true,
+      elements: [{ ref: expect.stringMatching(/^ref:/u), name: 'Cookies akzeptieren' }],
+    })
+    // Once nothing is in the way any more the layer is no longer reported.
+    fixture.document.elementFromPoint = () => fixture.element
+    banner.isConnected = false
+    expect(await fixture.execute({ expectedUrl: base.expectedUrl, action: 'scan' })).not.toHaveProperty('overlay')
+  })
+  it('sends a form with Enter, on request right after filling the field', async () => {
+    const fixture = page()
+    const form = { querySelectorAll: () => [], requestSubmit: vi.fn() }
+    Reflect.set(fixture.element, 'form', form)
+    expect(await fixture.execute({ ...base, action: 'fill', value: 'Stichsäge', submit: true })).toEqual({
+      ok: true,
+      applied: true,
+      submitted: 'form_submitted',
+    })
+    expect(fixture.element.value).toBe('Stichsäge')
+    expect(form.requestSubmit).toHaveBeenCalledTimes(1)
+    expect(await fixture.execute({ ...base, action: 'press', key: 'Enter' })).toEqual({
+      ok: true,
+      pressed: 'Enter',
+      effect: 'form_submitted',
+    })
+    expect(form.requestSubmit).toHaveBeenCalledTimes(2)
+    // A form with a submit button is sent through that button, as a browser does.
+    const button = { disabled: false, click: vi.fn() }
+    form.querySelectorAll = () => [button] as never[]
+    await fixture.execute({ ...base, action: 'press', key: 'Enter' })
+    expect(button.click).toHaveBeenCalledTimes(1)
+    expect(form.requestSubmit).toHaveBeenCalledTimes(2)
+  })
+  it('presses only the named keys and never free text', async () => {
+    const fixture = page()
+    for (const key of ['a', 'F13', 'Control+A', '__proto__', ''])
+      expect(await fixture.execute({ ...base, action: 'press', key })).toEqual({
+        ok: false,
+        code: 'browser_key_unsupported',
+      })
+    expect(await fixture.execute({ ...base, action: 'press', key: 'Escape' })).toEqual({
+      ok: true,
+      pressed: 'Escape',
+      effect: 'key_events',
+    })
+  })
+  it('chooses an option by its visible label as well as by its value', async () => {
+    const fixture = page()
+    const select = new fixture.Select()
+    select.options = [
+      { value: 'de', label: 'Deutschland', disabled: false },
+      { value: 'at', label: 'Österreich', disabled: true },
+    ] as never
+    fixture.document.querySelectorAll.mockReturnValue([select])
+    expect(await fixture.execute({ ...base, action: 'select', value: ' deutschland ' })).toEqual({
+      ok: true,
+      applied: true,
+    })
+    expect(select.value).toBe('de')
+    expect(await fixture.execute({ ...base, action: 'select', value: 'Österreich' })).toMatchObject({
+      ok: false,
+      code: 'browser_option_missing',
+    })
+  })
+  it('lists the state of fields without their content and names a button by its caption', async () => {
+    const fixture = page()
+    fixture.element.type = 'email'
+    fixture.element.attributes['aria-label'] = 'E-Mail'
+    fixture.element.value = 'person@example.test'
+    let scan = await fixture.execute({ expectedUrl: base.expectedUrl, action: 'scan' })
+    const [field] = scan.elements as Record<string, unknown>[]
+    expect(field).toMatchObject({ role: 'textbox', name: 'E-Mail', type: 'email', filled: true, editable: true })
+    expect(field).not.toHaveProperty('checked')
+    expect(JSON.stringify(scan)).not.toContain('person@example.test')
+    fixture.element.type = 'submit'
+    fixture.element.attributes = {}
+    fixture.element.value = 'Anmelden'
+    scan = await fixture.execute({ expectedUrl: base.expectedUrl, action: 'scan' })
+    expect((scan.elements as Record<string, unknown>[])[0]).toMatchObject({
+      role: 'button',
+      name: 'Anmelden',
+      editable: false,
+    })
+    expect((scan.elements as Record<string, unknown>[])[0]).not.toHaveProperty('filled')
+  })
+  it('waits for a page to stop changing and gives up at the limit', async () => {
+    const fixture = page()
+    // Without the observer API there is nothing to wait for.
+    expect(await fixture.execute({ expectedUrl: base.expectedUrl, action: 'settle', timeoutMs: 400 })).toEqual({
+      ok: true,
+      settled: false,
+    })
+    let notify = () => {}
+    const disconnect = vi.fn()
+    Reflect.set(
+      fixture.context,
+      'MutationObserver',
+      class {
+        constructor(callback: () => void) {
+          notify = callback
+        }
+        observe() {}
+        disconnect = disconnect
+      }
+    )
+    expect(
+      await fixture.execute({ expectedUrl: base.expectedUrl, action: 'settle', timeoutMs: 2000, quietMs: 60 })
+    ).toEqual({ ok: true, settled: true })
+    const busy = setInterval(() => notify(), 20)
+    try {
+      expect(
+        await fixture.execute({ expectedUrl: base.expectedUrl, action: 'settle', timeoutMs: 300, quietMs: 120 })
+      ).toEqual({ ok: true, settled: false })
+    } finally {
+      clearInterval(busy)
+    }
+    expect(disconnect).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('workflow session and image IPC contracts', () => {
   const scope = {
     principalId: 'user',
@@ -413,6 +564,80 @@ describe('workflow session and image IPC contracts', () => {
         return browser.select('ref:before', 'input value', options)
     }
   }
+  it('sends key presses, form submission and a dialog answer to the native action unchanged', async () => {
+    const observed = {
+      ok: true,
+      sessionId: 'session',
+      tabId: 'tab',
+      url: base.expectedUrl,
+      data: { version: 1, documentUrl: base.expectedUrl, elements: [], offset: 0, nextOffset: null },
+    }
+    const invokeTask = vi.fn(async (_command: string, payload: Record<string, unknown>) =>
+      payload.action === 'scan' ? observed : { ...observed, data: { ok: true } }
+    )
+    const browser = createWorkflowBrowser({ scope, invokeTask: invokeTask as WorkflowNativeInvoke })
+    await browser.open(base.expectedUrl)
+    await browser.press('Enter')
+    await browser.press('Escape', 'ref:dialog')
+    await browser.fill('ref:search', 'Stichsäge', { submit: true })
+    await browser.click('ref:delete', { acceptDialog: true })
+    const actions = invokeTask.mock.calls.map(([, payload]) => payload).filter(payload => payload.action !== 'scan')
+    expect(
+      actions.map(({ action, key, selector, value, submit, acceptDialog }) => ({
+        action,
+        key,
+        selector,
+        value,
+        submit,
+        acceptDialog,
+      }))
+    ).toEqual([
+      { action: 'open' },
+      { action: 'press', key: 'Enter' },
+      { action: 'press', key: 'Escape', selector: 'ref:dialog' },
+      { action: 'fill', selector: 'ref:search', value: 'Stichsäge', submit: true },
+      { action: 'click', selector: 'ref:delete', acceptDialog: true },
+    ])
+    // Every action is followed by exactly one read of the resulting page.
+    expect(invokeTask.mock.calls.filter(([, payload]) => payload.action === 'scan')).toHaveLength(5)
+  })
+  it('explains an observation taken before the new page arrived or finished loading', async () => {
+    const page = {
+      ok: true,
+      sessionId: 'session',
+      tabId: 'tab',
+      url: base.expectedUrl,
+      data: {
+        version: 1,
+        documentUrl: base.expectedUrl,
+        elements: [{ ref: 'ref:a', role: 'link', name: 'Weiter' }],
+        offset: 0,
+        nextOffset: null,
+      },
+    }
+    const run = async (data: Record<string, unknown>) => {
+      const invokeTask = vi.fn(async (_command: string, payload: Record<string, unknown>) =>
+        payload.action === 'scan' ? page : { ...page, data }
+      )
+      const browser = createWorkflowBrowser({ scope, invokeTask: invokeTask as WorkflowNativeInvoke })
+      await browser.open(base.expectedUrl)
+      return (await browser.click('ref:a')).observation
+    }
+    expect(await run({ clicked: true, settle: { navigated: false } })).not.toHaveProperty('guidance')
+    expect(await run({ clicked: true, settle: { navigated: true, arrived: true, loading: false } })).not.toHaveProperty(
+      'guidance'
+    )
+    expect(await run({ clicked: true, settle: { navigated: true, arrived: false, loading: true } })).toMatchObject({
+      status: 'ok',
+      guidance: expect.stringContaining('still shows the previous page'),
+    })
+    expect(
+      await run({ clicked: true, settle: { navigated: true, arrived: false, loading: false } })
+    ).not.toHaveProperty('guidance')
+    expect(await run({ clicked: true, settle: { navigated: true, arrived: true, loading: true } })).toMatchObject({
+      guidance: expect.stringContaining('still loading'),
+    })
+  })
   it('learns an admitted first-open identity only from a successful own-scope observation', async () => {
     const failure = {
       version: 1,
@@ -541,7 +766,7 @@ describe('workflow session and image IPC contracts', () => {
         sessionId: 'session',
         expectedTabId: 'tab',
         action: 'scan',
-        limit: 40,
+        limit: 50,
         timeoutMs: 3000,
         allowedHosts: undefined,
         automated: true,

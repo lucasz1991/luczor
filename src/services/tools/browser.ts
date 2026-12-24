@@ -9,24 +9,27 @@ import { browserFailureError, getBrowserFailure } from '@/services/browserFailur
 import { loadDesktopControl } from '@/services/desktopControl'
 import { browserNavigationUrl } from '@/services/browserNavigation'
 import { analyzeWorkflowArtifact } from '@/services/workflows/localVision'
+import { BROWSER_KEYS, type BrowserKey } from '@/services/workflows/browser'
+import { browserModelView, browserTextView } from './browserView'
 
 const localFileGuidance =
-  'For a project file, prefer project_path with the exact relative path returned by fs_write or fs_list once; the workspace root is resolved internally. Alternatively pass an absolute local path or file URL as url. Do not guess the root or duplicate path segments. Supply url or project_path, never both.'
+  'For a project file, prefer project_path with the exact relative path returned by fs_write or fs_list once; the workspace root is resolved internally. Otherwise pass a web address, absolute local path or file URL as url. Do not guess the root or duplicate path segments. Supply url or project_path, never both.'
 const observationGuidance =
-  'Returns a bounded current DOM snapshot in observation after the action. Prefer a returned unique semantic selector when present; otherwise copy the entire ref including its suffix unchanged. Never shorten a ref. Verify the intended result in this observation. Use browser_dom_scan only for a missing/stale observation, filtering or pagination. An unavailable observation does not mean the completed action failed; never repeat an action just to obtain its snapshot.'
+  'Returns the resulting page as a DOM snapshot in observation: verify the intended result there and take the next target from it. Copy the entire ref including its suffix unchanged. An unavailable observation does not mean the action failed; never repeat an action just to obtain its snapshot, use browser_dom_scan.'
+/** One part of page text; larger parts crowd the page list and earlier results out of the context. */
+const READ_CHARS = 8000
 const url = {
   type: 'string',
   minLength: 1,
   maxLength: 2048,
-  description:
-    'HTTP(S) URL, absolute local file path or file:// URL. Use the exact observed target without duplicating path segments.',
+  description: 'Web address (http/https), absolute local file path or file:// URL, exactly as given or observed.',
 }
 const selector = {
   type: 'string',
   minLength: 1,
   maxLength: 4096,
   description:
-    'Use the returned unique semantic selector when available, or copy the entire ref:… from the latest successful observation/scan including its suffix (for example _1) unchanged. Never truncate the nonce or suffix. Also supports observed role=button[name="Save"], label=Email, text=Welcome, or a unique CSS selector. Never invent refs.',
+    'Preferred: a ref:… from the latest observation or scan, copied unchanged with its suffix. Also role=button[name="Save"], label=Email, text=Welcome or a unique CSS selector. Never invent or shorten a ref.',
 }
 const sessionProperties = {
   url,
@@ -39,10 +42,22 @@ const sessionProperties = {
   },
   selector,
   value: { type: 'string', maxLength: 20000 },
+  submit: {
+    type: 'boolean',
+    description:
+      'Send the form after entering the text, as the Enter key does. For search boxes and forms without a button.',
+  },
+  key: { type: 'string', enum: [...BROWSER_KEYS] },
+  accept_dialog: {
+    type: 'boolean',
+    description:
+      'Answer a confirmation question of the page (“Really delete?”) with OK. Without it the question is cancelled. Only when the user’s task calls for confirming.',
+  },
   name: { type: 'string', maxLength: 160 },
   query: { type: 'string', maxLength: 200 },
   offset: { type: 'integer', minimum: 0, maximum: 20000 },
   limit: { type: 'integer', minimum: 1, maximum: 200 },
+  max_chars: { type: 'integer', minimum: 200, maximum: 20000 },
   timeout_ms: { type: 'integer', minimum: 1, maximum: 60000 },
   allowed_hosts: {
     type: 'array',
@@ -53,14 +68,28 @@ const sessionProperties = {
   },
 }
 // Keep the ignored host-list field for older callers without offering unrelated action inputs.
-const sessionSchema = (fields: (keyof typeof sessionProperties)[], required: string[] = []) => ({
+const sessionSchema = (
+  fields: (keyof typeof sessionProperties)[],
+  required: string[] = [],
+  overrides: Record<string, unknown> = {}
+) => ({
   type: 'object',
   additionalProperties: false,
   properties: Object.fromEntries(
-    [...fields, 'allowed_hosts'].map(field => [field, Reflect.get(sessionProperties, field)])
+    [...fields, 'allowed_hosts'].map(field => [
+      field,
+      Reflect.get(overrides, field) ?? Reflect.get(sessionProperties, field),
+    ])
   ),
   required,
 })
+// Page text is addressed by character, an element list by entry.
+const textOffset = {
+  type: 'integer',
+  minimum: 0,
+  maximum: 100000000,
+  description: 'Continue a long text: the returned next_offset.',
+}
 
 function projectFilePath(value: unknown): string {
   try {
@@ -174,15 +203,32 @@ async function browser(ctx: ToolContext, action: string, args: Record<string, un
         limit: typeof args.limit === 'number' ? args.limit : undefined,
       })
     case 'read':
-      return browser.read(typeof args.selector === 'string' ? args.selector : undefined)
+      return browserTextView(
+        await browser.read(typeof args.selector === 'string' ? args.selector : undefined, {
+          offset: typeof args.offset === 'number' ? args.offset : undefined,
+          maxChars: typeof args.max_chars === 'number' ? args.max_chars : READ_CHARS,
+        })
+      )
     case 'screenshot':
       return browser.screenshot(typeof args.name === 'string' ? args.name : undefined)
     case 'click':
-      return browser.click(String(args.selector), options)
+      return browser.click(String(args.selector), {
+        ...options,
+        ...(args.accept_dialog === true ? { acceptDialog: true } : {}),
+      })
     case 'fill':
-      return browser.fill(String(args.selector), String(args.value), options)
+      return browser.fill(String(args.selector), String(args.value), {
+        ...options,
+        ...(args.submit === true ? { submit: true } : {}),
+      })
     case 'select':
       return browser.select(String(args.selector), String(args.value), options)
+    case 'press':
+      return browser.press(
+        args.key as BrowserKey,
+        typeof args.selector === 'string' ? args.selector : undefined,
+        options
+      )
     case 'download':
       return browser.download(target!, typeof args.name === 'string' ? args.name : undefined, options)
     default:
@@ -231,9 +277,9 @@ function define(
       try {
         // Reserve ownership before entering the operation FIFO; existing owners can still close while others wait.
         if (action === 'open') await acquireBrowserToolSession(ctx)
-        const result = await researchBrowserQueue.run(
-          () => browser(ctx, action, args),
-          ctx.signal ?? ctx.execution?.signal
+        // The model reads the compact view; the session keeps working with the native result.
+        const result = browserModelView(
+          await researchBrowserQueue.run(() => browser(ctx, action, args), ctx.signal ?? ctx.execution?.signal)
         )
         if (action !== 'screenshot' || ctx.inferenceTarget !== 'local' || !ctx.imageQuestion) return result
         const data = 'data' in result ? result.data : undefined
@@ -280,7 +326,7 @@ export const browserTools: ToolDef[] = [
   ),
   define(
     'browser_open',
-    `Open this run’s internal browser. For a basic test without a URL, use {} and its returned observation. Uses a blank page for a new session; keeps an existing owned page. If this run already owns a page, use its latest observation or scan it directly; do not reopen or navigate to about:blank first. When the task names a URL or local file, pass that target. ${localFileGuidance} ${observationGuidance} HTTP(S), localhost/intranet and absolute file paths are supported; domain lists are not required. A blank page has no interactive elements: opening and observation are not a form-interaction test. To test forms or links, navigate to the task URL or an existing project_path; a screenshot cannot add elements. Do not invent a website.`,
+    `Open this run’s internal browser. For a basic test without a URL, use {} and its returned observation. Keeps an existing owned page; a new session starts blank. When the task names a URL or local file, pass that target. ${localFileGuidance} ${observationGuidance} A blank page has no elements: opening it is not a form-interaction test. Do not invent a website.`,
     'open',
     sessionSchema(['url', 'project_path', 'timeout_ms']),
     true,
@@ -288,7 +334,7 @@ export const browserTools: ToolDef[] = [
   ),
   define(
     'browser_navigate',
-    `Navigate the existing internal session to an HTTP(S) or file URL/absolute path, or a project_path. ${localFileGuidance} Redirects and domain changes are allowed. If no session exists, use browser_open first. ${observationGuidance} To inspect the current page, use the latest observation or scan directly without reopening or navigating to about:blank.`,
+    `Go to a web address, local file or project_path in the existing session; if none exists, use browser_open first. ${localFileGuidance} ${observationGuidance}`,
     'navigate',
     sessionSchema(['url', 'project_path', 'timeout_ms']),
     true,
@@ -296,7 +342,7 @@ export const browserTools: ToolDef[] = [
   ),
   define(
     'browser_dom_scan',
-    'Refresh this run’s existing browser session; if absent, use browser_open first. Actions already return a bounded DOM observation: use this tool only for missing/stale observations, filtering or pagination. Returns a DOM/semantic map with observed refs, role, name, state and frame limitations. A new blank page correctly has no interactive elements. Includes open shadow roots and same-origin frames. Filter with query or selector; continue with nextOffset. Pass a returned ref unchanged as selector to click/fill/select. No screenshot or vision inference.',
+    'List the elements of the current page: fields, buttons, links and headings, each with ref, role, name and state. Actions already return this list as observation; use this tool for a missing or outdated one, to filter with query (text in the name) or selector, or to continue a long list with offset set to nextOffset. Menu links of header, footer and sidebars come last. A layer over the page, such as a cookie banner, is reported as overlay with its buttons. If no session exists, use browser_open first. Pass a returned ref unchanged as selector to click, fill, select or press.',
     'scan',
     sessionSchema(['selector', 'query', 'offset', 'limit', 'timeout_ms']),
     false,
@@ -304,9 +350,9 @@ export const browserTools: ToolDef[] = [
   ),
   define(
     'browser_dom_read',
-    'Read bounded page/element text. Use browser_dom_scan for actionable refs and semantic targets; screenshots are only an explicit alternative.',
+    'Read the text of the current page, or of one element with selector. Long text comes in parts: continue with offset set to the returned next_offset. For elements to act on, use browser_dom_scan.',
     'read',
-    sessionSchema(['selector']),
+    sessionSchema(['selector', 'offset', 'max_chars'], [], { offset: textOffset }),
     false,
     true
   ),
@@ -320,25 +366,33 @@ export const browserTools: ToolDef[] = [
   ),
   define(
     'browser_click',
-    `Click one observed ref or unique semantic/CSS target. Waits boundedly for visibility, stable position and no overlay. ${observationGuidance} Uncertain writes are never automatically repeated.`,
+    `Click one element. Waits until it is visible, still and not covered. If a banner or dialog covers it, the error says so: answer that layer first (browser_dom_scan lists it as overlay). ${observationGuidance} Uncertain writes are never automatically repeated.`,
     'click',
-    sessionSchema(['selector', 'timeout_ms'], ['selector']),
+    sessionSchema(['selector', 'accept_dialog', 'timeout_ms'], ['selector']),
     true,
     true
   ),
   define(
     'browser_fill',
-    `Fill one observed ref or unique semantic/CSS form field. Uses native value setters and input/change events, without an OS keystroke or vision model. ${observationGuidance}`,
+    `Enter text into one field, replacing what it holds. With submit true the form is sent afterwards, as Enter does. ${observationGuidance}`,
     'fill',
-    sessionSchema(['selector', 'value', 'timeout_ms'], ['selector', 'value']),
+    sessionSchema(['selector', 'value', 'submit', 'timeout_ms'], ['selector', 'value']),
     true,
     true
   ),
   define(
     'browser_select',
-    `Select an enabled option value in one observed ref or unique semantic/CSS select element. ${observationGuidance}`,
+    `Choose one option of a select field by its label or value, as listed under options. ${observationGuidance}`,
     'select',
     sessionSchema(['selector', 'value', 'timeout_ms'], ['selector', 'value']),
+    true,
+    true
+  ),
+  define(
+    'browser_press',
+    `Press one key on selector, or on the focused element without one. Enter sends a form or activates; Escape closes a dialog or menu; Space toggles; PageDown, PageUp, Home and End scroll, which loads more on endless pages; arrow keys move within menus and lists. Enter text with browser_fill, not key by key. ${observationGuidance}`,
+    'press',
+    sessionSchema(['key', 'selector', 'timeout_ms'], ['key']),
     true,
     true
   ),

@@ -153,6 +153,7 @@ const TOOL_CONTRACT = [
   { name: 'browser_click', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_fill', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_select', category: 'app', mutating: true, requiresApproval: true },
+  { name: 'browser_press', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_download', category: 'app', mutating: true, requiresApproval: true },
   { name: 'camera_status', category: 'app', mutating: false, requiresApproval: false },
   { name: 'camera_capture', category: 'app', mutating: false, requiresApproval: true },
@@ -204,8 +205,8 @@ const TOOL_CONTRACT = [
 ] as const
 
 // Model-facing contracts include the chat camera and the local analysis paths for captured images.
-const TOOL_SCHEMA_SHA256 = '16f05a1bfdb563d0113bbd7527425197148ac395379d27e8f2f4fea13b022419'
-const CORE_TOOL_SCHEMA_SHA256 = '69e8c8b034900a2fb456d2331087603e78251a7d7d7dbf227c9f5876be637115'
+const TOOL_SCHEMA_SHA256 = '3f5bd4a21eed9c02645d94c9a85934f728930f65672dafea2562089af6f2d330'
+const CORE_TOOL_SCHEMA_SHA256 = '2a3675ea274f040e958c5843e61fb68f7952f45bad33b1e3c2e2139cab480462'
 const PROJECT_CONTEXT = { projectId: 'project-1' }
 
 describe('tool registry contract', () => {
@@ -215,11 +216,12 @@ describe('tool registry contract', () => {
     ['browser_open', ['url', 'project_path', 'timeout_ms', 'allowed_hosts'], []],
     ['browser_navigate', ['url', 'project_path', 'timeout_ms', 'allowed_hosts'], []],
     ['browser_dom_scan', ['selector', 'query', 'offset', 'limit', 'timeout_ms', 'allowed_hosts'], []],
-    ['browser_dom_read', ['selector', 'allowed_hosts'], []],
+    ['browser_dom_read', ['selector', 'offset', 'max_chars', 'allowed_hosts'], []],
     ['browser_screenshot', ['name', 'allowed_hosts'], []],
-    ['browser_click', ['selector', 'timeout_ms', 'allowed_hosts'], ['selector']],
-    ['browser_fill', ['selector', 'value', 'timeout_ms', 'allowed_hosts'], ['selector', 'value']],
+    ['browser_click', ['selector', 'accept_dialog', 'timeout_ms', 'allowed_hosts'], ['selector']],
+    ['browser_fill', ['selector', 'value', 'submit', 'timeout_ms', 'allowed_hosts'], ['selector', 'value']],
     ['browser_select', ['selector', 'value', 'timeout_ms', 'allowed_hosts'], ['selector', 'value']],
+    ['browser_press', ['key', 'selector', 'timeout_ms', 'allowed_hosts'], ['key']],
     ['browser_download', ['url', 'name', 'timeout_ms', 'allowed_hosts'], ['url']],
   ])('exports the reviewed action schema for %s to the model', (name, fields, required) => {
     const offered = toOpenAITools().find(tool => tool.function.name === name)!.function
@@ -236,7 +238,12 @@ describe('tool registry contract', () => {
       ['value', { type: 'string', maxLength: 20000 }],
       ['name', { type: 'string', maxLength: 160 }],
       ['query', { type: 'string', maxLength: 200 }],
-      ['offset', { type: 'integer', minimum: 0, maximum: 20000 }],
+      // Page text is addressed by character, an element list by entry.
+      ['offset', { type: 'integer', minimum: 0, maximum: name === 'browser_dom_read' ? 100000000 : 20000 }],
+      ['max_chars', { type: 'integer', minimum: 200, maximum: 20000 }],
+      ['submit', { type: 'boolean' }],
+      ['accept_dialog', { type: 'boolean' }],
+      ['key', { type: 'string', enum: expect.arrayContaining(['Enter', 'Escape', 'PageDown']) }],
       ['limit', { type: 'integer', minimum: 1, maximum: 200 }],
       ['timeout_ms', { type: 'integer', minimum: 1, maximum: 60000 }],
       [
@@ -264,7 +271,7 @@ describe('tool registry contract', () => {
     expect(offered.get('browser_status')!.description).toContain(
       'Does not open a session or probe native browser readiness'
     )
-    for (const action of ['open', 'navigate', 'click', 'fill', 'select']) {
+    for (const action of ['open', 'navigate', 'click', 'fill', 'select', 'press']) {
       expect(offered.get(`browser_${action}`)!.description).toContain('DOM snapshot in observation')
       expect(offered.get(`browser_${action}`)!.description).toContain('including its suffix unchanged')
       expect(offered.get(`browser_${action}`)!.description).toContain('never repeat an action')

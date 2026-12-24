@@ -13,6 +13,7 @@ const toolLabels = new Map<string, string>(
     browser_click: 'Element anklicken',
     browser_fill: 'Formular ausfüllen',
     browser_select: 'Auswahl setzen',
+    browser_press: 'Taste drücken',
     browser_download: 'Datei herunterladen',
     image_analyze: 'Bild analysieren',
     project_terminal_run: 'Projektskript ausführen',

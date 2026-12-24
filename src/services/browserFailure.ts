@@ -129,6 +129,23 @@ const messages: Record<string, string> = {
   browser_target_ambiguous: 'Mehrere Elemente passen. Mit browser_dom_scan das genaue Ziel auswählen.',
   browser_target_not_actionable:
     'Das Ziel ist verdeckt, deaktiviert oder bewegt sich noch. DOM erneut prüfen; keine unklare Eingabe wiederholen.',
+  browser_target_covered:
+    'Das Ziel ist verdeckt, meist durch ein Cookie-Banner oder einen Dialog. Zuerst diese Ebene beantworten; browser_dom_scan nennt sie unter overlay mit ihren Schaltflächen.',
+  browser_target_hidden:
+    'Das Element ist vorhanden, aber nicht sichtbar, zum Beispiel in einem geschlossenen Menü oder Reiter. Zuerst den umgebenden Bereich öffnen.',
+  browser_target_outside_viewport:
+    'Das Element liegt außerhalb des sichtbaren Bereichs und lässt sich nicht hineinrollen.',
+  browser_target_disabled:
+    'Das Element ist von der Seite deaktiviert. Meist müssen zuerst Pflichtfelder ausgefüllt oder eine Auswahl getroffen werden.',
+  browser_target_readonly: 'Das Feld ist schreibgeschützt und nimmt keine Eingabe an.',
+  browser_target_moving:
+    'Das Element bewegt sich noch, etwa durch eine Animation. Mit browser_dom_scan den Seitenstand prüfen und die Aktion danach einmal wiederholen.',
+  browser_option_missing:
+    'Diese Option gibt es im Auswahlfeld nicht. Eine der unter options aufgeführten Beschriftungen verwenden.',
+  browser_key_unsupported: 'Diese Taste wird nicht unterstützt. Text wird mit browser_fill eingegeben.',
+  workflow_browser_key_invalid: 'Diese Taste wird nicht unterstützt. Text wird mit browser_fill eingegeben.',
+  workflow_browser_dialog_handling_unavailable:
+    'Der interne Browser konnte nicht vollständig eingerichtet werden. Den Aufruf einmal wiederholen; bleibt der Fehler, Luczor neu starten.',
   browser_selector_invalid: 'Ungültiges Elementziel. Eine beobachtete Referenz aus browser_dom_scan verwenden.',
   browser_target_missing:
     'Das Element ist nicht mehr vorhanden. Mit browser_dom_scan neu erfassen und ein beobachtetes Ziel verwenden.',

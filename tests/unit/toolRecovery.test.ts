@@ -206,6 +206,31 @@ describe('tool failure recovery', () => {
       recovery: { code, next_tool: nextTool },
     })
   })
+  it.each([
+    ['browser_target_covered', 'Answer it first'],
+    ['browser_target_disabled', 'switched this element off'],
+    ['browser_target_readonly', 'switched this element off'],
+    ['browser_target_hidden', 'not shown'],
+    ['browser_target_outside_viewport', 'not shown'],
+    ['browser_option_missing', 'listed under options'],
+    ['browser_target_moving', 'browser_dom_scan'],
+  ])('explains %s with what to do about it', (code, advice) => {
+    const guard = new ToolRecoveryGuard()
+    const recovery = (
+      guard.record('browser_click', {}, browserFailureOutcome(code)).output as { recovery: { guidance: string } }
+    ).recovery
+    expect(recovery).toMatchObject({ code, next_tool: 'browser_dom_scan' })
+    expect(recovery.guidance).toContain(advice)
+  })
+  it('treats a key press like the other page actions when its outcome is uncertain', () => {
+    const guard = new ToolRecoveryGuard()
+    expect(
+      guard.record('browser_press', { key: 'Enter' }, browserFailureOutcome('workflow_browser_timeout_outcome_unknown'))
+        .output
+    ).toMatchObject({
+      recovery: { next_tool: 'browser_dom_scan', guidance: expect.stringContaining('Do not repeat the action') },
+    })
+  })
   it('keeps a confirmed action successful when its follow-up read is unavailable', () => {
     const guard = new ToolRecoveryGuard()
     const observation = {

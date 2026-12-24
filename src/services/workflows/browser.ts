@@ -48,7 +48,27 @@ export type BrowserOptions = {
   expectedTabId?: string
   expectedUrl?: string
   timeoutMs?: number
+  /** Answer a confirmation question that the action raises with OK; without it the question is cancelled. */
+  acceptDialog?: boolean
 }
+/** The keys the internal browser can press. Text is entered with fill, never key by key. */
+export const BROWSER_KEYS = [
+  'Enter',
+  'Escape',
+  'Tab',
+  'Space',
+  'ArrowLeft',
+  'ArrowUp',
+  'ArrowRight',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+] as const
+export type BrowserKey = (typeof BROWSER_KEYS)[number]
+/** How many elements the observation after an action lists. */
+export const BROWSER_OBSERVATION_LIMIT = 50
 export type BrowserScanOptions = BrowserOptions & {
   selector?: string
   query?: string
@@ -115,7 +135,7 @@ export function createWorkflowBrowser(context: {
         {
           sessionId: result.sessionId,
           expectedTabId: result.tabId,
-          limit: 40,
+          limit: BROWSER_OBSERVATION_LIMIT,
           timeoutMs: 3000,
         },
         false
@@ -130,12 +150,20 @@ export function createWorkflowBrowser(context: {
       )
         throw new Error('workflow_browser_observation_invalid')
       const documentUrl = observed.data.documentUrl
+      const settle =
+        result.data.settle && typeof result.data.settle === 'object'
+          ? (result.data.settle as Record<string, unknown>)
+          : undefined
       const guidance =
         typeof documentUrl === 'string' && documentUrl !== observed.url
           ? 'The document URL differs from the browser URL. This is not a normal loaded target page; control may be limited. Check the task URL or project_path before navigating to a corrected target. Do not treat this as proof that the requested page loaded.'
           : observed.url === 'about:blank' && observed.data.elements.length === 0
             ? 'This is an empty blank page. To test forms or links, use browser_navigate with the task URL or an existing project_path returned by fs_write/fs_list, then use its observation. A screenshot cannot add interactive elements.'
-            : undefined
+            : settle?.navigated === true && settle.arrived === false && settle.loading === true
+              ? 'The action started a page change that has not arrived yet; this observation still shows the previous page. Do not repeat the action. Use browser_dom_scan to see the new page.'
+              : settle?.loading === true || result.data.readiness === 'interactive'
+                ? 'The page is usable but still loading. If something expected is missing, use browser_dom_scan once more before acting.'
+                : undefined
       return {
         ...result,
         observation: {
@@ -168,8 +196,12 @@ export function createWorkflowBrowser(context: {
     open: (url?: string, options: BrowserOptions = {}) => executeAndObserve('open', { ...options, url }),
     navigate: (url: string, options: BrowserOptions = {}) => executeAndObserve('navigate', { ...options, url }),
     click: (selector: string, options: BrowserOptions = {}) => executeAndObserve('click', { ...options, selector }),
-    fill: (selector: string, value: string, options: BrowserOptions = {}) =>
+    /** With submit the form is sent afterwards, as pressing Enter in the field does. */
+    fill: (selector: string, value: string, options: BrowserOptions & { submit?: boolean } = {}) =>
       executeAndObserve('fill', { ...options, selector, value }),
+    /** Press one key on the given element, or on the focused one when no selector is named. */
+    press: (key: BrowserKey, selector?: string, options: BrowserOptions = {}) =>
+      executeAndObserve('press', { ...options, key, selector }),
     select: (selector: string, value: string, options: BrowserOptions = {}) =>
       executeAndObserve('select', { ...options, selector, value }),
     wait: (selector?: string, options: BrowserOptions = {}) => execute('wait', { ...options, selector }, false),

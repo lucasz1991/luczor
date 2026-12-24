@@ -19,17 +19,27 @@ struct Session {
     gate: Mutex<Option<ExecutionLease>>,
     policy_violation: AtomicBool,
     navigation: Mutex<NavigationTracker>,
+    /// Page dialogs that were answered during the running operation, oldest first.
+    dialogs: Mutex<Vec<Value>>,
+    /// Whether the running operation answers a confirmation question of the page with OK.
+    accept_confirm: AtomicBool,
 }
 
 #[derive(Default)]
 struct NavigationTracker {
     generation: u64,
     requested: Option<RequestedNavigation>,
+    /// Every top-level navigation counts, also one that a click or a form started.
+    started_count: u64,
+    committed_count: u64,
+    in_flight: Option<u64>,
 }
 struct RequestedNavigation {
     target: String,
     id: Option<u64>,
     state: NavigationState,
+    /// The requested document replaced the previous one, whether or not it finished loading.
+    committed: bool,
     failure: NavigationFailureDetail,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,11 +62,30 @@ impl NavigationTracker {
             target: target.into(),
             id: None,
             state: NavigationState::Pending,
+            committed: false,
             failure: NavigationFailureDetail::default(),
         });
         self.generation
     }
+    #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+    fn committed(&mut self, id: u64) {
+        self.committed_count = self.committed_count.saturating_add(1);
+        if let Some(request) = &mut self.requested {
+            if request.id == Some(id) {
+                request.committed = true;
+            }
+        }
+    }
+    fn requested_committed(&self, generation: u64) -> bool {
+        generation == self.generation
+            && self
+                .requested
+                .as_ref()
+                .is_some_and(|request| request.committed)
+    }
     fn started(&mut self, id: u64, uri: &str) {
+        self.started_count = self.started_count.saturating_add(1);
+        self.in_flight = Some(id);
         #[cfg(all(test, feature = "native-browser-smoke"))]
         eprintln!(
             "BROWSER_NAV_START id={id} uri={uri} requested={:?}",
@@ -85,6 +114,9 @@ impl NavigationTracker {
     ) {
         #[cfg(all(test, feature = "native-browser-smoke"))]
         eprintln!("BROWSER_NAV_FINISH id={id} success={success}");
+        if self.in_flight == Some(id) {
+            self.in_flight = None;
+        }
         if let Some(request) = &mut self.requested {
             if request.id == Some(id) && request.state == NavigationState::Pending {
                 request.state = if success {
@@ -320,6 +352,7 @@ pub enum BrowserOperation {
     Click,
     Fill,
     Select,
+    Press,
     Wait,
     Read,
     Scan,
@@ -335,6 +368,7 @@ impl BrowserOperation {
             Self::Click => "click",
             Self::Fill => "fill",
             Self::Select => "select",
+            Self::Press => "press",
             Self::Wait => "wait",
             Self::Read => "read",
             Self::Scan => "scan",
@@ -358,6 +392,12 @@ pub struct WorkflowBrowserAction {
     pub expected_url: Option<String>,
     pub selector: Option<String>,
     pub value: Option<String>,
+    /// Press: the key. Only the named keys of PRESS_KEYS, never free text.
+    pub key: Option<String>,
+    /// Fill: send the form afterwards, as Enter in the field does.
+    pub submit: Option<bool>,
+    /// Answer a confirmation question that this action raises with OK instead of Cancel.
+    pub accept_dialog: Option<bool>,
     pub name: Option<String>,
     pub timeout_ms: Option<u64>,
     pub query: Option<String>,
@@ -375,8 +415,37 @@ pub struct WorkflowBrowserResult {
     pub data: Value,
 }
 
+const PRESS_KEYS: [&str; 12] = [
+    "Enter",
+    "Escape",
+    "Tab",
+    "Space",
+    "ArrowLeft",
+    "ArrowUp",
+    "ArrowRight",
+    "ArrowDown",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+];
+
 fn validate(input: &WorkflowBrowserAction) -> Result<(), String> {
     validate_hosts(input.allowed_hosts.as_deref(), input.automated)?;
+    let key_known = input
+        .key
+        .as_deref()
+        .is_some_and(|key| PRESS_KEYS.contains(&key));
+    if if input.action == BrowserOperation::Press {
+        !key_known
+    } else {
+        input.key.is_some()
+    } {
+        return Err("workflow_browser_key_invalid".into());
+    }
+    if input.submit.is_some() && input.action != BrowserOperation::Fill {
+        return Err("workflow_browser_options_invalid".into());
+    }
     if input.query.as_ref().is_some_and(|q| q.len() > 800)
         || input.offset.is_some_and(|v| {
             v > if input.action == BrowserOperation::Read {
@@ -629,6 +698,8 @@ async fn browser_action_inner(
                 gate: Mutex::new(None),
                 policy_violation: AtomicBool::new(false),
                 navigation: Mutex::new(NavigationTracker::default()),
+                dialogs: Mutex::new(Vec::new()),
+                accept_confirm: AtomicBool::new(false),
             });
             *current = Some(session.clone());
             (session, true)
@@ -684,6 +755,13 @@ async fn run(
             url: String::new(),
             data: json!({"closed":true}),
         });
+    }
+    // Dialogs belong to the operation that raised them.
+    session
+        .accept_confirm
+        .store(input.accept_dialog == Some(true), Ordering::Release);
+    if let Ok(mut dialogs) = session.dialogs.lock() {
+        dialogs.clear();
     }
     let mut navigation_generation = None;
     // This run owns a child webview and uses its DOM cursor, never desktop input.
@@ -807,9 +885,10 @@ async fn run(
     let mut data = match input.action {
         BrowserOperation::Open | BrowserOperation::Navigate => {
             let deadline = Instant::now() + timeout;
-            loop {
+            let mut usable_since: Option<Instant> = None;
+            let readiness = loop {
                 check(app, session, gate)?;
-                let completed = if let Some(generation) = navigation_generation {
+                let (completed, committed) = if let Some(generation) = navigation_generation {
                     let tracker = session
                         .navigation
                         .lock()
@@ -823,11 +902,13 @@ async fn run(
                         NavigationState::Superseded => {
                             return Err("workflow_browser_navigation_superseded".into())
                         }
-                        NavigationState::Completed => true,
-                        NavigationState::Pending => false,
+                        NavigationState::Completed => (true, true),
+                        NavigationState::Pending => {
+                            (false, tracker.requested_committed(generation))
+                        }
                     }
                 } else {
-                    true
+                    (true, true)
                 };
                 diagnostic.phase = "readiness";
                 let state = evaluate(&browser, json!({"expression":"({url:location.href,ready:document.readyState})","returnByValue":true}), app.clone(), session.clone(), gate.clone(), Duration::from_secs(2)).await;
@@ -845,19 +926,34 @@ async fn run(
                         actual.as_str(),
                         value,
                     ) {
-                        break;
+                        break "ready";
+                    }
+                    // A page whose last image, font or tracker never arrives is still usable
+                    // once its document is parsed.
+                    if navigation_document_usable(
+                        committed,
+                        input.url.as_deref(),
+                        actual.as_str(),
+                        value,
+                    ) {
+                        if usable_since.get_or_insert_with(Instant::now).elapsed()
+                            >= USABLE_DOCUMENT_GRACE
+                        {
+                            break "interactive";
+                        }
+                    } else {
+                        usable_since = None;
                     }
                 }
                 if Instant::now() >= deadline {
                     return Err("workflow_browser_navigation_timeout".into());
                 }
-                tauri::async_runtime::spawn_blocking(|| {
-                    std::thread::sleep(Duration::from_millis(50))
-                })
-                .await
-                .map_err(|_| "workflow_browser_task_failed")?;
-            }
-            json!({"opened":true,"readiness":"ready"})
+                pause(50).await?;
+            };
+            // Pages keep building after they report ready; the observation that follows
+            // should show the finished page.
+            quiet(app, session, gate, &browser, Duration::from_millis(1200)).await?;
+            json!({"opened":true,"readiness":readiness})
         }
         BrowserOperation::Download => {
             diagnostic.phase = "operation";
@@ -908,12 +1004,20 @@ async fn run(
                 BrowserOperation::Click => "click",
                 BrowserOperation::Fill => "fill",
                 BrowserOperation::Select => "select",
+                BrowserOperation::Press => "press",
                 BrowserOperation::Wait => "wait",
                 BrowserOperation::Read => "read",
                 BrowserOperation::Scan => "scan",
                 _ => return Err("workflow_browser_action_invalid".into()),
             };
-            let mut params = json!({"action":action,"selector":input.selector,"value":input.value,"url":input.url,"expectedUrl":current_url,"timeoutMs":timeout.as_millis(),"maxChars":input.max_chars.unwrap_or(20000),"query":input.query,"offset":input.offset,"limit":input.limit,"showCursor":super::desktop_control::config()?.show_cursor});
+            let effect = matches!(
+                input.action,
+                BrowserOperation::Click
+                    | BrowserOperation::Fill
+                    | BrowserOperation::Select
+                    | BrowserOperation::Press
+            );
+            let mut params = json!({"action":action,"selector":input.selector,"value":input.value,"key":input.key,"submit":input.submit,"url":input.url,"expectedUrl":current_url,"timeoutMs":timeout.as_millis(),"maxChars":input.max_chars.unwrap_or(20000),"query":input.query,"offset":input.offset,"limit":input.limit,"showCursor":super::desktop_control::config()?.show_cursor});
             // Unbound reads inspect the owned current document, including native
             // error pages. Explicit source preconditions and all effects stay strict.
             params["observeCurrentDocument"] = json!(
@@ -922,12 +1026,9 @@ async fn run(
                     BrowserOperation::Scan | BrowserOperation::Read
                 ) && input.expected_url.is_none()
             );
-            if matches!(
-                input.action,
-                BrowserOperation::Click | BrowserOperation::Fill | BrowserOperation::Select
-            ) {
+            if effect {
                 diagnostic.phase = "dom_prepare";
-                let deadline = Instant::now() + timeout;
+                let started = Instant::now();
                 loop {
                     check(app, session, gate)?;
                     let mut probe = params.clone();
@@ -950,22 +1051,19 @@ async fn run(
                     let code = prepared["code"]
                         .as_str()
                         .unwrap_or("workflow_browser_action_failed_outcome_unknown");
-                    if !matches!(
-                        code,
-                        "browser_target_not_actionable"
-                            | "browser_target_missing_or_ambiguous"
-                            | "browser_page_not_ready"
-                    ) || Instant::now() >= deadline
+                    if prepare_patience(code, timeout, input.timeout_ms.is_some())
+                        .is_none_or(|patience| started.elapsed() >= patience)
                     {
                         return Err(code.to_string());
                     }
-                    tauri::async_runtime::spawn_blocking(|| {
-                        std::thread::sleep(Duration::from_millis(50))
-                    })
-                    .await
-                    .map_err(|_| "workflow_browser_task_failed")?;
+                    pause(50).await?;
                 }
             }
+            let navigation_before = session
+                .navigation
+                .lock()
+                .map(|tracker| (tracker.started_count, tracker.committed_count))
+                .map_err(|_| "workflow_browser_navigation_unavailable")?;
             // Admission is rechecked after waiting. The effect phase is never retried.
             check(app, session, gate)?;
             diagnostic.phase = if matches!(
@@ -976,10 +1074,7 @@ async fn run(
             } else {
                 "dom_effect"
             };
-            if matches!(
-                input.action,
-                BrowserOperation::Click | BrowserOperation::Fill | BrowserOperation::Select
-            ) {
+            if effect {
                 diagnostic.outcome = "unknown";
             }
             let expression = format!(
@@ -1007,9 +1102,29 @@ async fn run(
                     .unwrap_or("workflow_browser_action_failed_outcome_unknown")
                     .to_string());
             }
+            let mut value = value;
+            if effect {
+                // The action took place. What follows only waits for its result to show and
+                // must not turn a confirmed action into a failure.
+                value["settle"] = settle(
+                    app,
+                    session,
+                    gate,
+                    &browser,
+                    navigation_before,
+                    &current_url,
+                    timeout.min(SETTLE_BUDGET),
+                )
+                .await?;
+            }
             value
         }
     };
+    if let Ok(mut dialogs) = session.dialogs.lock() {
+        if !dialogs.is_empty() {
+            data["dialogs"] = Value::Array(std::mem::take(&mut *dialogs));
+        }
+    }
     check(app, session, gate)?;
     if matches!(
         input.action,
@@ -1044,6 +1159,150 @@ async fn run(
         url,
         data,
     })
+}
+
+/// A page counts as usable this long after its document was parsed, even if a resource hangs.
+const USABLE_DOCUMENT_GRACE: Duration = Duration::from_millis(2500);
+/// The longest wait for the result of a click, key press or form submission to show.
+const SETTLE_BUDGET: Duration = Duration::from_secs(10);
+/// Obstacles such as a banner over a button rarely go away by themselves.
+const OBSTACLE_PATIENCE: Duration = Duration::from_millis(2500);
+/// A target that is not on the page yet may still be rendered by the page's scripts.
+const MISSING_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long preparing an action keeps trying after this refusal; None ends it at once.
+/// A caller that names a timeout decides for itself how long to wait.
+fn prepare_patience(code: &str, timeout: Duration, explicit: bool) -> Option<Duration> {
+    let default = match code {
+        "browser_target_moving" | "browser_page_not_ready" => timeout,
+        "browser_target_missing_or_ambiguous" => MISSING_PATIENCE,
+        "browser_target_not_actionable"
+        | "browser_target_covered"
+        | "browser_target_hidden"
+        | "browser_target_disabled"
+        | "browser_target_readonly"
+        | "browser_target_outside_viewport" => OBSTACLE_PATIENCE,
+        _ => return None,
+    };
+    Some(if explicit {
+        timeout
+    } else {
+        default.min(timeout)
+    })
+}
+
+async fn pause(milliseconds: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(Duration::from_millis(milliseconds))
+    })
+    .await
+    .map_err(|_| "workflow_browser_task_failed".into())
+}
+
+/// Wait until the page stops changing its content. Only revoked authority is an error:
+/// a page that navigates away meanwhile simply has nothing left to wait for.
+async fn quiet(
+    app: &AppHandle,
+    session: &Arc<Session>,
+    gate: &ExecutionLease,
+    browser: &Webview,
+    limit: Duration,
+) -> Result<(), String> {
+    if let Ok(current) = browser.url() {
+        let _ = dom_call(
+            browser,
+            json!({"action":"settle","expectedUrl":current.as_str(),"timeoutMs":limit.as_millis(),"quietMs":250}),
+            app.clone(),
+            session.clone(),
+            gate.clone(),
+            limit + Duration::from_millis(500),
+        )
+        .await;
+    }
+    check(app, session, gate)
+}
+
+/// After an action, wait for what it set in motion: a navigation it started has to arrive and
+/// a page that keeps building has to come to rest. The observation that follows then shows the
+/// result of the action instead of the page as it was before.
+async fn settle(
+    app: &AppHandle,
+    session: &Arc<Session>,
+    gate: &ExecutionLease,
+    browser: &Webview,
+    before: (u64, u64),
+    source_url: &str,
+    budget: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + budget;
+    quiet(
+        app,
+        session,
+        gate,
+        browser,
+        budget.min(Duration::from_millis(1500)),
+    )
+    .await?;
+    let navigation = || {
+        session
+            .navigation
+            .lock()
+            .map(|tracker| {
+                (
+                    tracker.started_count != before.0,
+                    tracker.committed_count != before.1,
+                    tracker.in_flight.is_some(),
+                )
+            })
+            .map_err(|_| "workflow_browser_navigation_unavailable".to_string())
+    };
+    let (started, _, _) = navigation()?;
+    let moved = browser
+        .url()
+        .is_ok_and(|current| current.as_str() != source_url);
+    if !started && !moved {
+        return Ok(json!({"navigated":false}));
+    }
+    let mut usable_since: Option<Instant> = None;
+    let (arrived, loading) = loop {
+        check(app, session, gate)?;
+        let (_, committed, in_flight) = navigation()?;
+        let state = evaluate(
+            browser,
+            json!({"expression":"({url:location.href,ready:document.readyState})","returnByValue":true}),
+            app.clone(),
+            session.clone(),
+            gate.clone(),
+            Duration::from_secs(2),
+        )
+        .await;
+        check(app, session, gate)?;
+        let mut usable = false;
+        if let (Ok(state), Ok(actual)) = (state, browser.url()) {
+            let value = &state["result"]["value"];
+            if value["url"].as_str() == Some(actual.as_str()) {
+                if !in_flight && value["ready"] == "complete" {
+                    break (committed || moved, false);
+                }
+                usable = committed && value["ready"] != "loading";
+            }
+        }
+        if usable {
+            if usable_since.get_or_insert_with(Instant::now).elapsed() >= USABLE_DOCUMENT_GRACE {
+                break (true, true);
+            }
+        } else {
+            usable_since = None;
+        }
+        if Instant::now() >= deadline {
+            break (committed, true);
+        }
+        pause(50).await?;
+    };
+    if arrived {
+        quiet(app, session, gate, browser, Duration::from_millis(1000)).await?;
+    }
+    Ok(json!({"navigated":true,"arrived":arrived,"loading":loading}))
 }
 
 #[path = "workflow_browser_download.rs"]
@@ -1179,14 +1438,83 @@ async fn install_navigation_tracking(
                             Ok(())
                         }),
                     );
+                    let committed_session = callback_session.clone();
+                    let committed = webview2_com::ContentLoadingEventHandler::create(Box::new(
+                        move |_, args| {
+                            if let Some(args) = args {
+                                let mut id = 0;
+                                args.NavigationId(&mut id)?;
+                                if let Ok(mut tracker) = committed_session.navigation.lock() {
+                                    tracker.committed(id);
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    // A page dialog (alert, confirm, prompt, leave-page question) stops every
+                    // script of the page until somebody answers it. Nobody watches this
+                    // browser, so it is answered here and reported with the running action:
+                    // a notice is acknowledged, leaving a page is allowed, a question is
+                    // cancelled unless the action explicitly accepts it.
+                    let dialog_session = callback_session.clone();
+                    let dialog = webview2_com::ScriptDialogOpeningEventHandler::create(Box::new(
+                        move |_, args| {
+                            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                                COREWEBVIEW2_SCRIPT_DIALOG_KIND,
+                                COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT,
+                                COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD,
+                                COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM,
+                            };
+                            if let Some(args) = args {
+                                let mut kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND(0);
+                                let mut message = PWSTR::null();
+                                args.Kind(&mut kind)?;
+                                args.Message(&mut message)?;
+                                let message = webview2_com::take_pwstr(message);
+                                let (name, accept) = if kind
+                                    == COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT
+                                {
+                                    ("alert", true)
+                                } else if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD {
+                                    ("beforeunload", true)
+                                } else if kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM {
+                                    (
+                                        "confirm",
+                                        dialog_session.accept_confirm.load(Ordering::Acquire),
+                                    )
+                                } else {
+                                    ("prompt", false)
+                                };
+                                if accept {
+                                    args.Accept()?;
+                                }
+                                if let Ok(mut dialogs) = dialog_session.dialogs.lock() {
+                                    if dialogs.len() < 5 {
+                                        dialogs.push(dialog_record(name, &message, accept));
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
                     let mut starting_token = 0;
                     let mut completed_token = 0;
+                    let mut committed_token = 0;
+                    let mut dialog_token = 0;
                     webview
                         .add_NavigationStarting(&starting, &mut starting_token)
                         .map_err(|_| "workflow_browser_navigation_tracking_unavailable")?;
                     webview
                         .add_NavigationCompleted(&completed, &mut completed_token)
                         .map_err(|_| "workflow_browser_navigation_tracking_unavailable")?;
+                    webview
+                        .add_ContentLoading(&committed, &mut committed_token)
+                        .map_err(|_| "workflow_browser_navigation_tracking_unavailable")?;
+                    webview
+                        .Settings()
+                        .and_then(|settings| settings.SetAreDefaultScriptDialogsEnabled(false))
+                        .and_then(|_| webview.add_ScriptDialogOpening(&dialog, &mut dialog_token))
+                        .map_err(|_| "workflow_browser_dialog_handling_unavailable")?;
                 }
                 Ok(())
             })();
@@ -1332,6 +1660,18 @@ async fn devtools(
     Err("workflow_browser_requires_windows_webview2".into())
 }
 
+/// What the page asked and how it was answered. The text is page content for the model, cut
+/// to a length that cannot flood its context.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn dialog_record(kind: &str, message: &str, accepted: bool) -> Value {
+    let text: String = message.chars().take(300).collect();
+    json!({
+        "type": kind,
+        "message": text,
+        "answer": if accepted { "accepted" } else { "cancelled" },
+    })
+}
+
 fn retire_after_failed_action(
     action: BrowserOperation,
     outcome: &str,
@@ -1352,7 +1692,27 @@ fn navigation_document_ready(
 ) -> bool {
     completed
         && document["ready"] == "complete"
-        && document["url"].as_str() == Some(actual_url)
+        && navigation_document_current(requested_url, actual_url, document)
+}
+
+/// The requested document is shown and parsed; resources may still be loading.
+fn navigation_document_usable(
+    committed: bool,
+    requested_url: Option<&str>,
+    actual_url: &str,
+    document: &Value,
+) -> bool {
+    committed
+        && matches!(document["ready"].as_str(), Some("interactive" | "complete"))
+        && navigation_document_current(requested_url, actual_url, document)
+}
+
+fn navigation_document_current(
+    requested_url: Option<&str>,
+    actual_url: &str,
+    document: &Value,
+) -> bool {
+    document["url"].as_str() == Some(actual_url)
         // A completed initial blank document cannot confirm an HTTP/file request.
         // Explicit blank navigation uses the same URL normalization as dispatch.
         && (actual_url != "about:blank"
@@ -1389,6 +1749,8 @@ mod tests {
             gate: Mutex::new(None),
             policy_violation: AtomicBool::new(false),
             navigation: Mutex::new(NavigationTracker::default()),
+            dialogs: Mutex::new(Vec::new()),
+            accept_confirm: AtomicBool::new(false),
         });
         let guard = lock_session(&session).unwrap();
         assert!(lock_session(&session).is_err());
@@ -1640,5 +2002,206 @@ mod tests {
             serde_json::to_value(authority).unwrap(),
             "Execution revoked"
         );
+    }
+
+    fn browser_action(fields: Value) -> WorkflowBrowserAction {
+        let mut value = json!({
+            "scope": {
+                "principalId": "u",
+                "projectId": "p",
+                "expectedRootPath": "root",
+                "expectedWorkspaceUpdatedAt": 1,
+                "runId": uuid::Uuid::new_v4().to_string(),
+            },
+        });
+        for (key, item) in fields.as_object().unwrap() {
+            value[key] = item.clone();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn a_key_press_takes_only_named_keys_and_never_free_text() {
+        for key in PRESS_KEYS {
+            assert!(validate(&browser_action(json!({"action":"press","key":key}))).is_ok());
+        }
+        assert!(validate(&browser_action(
+            json!({"action":"press","key":"Enter","selector":"ref:a_1"})
+        ))
+        .is_ok());
+        for key in ["a", "enter", "F13", "Control+A", "", "Enter\n"] {
+            assert_eq!(
+                validate(&browser_action(json!({"action":"press","key":key}))).unwrap_err(),
+                "workflow_browser_key_invalid"
+            );
+        }
+        assert_eq!(
+            validate(&browser_action(json!({"action":"press"}))).unwrap_err(),
+            "workflow_browser_key_invalid"
+        );
+        // A key belongs to a key press only; other actions cannot smuggle one in.
+        assert_eq!(
+            validate(&browser_action(
+                json!({"action":"click","selector":"ref:a_1","key":"Enter"})
+            ))
+            .unwrap_err(),
+            "workflow_browser_key_invalid"
+        );
+        assert!(validate(&browser_action(
+            json!({"action":"fill","selector":"ref:a_1","value":"x","submit":true})
+        ))
+        .is_ok());
+        assert_eq!(
+            validate(&browser_action(
+                json!({"action":"click","selector":"ref:a_1","submit":true})
+            ))
+            .unwrap_err(),
+            "workflow_browser_options_invalid"
+        );
+        assert!(serde_json::from_value::<WorkflowBrowserAction>(
+            json!({"scope":{},"action":"press","key":"Enter","text":"typed"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn preparing_an_action_waits_only_as_long_as_waiting_can_help() {
+        let default = Duration::from_millis(15000);
+        // A target that still moves or a page that still loads gets the whole time.
+        for code in ["browser_target_moving", "browser_page_not_ready"] {
+            assert_eq!(prepare_patience(code, default, false), Some(default));
+        }
+        // A banner over a button or a switched-off control rarely changes by itself.
+        for code in [
+            "browser_target_covered",
+            "browser_target_hidden",
+            "browser_target_disabled",
+            "browser_target_readonly",
+            "browser_target_outside_viewport",
+            "browser_target_not_actionable",
+        ] {
+            assert_eq!(
+                prepare_patience(code, default, false),
+                Some(OBSTACLE_PATIENCE)
+            );
+            // A caller that names a timeout decides for itself.
+            assert_eq!(
+                prepare_patience(code, Duration::from_secs(30), true),
+                Some(Duration::from_secs(30))
+            );
+            assert_eq!(
+                prepare_patience(code, Duration::from_millis(400), false),
+                Some(Duration::from_millis(400))
+            );
+        }
+        assert_eq!(
+            prepare_patience("browser_target_missing_or_ambiguous", default, false),
+            Some(MISSING_PATIENCE)
+        );
+        // Everything else cannot be waited away.
+        for code in [
+            "browser_ref_stale",
+            "browser_target_ambiguous",
+            "browser_url_changed",
+            "browser_key_unsupported",
+            "workflow_browser_action_failed_outcome_unknown",
+        ] {
+            assert_eq!(prepare_patience(code, default, true), None);
+        }
+    }
+
+    #[test]
+    fn a_parsed_page_is_usable_before_its_last_resource_arrives() {
+        let url = "https://example.com/page";
+        let document = |ready: &str| json!({"url":url,"ready":ready});
+        // Only the document of the requested navigation counts, never the one shown before.
+        assert!(!navigation_document_usable(
+            false,
+            Some(url),
+            url,
+            &document("interactive")
+        ));
+        assert!(!navigation_document_usable(
+            true,
+            Some(url),
+            url,
+            &document("loading")
+        ));
+        assert!(navigation_document_usable(
+            true,
+            Some(url),
+            url,
+            &document("interactive")
+        ));
+        assert!(navigation_document_usable(
+            true,
+            Some(url),
+            url,
+            &document("complete")
+        ));
+        assert!(!navigation_document_usable(
+            true,
+            Some(url),
+            "https://example.com/other",
+            &document("interactive")
+        ));
+        assert!(!navigation_document_usable(
+            true,
+            Some(url),
+            "about:blank",
+            &json!({"url":"about:blank","ready":"interactive"})
+        ));
+        // Complete readiness still needs the finished navigation.
+        assert!(!navigation_document_ready(
+            false,
+            Some(url),
+            url,
+            &document("complete")
+        ));
+    }
+
+    #[test]
+    fn every_navigation_is_counted_so_an_action_can_wait_for_the_one_it_started() {
+        let mut tracker = NavigationTracker::default();
+        let generation = tracker.begin("https://example.com/a");
+        tracker.started(1, "https://example.com/a");
+        assert!(!tracker.requested_committed(generation));
+        tracker.committed(1);
+        assert!(tracker.requested_committed(generation));
+        tracker.finished(1, true);
+        assert_eq!(
+            (
+                tracker.started_count,
+                tracker.committed_count,
+                tracker.in_flight
+            ),
+            (1, 1, None)
+        );
+        // A link click starts a navigation nobody requested through the tracker.
+        tracker.started(2, "https://example.com/b");
+        assert_eq!((tracker.started_count, tracker.in_flight), (2, Some(2)));
+        // The commit of another navigation never confirms the requested document.
+        let next = tracker.begin("https://example.com/c");
+        tracker.committed(2);
+        assert!(!tracker.requested_committed(next));
+        assert!(!tracker.requested_committed(generation));
+        assert_eq!(tracker.committed_count, 2);
+        // A navigation that is replaced ends without clearing the one in flight.
+        tracker.started(3, "https://example.com/c");
+        tracker.finished(2, false);
+        assert_eq!(tracker.in_flight, Some(3));
+        tracker.finished(3, true);
+        assert_eq!(tracker.in_flight, None);
+    }
+
+    #[test]
+    fn a_page_dialog_is_reported_with_bounded_text() {
+        assert_eq!(
+            dialog_record("confirm", "Wirklich löschen?", false),
+            json!({"type":"confirm","message":"Wirklich löschen?","answer":"cancelled"})
+        );
+        let long = dialog_record("alert", &"ä".repeat(5000), true);
+        assert_eq!(long["answer"], "accepted");
+        assert_eq!(long["message"].as_str().unwrap().chars().count(), 300);
     }
 }

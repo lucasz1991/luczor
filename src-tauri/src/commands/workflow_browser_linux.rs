@@ -23,6 +23,7 @@ pub(super) async fn install_navigation_tracking(
                             LoadEvent::Started => {
                                 tracker.started(id, view.uri().as_deref().unwrap_or(""))
                             }
+                            LoadEvent::Committed => tracker.committed(id),
                             LoadEvent::Finished => tracker.finished(id, true),
                             _ => {}
                         }

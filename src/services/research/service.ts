@@ -498,6 +498,7 @@ const controller = createResearchController({
           'browser_click',
           'browser_fill',
           'browser_select',
+          'browser_press',
           'browser_screenshot',
           'browser_close',
           'image_analyze',

@@ -93,6 +93,7 @@ const titles: Record<string, string> = {
   browser_click: 'Browserklick',
   browser_fill: 'Formularfeld füllen',
   browser_select: 'Auswahl treffen',
+  browser_press: 'Taste im Browser drücken',
   browser_download: 'Browser-Download',
   camera_status: 'Kamerastatus prüfen',
   camera_capture: 'Kamera-Standbild übernehmen',

@@ -59,6 +59,8 @@ fn native_probe(research_only: bool, live_public: bool, isolated_acceptance: boo
     let server_stop = shutdown.clone();
     let server_host = host.clone();
     let server = std::thread::spawn(move || {
+        // Connections that are never answered, to test a page whose resource hangs.
+        let mut unanswered = Vec::new();
         while !server_stop.load(Ordering::Acquire) {
             if let Ok((mut socket, _)) = listener.accept() {
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(1)));
@@ -82,6 +84,42 @@ fn native_probe(research_only: bool, live_public: bool, isolated_acceptance: boo
                                 .to_string(),
                         )
                     }
+                } else if request.starts_with("GET /never.png ") {
+                    unanswered.push(socket);
+                    continue;
+                } else if request.starts_with("GET /control ") {
+                    (
+                        "text/html",
+                        include_str!("../../../tests/native/browser-control-fixture.html")
+                            .to_string(),
+                    )
+                } else if request.starts_with("GET /control-slow ") {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    (
+                        "text/html",
+                        "<!doctype html><title>Slow</title><h1 id='hit'>Slow page arrived</h1>"
+                            .to_string(),
+                    )
+                } else if request.starts_with("GET /control-search?") {
+                    let query: String = request
+                        .split_once("q=")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or("")
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    (
+                        "text/html",
+                        format!(
+                            "<!doctype html><title>Search</title><h1 id='hit'>Search: {query}</h1>"
+                        ),
+                    )
+                } else if request.starts_with("GET /control-hang ") {
+                    (
+                        "text/html",
+                        "<!doctype html><title>Hang</title><h1>Usable</h1><button>Ready</button><img src='/never.png' alt=''>"
+                            .to_string(),
+                    )
                 } else if request.starts_with("GET /asset.js ") {
                     (
                         "application/javascript",
@@ -401,6 +439,7 @@ async fn probe(
     )
     .await?;
     assert!(file_download.data["bytes"].as_u64().unwrap() > 0);
+    control_probe(app, host, &base).await?;
     let foreign = CallerWebview {
         window: browser.window(),
         webview: browser,
@@ -418,6 +457,235 @@ async fn probe(
     assert!(app.get_webview(BROWSER_WEBVIEW_LABEL).is_none());
     research_probe(app, root, host, &identity, false).await?;
     Ok(())
+}
+
+/// Browser control as a person uses it, in the real WebView2: forms without a button, Enter,
+/// page dialogs, a banner over a button, a slow link and a page whose image never arrives.
+async fn control_probe(app: &AppHandle, host: &str, base: &Value) -> Result<(), String> {
+    let act = |name: &str, fields: Value| {
+        let mut value = base.clone();
+        value["action"] = json!(name);
+        for (key, item) in fields.as_object().unwrap() {
+            value[key] = item.clone();
+        }
+        let app = app.clone();
+        async move {
+            workflow_browser::wf_browser_action(
+                app.clone(),
+                caller(&app),
+                serde_json::from_value(value).unwrap(),
+            )
+            .await
+        }
+    };
+    let control = format!("http://{host}/control");
+    let text = |selector: &'static str| {
+        let read = act("read", json!({"selector":selector}));
+        async move {
+            read.await
+                .map(|result| result.data["text"].as_str().unwrap_or("").to_string())
+        }
+    };
+    let find = |scan: &Value, role: &str, name: &str| -> Option<Value> {
+        scan["elements"]
+            .as_array()?
+            .iter()
+            .find(|el| el["role"] == role && el["name"] == name)
+            .cloned()
+    };
+
+    act("navigate", json!({"url":control})).await?;
+    let scan = act("scan", json!({"limit":100})).await?.data;
+    assert!(
+        find(&scan, "button", "Anmelden").is_some(),
+        "submit caption: {scan}"
+    );
+    assert!(
+        find(&scan, "combobox", "Interesse").is_some(),
+        "label of a wrapped select: {scan}"
+    );
+    assert_eq!(
+        find(&scan, "checkbox", "AGB akzeptieren").expect("hidden checkbox by its label")
+            ["checked"],
+        false
+    );
+    assert!(
+        find(&scan, "clickable", "Mehr laden").is_some(),
+        "div with onclick: {scan}"
+    );
+    assert!(
+        scan["navigationFrom"].as_u64().is_some_and(|from| from > 0),
+        "menu links are listed after the content: {scan}"
+    );
+    assert!(scan_hides_field_content(&scan));
+
+    // A banner over a button: fast refusal with the reason, then the banner is offered.
+    let started = std::time::Instant::now();
+    let covered = act("click", json!({"selector":"#buy"})).await;
+    assert!(
+        matches!(covered, Err(ref error) if error.code() == "browser_target_covered"),
+        "covered click"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "covered click must fail quickly"
+    );
+    let scan = act("scan", json!({"limit":100})).await?.data;
+    let accept = scan["overlay"]["elements"]
+        .as_array()
+        .and_then(|elements| elements.iter().find(|el| el["name"] == "Alle akzeptieren"))
+        .unwrap_or_else(|| panic!("banner must be reported with its button: {scan}"))["ref"]
+        .clone();
+    act("click", json!({"selector":accept})).await?;
+    act("click", json!({"selector":"#buy"})).await?;
+    assert_eq!(text("#buy").await?, "Gekauft");
+    assert!(act("scan", json!({})).await?.data.get("overlay").is_none());
+
+    // Page dialogs are answered instead of blocking the browser.
+    let started = std::time::Instant::now();
+    let alert = act("click", json!({"selector":"#al"})).await?;
+    assert_eq!(alert.data["dialogs"][0]["type"], "alert", "{}", alert.data);
+    assert_eq!(alert.data["dialogs"][0]["message"], "Hinweis");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "alert must not block"
+    );
+    assert_eq!(text("#out").await?, "Alert bestaetigt");
+    let refused = act("click", json!({"selector":"#cf"})).await?;
+    assert_eq!(
+        refused.data["dialogs"][0]["answer"], "cancelled",
+        "{}",
+        refused.data
+    );
+    assert_eq!(text("#out").await?, "Abgelehnt");
+    let accepted = act("click", json!({"selector":"#cf","acceptDialog":true})).await?;
+    assert_eq!(
+        accepted.data["dialogs"][0]["answer"], "accepted",
+        "{}",
+        accepted.data
+    );
+    assert_eq!(text("#out").await?, "Bestaetigt");
+    // The answer of one action never carries over to the next.
+    let again = act("click", json!({"selector":"#cf"})).await?;
+    assert_eq!(again.data["dialogs"][0]["answer"], "cancelled");
+
+    // Controls that plain click() does not reach.
+    act("click", json!({"selector":"#md"})).await?;
+    assert_eq!(
+        act("scan", json!({"query":"Mein Konto"})).await?.data["elements"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "menu that opens on mousedown"
+    );
+    act(
+        "click",
+        json!({"selector":"role=checkbox[name=\"AGB akzeptieren\"]"}),
+    )
+    .await?;
+    let scan = act("scan", json!({"query":"AGB"})).await?.data;
+    assert_eq!(
+        find(&scan, "checkbox", "AGB akzeptieren").unwrap()["checked"],
+        true
+    );
+    act("click", json!({"selector":"text=Mehr laden"})).await?;
+    assert_eq!(text("#out").await?, "Zusatz geladen");
+    act(
+        "select",
+        json!({"selector":"label=Interesse","value":"Garten"}),
+    )
+    .await?;
+    act(
+        "fill",
+        json!({"selector":"label=E-Mail","value":"probe@example.test"}),
+    )
+    .await?;
+    let scan = act("scan", json!({"limit":100})).await?.data;
+    assert_eq!(
+        find(&scan, "combobox", "Interesse").unwrap()["selected"],
+        "Garten"
+    );
+    let mail = find(&scan, "textbox", "E-Mail").unwrap();
+    assert_eq!(mail["filled"], true);
+    assert_eq!(mail["type"], "email");
+    assert!(scan_hides_field_content(&scan));
+
+    // A search box without a button: fill and send in one step.
+    let sent = act(
+        "fill",
+        json!({"selector":"role=textbox[name=\"Produkte suchen\"]","value":"Stichsaege","submit":true}),
+    )
+    .await?;
+    assert_eq!(sent.data["submitted"], "form_submitted", "{}", sent.data);
+    assert_eq!(sent.data["settle"]["arrived"], true, "{}", sent.data);
+    assert!(
+        sent.url.contains("/control-search?q=Stichsaege"),
+        "{}",
+        sent.url
+    );
+    assert_eq!(text("#hit").await?, "Search: Stichsaege");
+
+    // Enter on the focused field.
+    act("navigate", json!({"url":control})).await?;
+    act(
+        "fill",
+        json!({"selector":"role=textbox[name=\"Produkte suchen\"]","value":"Koffer"}),
+    )
+    .await?;
+    let entered = act("press", json!({"key":"Enter"})).await?;
+    assert_eq!(entered.data["effect"], "form_submitted", "{}", entered.data);
+    assert!(
+        entered.url.contains("/control-search?q=Koffer"),
+        "{}",
+        entered.url
+    );
+    let unknown = act("press", json!({"key":"F13"})).await;
+    assert!(matches!(unknown, Err(ref error) if error.code() == "workflow_browser_key_invalid"));
+
+    // A link to a slow page: the action returns when the new page is there.
+    act("navigate", json!({"url":control})).await?;
+    let started = std::time::Instant::now();
+    let slow = act("click", json!({"selector":"role=link[name=\"Langsam\"]"})).await?;
+    assert!(
+        slow.url.ends_with("/control-slow"),
+        "{} {}",
+        slow.url,
+        slow.data
+    );
+    assert_eq!(slow.data["settle"]["arrived"], true, "{}", slow.data);
+    assert_eq!(slow.data["settle"]["loading"], false, "{}", slow.data);
+    assert_eq!(text("#hit").await?, "Slow page arrived");
+    println!(
+        "CONTROL_PROBE_SLOW_LINK_MS={}",
+        started.elapsed().as_millis()
+    );
+
+    // A page whose image never arrives is usable instead of a navigation timeout.
+    let started = std::time::Instant::now();
+    let hang = act(
+        "navigate",
+        json!({"url":format!("http://{host}/control-hang")}),
+    )
+    .await?;
+    assert_eq!(hang.data["readiness"], "interactive", "{}", hang.data);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "hanging resource"
+    );
+    let scan = act("scan", json!({})).await?.data;
+    assert!(find(&scan, "button", "Ready").is_some(), "{scan}");
+    println!(
+        "CONTROL_PROBE_HANGING_PAGE_MS={}",
+        started.elapsed().as_millis()
+    );
+    println!("NATIVE_BROWSER_CONTROL_OK: names and state, banner, dialogs, mousedown, hidden checkbox, select by label, submit, Enter, slow link, hanging resource");
+    Ok(())
+}
+
+/// Field content never appears in a scan; only whether a field is filled.
+fn scan_hides_field_content(scan: &Value) -> bool {
+    !scan.to_string().contains("probe@example.test")
 }
 
 /// A free chat has no project-workspace row. Its approved output owns all research artifacts.
