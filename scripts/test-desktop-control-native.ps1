@@ -1,5 +1,8 @@
 # Native desktop control against one window the probe creates itself. Starts no other program.
+# -Programs instead starts Editor, Rechner and Explorer, takes pointer and keyboard for a few
+# seconds and closes only the windows it opened. Run it only when the user agreed to that.
 # The test binary needs the same Common Controls v6 manifest as the packaged application.
+param([switch]$Programs)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $mt = Get-ChildItem 'C:/Program Files (x86)/Windows Kits/10/bin' -Filter mt.exe -Recurse |
@@ -17,7 +20,13 @@ $probe = $records | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.pro
 if ($LASTEXITCODE -ne 0) { throw 'Native probe manifest embedding failed.' }
 # Windows PowerShell turns redirected native stderr into errors; the completion marker decides.
 $ErrorActionPreference = 'Continue'
-$result = foreach ($filter in @(@('commands::desktop_'), @('commands::system'), @('native_desktop_uia_smoke', '--ignored'))) {
+$filters = @(@('commands::desktop_'), @('commands::system'), @('native_desktop_uia_smoke', '--ignored'))
+$marker = 'NATIVE_DESKTOP_UIA_OK'
+if ($Programs) {
+    $filters = , @('native_desktop_programs_smoke', '--ignored')
+    $marker = 'NATIVE_DESKTOP_PROGRAMS_OK'
+}
+$result = foreach ($filter in $filters) {
     & $probe.executable @filter --test-threads=1 --nocapture 2>&1 | ForEach-Object { $line = [string]$_; Write-Host $line; $line }
 }
-if (($result -match 'test result: FAILED') -or -not ($result -match 'NATIVE_DESKTOP_UIA_OK')) { throw 'Native desktop probe did not complete successfully.' }
+if (($result -match 'test result: FAILED') -or -not ($result -match $marker)) { throw 'Native desktop probe did not complete successfully.' }

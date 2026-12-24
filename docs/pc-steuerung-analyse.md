@@ -44,12 +44,20 @@ Gemeint sind die Werkzeuge `os_*`, mit denen ein Modell Programme, Fenster, Bild
 | Fokus des Nutzers                                              | unverändert                                                  |
 | Terminal: Ausgabe, Umlaute, Not-Aus                            | bestätigt                                                    |
 
+Mit `-Programs` startet dasselbe Skript echte Programme und übernimmt kurz Maus und Tastatur. Der Lauf auf diesem PC dauerte 16 Sekunden:
+
+| Programm | Ergebnis                                                                                                                                                                       |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Rechner  | gestartet, 7 + 8 = 15 über die Schaltflächen gerechnet, geschlossen                                                                                                            |
+| Explorer | eigenen Testordner geöffnet, Datei gefunden und ausgewählt, geschlossen                                                                                                        |
+| Editor   | Text ohne Maus und Fokus gesetzt; im gemeinsamen Modus geklickt, Strg+A, getippt, per Ziehen markiert und gelöscht; Frage nach dem Speichern mit „Nicht speichern“ beantwortet |
+
 Dazu kommen 40 Rust-Tests, Typprüfung, ESLint, Clippy und der gesamte Vitest-Lauf (4.378 bestanden). Ein Test des Laufarchivs mit 1.000 Runden überschritt im Gesamtlauf sein Limit von 60 Sekunden und bestand einzeln.
 
 ## Nicht geprüft
 
-- Bedienung echter Programme wie Editor, Excel oder Explorer und der tatsächliche Programmstart
-- Gemeinsamer Modus mit echter Maus und Tastatur, also auch `os_drag`
+- Andere Programme als Editor, Rechner und Explorer, zum Beispiel Excel
+- Schreiben in die Zwischenablage am echten System, weil es deren Inhalt ersetzt hätte
 - Ein vollständiger Auftrag mit dem lokalen Modell
 - Die installierte App. Die Änderungen sind erst nach einem neuen Build darin enthalten.
 - Linux und macOS. Programme starten, Fenster verwalten und die neuen Bedienaktionen gibt es bisher nur unter Windows.

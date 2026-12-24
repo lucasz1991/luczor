@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
-fn caller(app: &AppHandle) -> CallerWebview {
+pub(super) fn caller(app: &AppHandle) -> CallerWebview {
     let webview = app.get_webview("main").unwrap();
     CallerWebview {
         window: webview.window(),
@@ -105,24 +105,24 @@ impl Drop for Fixture {
     }
 }
 
-struct Probe<'a> {
-    app: &'a AppHandle,
-    execution: Value,
+pub(super) struct Probe<'a> {
+    pub(super) app: &'a AppHandle,
+    pub(super) execution: Value,
 }
 impl Probe<'_> {
-    fn payload<T: serde::de::DeserializeOwned>(&self, mut fields: Value) -> T {
+    pub(super) fn payload<T: serde::de::DeserializeOwned>(&self, mut fields: Value) -> T {
         fields["execution"] = self.execution.clone();
         serde_json::from_value(fields).unwrap()
     }
-    async fn window(&self, mut fields: Value, id: u64) -> Result<Value, String> {
+    pub(super) async fn window(&self, mut fields: Value, id: u64) -> Result<Value, String> {
         fields["windowId"] = json!(id);
         windows::desktop_window_control(caller(self.app), self.payload(fields)).await
     }
-    async fn read(&self, id: u64, query: &str) -> Result<Value, String> {
+    pub(super) async fn read(&self, id: u64, query: &str) -> Result<Value, String> {
         let fields = json!({"windowId": id, "query": query});
         ui::desktop_accessibility_observe(caller(self.app), self.payload(fields)).await
     }
-    async fn act(
+    pub(super) async fn act(
         &self,
         seen: &Value,
         reference: &Value,
@@ -352,9 +352,12 @@ async fn run(app: &AppHandle) -> Result<(), String> {
     terminal(&probe, &session).await
 }
 
-#[test]
-#[ignore = "Creates one own window and a temporary overlay on this desktop; run explicitly"]
-fn native_desktop_uia_smoke() {
+/// A hidden application with its own identity, so that the user's settings are never touched.
+pub(super) fn harness<F, R>(seconds: u64, run: F)
+where
+    F: FnOnce(AppHandle) -> R + Send + 'static,
+    R: std::future::Future<Output = Result<(), String>> + Send,
+{
     let id = uuid::Uuid::new_v4().simple().to_string();
     let mut context = tauri::generate_context!();
     context.config_mut().identifier = format!("de.luczor.controlprobe.{id}");
@@ -375,11 +378,11 @@ fn native_desktop_uia_smoke() {
             let app = app.handle().clone();
             let watchdog = app.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(60));
+                std::thread::sleep(Duration::from_secs(seconds));
                 watchdog.exit(2);
             });
             tauri::async_runtime::spawn(async move {
-                let _ = sender.send(run(&app).await);
+                let _ = sender.send(run(app.clone()).await);
                 app.exit(0);
             });
             Ok(())
@@ -392,5 +395,11 @@ fn native_desktop_uia_smoke() {
         .recv_timeout(Duration::from_secs(2))
         .expect("native probe deadline")
         .expect("native desktop contract");
+}
+
+#[test]
+#[ignore = "Creates one own window and a temporary overlay on this desktop; run explicitly"]
+fn native_desktop_uia_smoke() {
+    harness(60, |app| async move { run(&app).await });
     println!("NATIVE_DESKTOP_UIA_OK");
 }

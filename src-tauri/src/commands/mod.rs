@@ -16,6 +16,8 @@ mod desktop_control_smoke;
 mod desktop_linux;
 #[cfg(target_os = "linux")]
 mod desktop_pipewire;
+#[cfg(all(test, windows, feature = "native-browser-smoke"))]
+mod desktop_programs_smoke;
 mod desktop_target;
 #[cfg(windows)]
 mod desktop_uia;
