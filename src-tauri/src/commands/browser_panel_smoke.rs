@@ -171,6 +171,7 @@ fn native_probe(research_only: bool, live_public: bool, isolated_acceptance: boo
                     monitor: Some(crate::commands::desktop_control::MonitorSelection {
                         id: u32::MAX,
                         name: format!("synthetic-unavailable-monitor-{id}"),
+                        stable_id: None,
                     }),
                     ..Default::default()
                 };

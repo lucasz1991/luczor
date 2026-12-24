@@ -86,6 +86,13 @@ const toolLabels = new Map<string, string>(
     os_scroll: 'Ansicht scrollen',
     os_hotkey: 'Tastenkürzel ausführen',
     os_open_url: 'Webadresse öffnen',
+    os_drag: 'Mit der Maus ziehen',
+    os_app_open: 'Programm öffnen',
+    os_window_control: 'Fenster verwalten',
+    os_ui_read: 'Programmfenster lesen',
+    os_ui_action: 'Programm bedienen',
+    os_terminal_run: 'Terminalbefehl ausführen',
+    os_write_clipboard: 'Zwischenablage beschreiben',
     os_environment: 'Umgebung prüfen',
     'node.run': 'Node-Skript ausführen',
     'python.run': 'Python-Skript ausführen',
@@ -103,7 +110,7 @@ export function toolDisplayIcon(tool: ActivityStep): string {
   if (name.startsWith('agent_')) return 'spark'
   if (name.startsWith('fs_') || name.startsWith('project_cloud_') || name === 'workspace_get') return 'folder'
   if (name.startsWith('model_') || name.startsWith('local_model')) return 'settings'
-  if (name === 'project_terminal_run' || name.endsWith('.run')) return 'code'
+  if (name === 'project_terminal_run' || name === 'os_terminal_run' || name.endsWith('.run')) return 'code'
   if (name.startsWith('image_') || name === 'os_screen_capture') return 'grid'
   if (name.startsWith('memory_') || name.endsWith('_search')) return 'search'
   return 'tool'

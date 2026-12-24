@@ -67,6 +67,8 @@ pub fn observe(payload: ObservePayload) -> Result<DesktopObservation, String> {
     let lease = admit(&payload.execution, false)?;
     let config = super::desktop_control::config()?;
     let target = read_target(payload.window_id)?;
+    #[cfg(windows)]
+    reject_protected(target.process_id)?;
     super::desktop_control::check_target(&target)?;
     super::desktop_control::activity(&target, None, Some(&payload.execution))?;
     lease.check()?;
@@ -150,6 +152,22 @@ impl DesktopActionGuard {
         validate_target_mode(
             &self.observation.visible.target,
             &current,
+            self.observation.captured.elapsed(),
+            self.isolated(),
+        )
+    }
+    /// Per-character check while typing. Focus, geometry and Not-Aus are verified every time;
+    /// the slower monitor enumeration is repeated at most every 100 ms.
+    pub fn check_typing(&self, last_full: &mut Instant) -> Result<(), String> {
+        if last_full.elapsed() >= Duration::from_millis(100) {
+            self.check()?;
+            *last_full = Instant::now();
+            return Ok(());
+        }
+        self.lease.check()?;
+        validate_target_mode(
+            &self.observation.visible.target,
+            &read_target(Some(self.observation.visible.target.window_id))?,
             self.observation.captured.elapsed(),
             self.isolated(),
         )
@@ -261,6 +279,96 @@ fn validate_target_mode(
 
 #[cfg(windows)]
 fn read_target(requested: Option<u64>) -> Result<WindowTarget, String> {
+    read_window(requested, !super::desktop_control::isolated(), false)
+}
+
+/// Accessibility addresses controls directly, so the window need not be in front.
+#[cfg(windows)]
+pub(super) fn read_semantic_target(requested: Option<u64>) -> Result<WindowTarget, String> {
+    let target = read_window(requested, false, false)?;
+    reject_protected(target.process_id)?;
+    Ok(target)
+}
+
+/// Any window the user could manage from the taskbar, including minimized ones.
+#[cfg(windows)]
+pub(super) fn read_any_window(window: u64) -> Result<WindowTarget, String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    let handle = window as usize as *mut std::ffi::c_void;
+    if handle.is_null() || unsafe { GetAncestor(handle, GA_ROOT) } != handle {
+        return Err("desktop_control_window_not_found".into());
+    }
+    let target = read_window(Some(window), false, true)?;
+    reject_protected(target.process_id)?;
+    Ok(target)
+}
+
+/// Luczor must not operate its own approvals, mode switch or Not-Aus. Windows silently drops
+/// input for programs with higher rights, which would otherwise look like a success.
+#[cfg(windows)]
+fn reject_protected(process_id: u32) -> Result<(), String> {
+    // Native probes create their fixture windows inside the test process.
+    if !cfg!(test) && process_id == std::process::id() {
+        return Err("desktop_control_own_window_protected".into());
+    }
+    if elevated(process_id) && !elevated(std::process::id()) {
+        return Err("desktop_control_target_elevated".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn elevated(process_id: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id);
+        if process.is_null() {
+            return true;
+        }
+        let mut token = std::ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+        CloseHandle(process);
+        if !opened {
+            // A program with the same rights always allows this query.
+            return true;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut length = 0;
+        let read = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut TOKEN_ELEVATION as *mut std::ffi::c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        ) != 0;
+        CloseHandle(token);
+        !read || elevation.TokenIsElevated != 0
+    }
+}
+
+/// Visible, titled top-level windows of other programs: (ID, title).
+#[cfg(windows)]
+pub(super) fn visible_windows() -> Vec<(u64, String)> {
+    xcap::Window::all()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|window| {
+            let title = window.title().ok()?;
+            (!title.trim().is_empty()).then_some((u64::from(window.id().ok()?), title))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn read_window(
+    requested: Option<u64>,
+    require_foreground: bool,
+    allow_minimized: bool,
+) -> Result<WindowTarget, String> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, FILETIME, RECT},
         System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
@@ -274,8 +382,8 @@ fn read_target(requested: Option<u64>) -> Result<WindowTarget, String> {
             .map(|id| id as usize as *mut std::ffi::c_void)
             .unwrap_or(foreground);
         if window.is_null()
-            || (!super::desktop_control::isolated() && window != foreground)
-            || IsIconic(window) != 0
+            || (require_foreground && window != foreground)
+            || (!allow_minimized && IsIconic(window) != 0)
             || IsWindowVisible(window) == 0
         {
             return Err("The selected target must be the visible foreground window; refresh the observation after focusing it.".into());

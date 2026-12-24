@@ -51,6 +51,11 @@ export const TOOL_BRANCHES: Branch[] = [
     'maus mouse zeiger cursor tastatur keyboard taste key tippen eingabe klicken scroll'
   ),
   branch(
+    'computer/programs',
+    'Programs and windows',
+    'programm programme program app anwendung anwendungen software starten fenster window minimieren maximieren verschieben bedienen bedienelement button menü feld dialog explorer excel word editor rechner'
+  ),
+  branch(
     'computer/observation',
     'Screen and windows',
     'fenster window screenshot bildschirm capture beobachten observe zwischenablage clipboard bild image vision'
@@ -159,10 +164,12 @@ function branchFor(name: string): string {
   if (name.startsWith('project_cloud_')) return 'files/cloud'
   if (name.startsWith('fs_') || name === 'workspace_get') return 'files/local'
   if (name === 'project_terminal_run') return 'computer/terminal'
+  if (name === 'os_terminal_run') return 'computer/terminal'
+  if (/^os_(app_open|window_control|ui_read|ui_action)$/.test(name)) return 'computer/programs'
   if (name === 'os_open_url') return 'computer/external-browser'
   if (name.startsWith('browser_') || name.startsWith('web_')) return 'computer/browser'
   if (name.startsWith('camera_')) return 'computer/camera'
-  if (/^os_(move_mouse|click|type_text|press_key|scroll|hotkey)$/.test(name)) return 'computer/input'
+  if (/^os_(move_mouse|click|type_text|press_key|scroll|hotkey|drag)$/.test(name)) return 'computer/input'
   if (/^os_(environment|system_diagnostics|control_status)$/.test(name)) return 'computer/system'
   if (name.startsWith('os_') || name === 'image_analyze') return 'computer/observation'
   if (name.startsWith('memory_')) return 'knowledge/memory'

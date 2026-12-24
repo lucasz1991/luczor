@@ -23,8 +23,12 @@ pub enum InputMode {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MonitorSelection {
+    /// Native handle. Windows assigns a new one after every restart or display change.
     pub id: u32,
     pub name: String,
+    /// Hardware identity of this display on this connector. Always read natively, never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -100,14 +104,34 @@ pub(super) fn bound_monitor_index(
     config: &DesktopControlConfig,
     monitors: &[MonitorInfo],
 ) -> Result<usize, &'static str> {
+    let identities: Vec<_> = monitors
+        .iter()
+        .map(|monitor| stable_id(&monitor.name))
+        .collect();
+    match_monitor(config, monitors, &identities)
+}
+
+fn match_monitor(
+    config: &DesktopControlConfig,
+    monitors: &[MonitorInfo],
+    identities: &[Option<String>],
+) -> Result<usize, &'static str> {
     let selection = config
         .monitor
         .as_ref()
         .ok_or("desktop_control_monitor_required")?;
-    let mut matches = monitors
-        .iter()
-        .enumerate()
-        .filter(|(_, monitor)| monitor.id == selection.id && monitor.name == selection.name);
+    // The hardware identity survives a restart; handle and name do not. Without one, only the
+    // exact old binding counts and no other display is guessed.
+    let by_hardware = selection.stable_id.is_some() && identities.iter().any(Option::is_some);
+    let mut matches = monitors.iter().enumerate().filter(|(index, monitor)| {
+        if by_hardware {
+            identities
+                .get(*index)
+                .is_some_and(|id| *id == selection.stable_id)
+        } else {
+            monitor.id == selection.id && monitor.name == selection.name
+        }
+    });
     let (index, _) = matches
         .next()
         .ok_or("desktop_control_monitor_unavailable")?;
@@ -115,6 +139,26 @@ pub(super) fn bound_monitor_index(
         return Err("desktop_control_monitor_ambiguous");
     }
     Ok(index)
+}
+
+#[cfg(windows)]
+fn stable_id(name: &str) -> Option<String> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
+    // EDD_GET_DEVICE_INTERFACE_NAME: DeviceID becomes the monitor's device interface path.
+    const INTERFACE_NAME: u32 = 1;
+    let adapter: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut device: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+    device.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+    // SAFETY: the name is NUL-terminated and the structure is sized and writable.
+    if unsafe { EnumDisplayDevicesW(adapter.as_ptr(), 0, &mut device, INTERFACE_NAME) } == 0 {
+        return None;
+    }
+    let length = device.DeviceID.iter().position(|unit| *unit == 0)?;
+    (length > 0).then(|| String::from_utf16_lossy(&device.DeviceID[..length]))
+}
+#[cfg(not(windows))]
+fn stable_id(_: &str) -> Option<String> {
+    None
 }
 
 pub fn selected_monitor() -> Result<MonitorInfo, String> {
@@ -173,7 +217,7 @@ pub fn activity(
 #[tauri::command]
 pub fn desktop_control_status(window: super::CallerWebview) -> Result<serde_json::Value, String> {
     super::ensure_main_webview(&window)?;
-    let config = config()?;
+    let mut config = config()?;
     let enumeration = monitors();
     let enumeration_failed = enumeration.is_err();
     let monitors = enumeration.unwrap_or_default();
@@ -182,6 +226,11 @@ pub fn desktop_control_status(window: super::CallerWebview) -> Result<serde_json
     } else {
         bound_monitor_index(&config, &monitors)
     };
+    if let (Ok(index), Some(selection)) = (binding, config.monitor.as_mut()) {
+        // Show the current handle of the bound display, not the one from before a restart.
+        selection.id = monitors[index].id;
+        selection.name = monitors[index].name.clone();
+    }
     #[cfg(target_os = "linux")]
     let capture_readiness = binding.and_then(|index| {
         if super::desktop_linux::is_wayland() {
@@ -196,7 +245,7 @@ pub fn desktop_control_status(window: super::CallerWebview) -> Result<serde_json
         "monitorEnumerationAvailable":!enumeration_failed,"captureBlocker":capture_readiness.err(),
         "isolatedBackend": if cfg!(windows) { "win32_window_messages" } else if cfg!(target_os="linux") { "at_spi" } else { "internal_browser_only" },
         "systemInputIndependent":false,"internalBrowserIndependent":true,
-        "guidance":"Interner Browser: eigene DOM-Eingaben. Getrennte Fenstereingaben: unterstützte klassische Windows-Steuerelemente. Systemeingaben teilen Maus und Tastatur mit dem Benutzer; kein automatischer Rückfall."}),
+        "guidance":"Interner Browser: eigene DOM-Eingaben. Getrennte Fenstereingaben: Bedienelemente über os_ui_read und os_ui_action, klassische Windows-Steuerelemente zusätzlich über Mauswerkzeuge. Systemeingaben teilen Maus und Tastatur mit dem Benutzer; kein automatischer Rückfall."}),
     )
 }
 
@@ -204,12 +253,20 @@ pub fn desktop_control_status(window: super::CallerWebview) -> Result<serde_json
 pub fn desktop_control_save(
     window: super::CallerWebview,
     app: AppHandle,
-    payload: DesktopControlConfig,
+    mut payload: DesktopControlConfig,
 ) -> Result<DesktopControlConfig, String> {
     super::ensure_main_webview(&window)?;
     let _input = super::desktop_target::lock_input()?;
+    if let Some(selection) = payload.monitor.as_mut() {
+        // The chosen display is the one listed right now; its identity comes from the system.
+        selection.stable_id = None;
+    }
     if payload.monitor.is_some() {
-        bound_monitor_index(&payload, &monitors()?)?;
+        let displays = monitors()?;
+        let index = bound_monitor_index(&payload, &displays)?;
+        if let Some(selection) = payload.monitor.as_mut() {
+            selection.stable_id = stable_id(&displays[index].name);
+        }
     }
     let mut current = CONFIG
         .get_or_init(|| Mutex::new(DesktopControlConfig::default()))
@@ -308,6 +365,7 @@ mod tests {
             monitor: Some(MonitorSelection {
                 id: 7,
                 name: "Main".into(),
+                stable_id: None,
             }),
             ..Default::default()
         };
@@ -318,6 +376,47 @@ mod tests {
         );
         assert_eq!(
             bound_monitor_index(&config, &[display(7, "Main"), display(7, "Main")]),
+            Err("desktop_control_monitor_ambiguous")
+        );
+    }
+
+    #[test]
+    fn a_restart_keeps_the_same_hardware_and_never_another_display() {
+        let display = |id, name: &str| MonitorInfo {
+            id,
+            name: name.into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+            primary: true,
+        };
+        let config = DesktopControlConfig {
+            monitor: Some(MonitorSelection {
+                id: 7,
+                name: "\\\\.\\DISPLAY1".into(),
+                stable_id: Some("panel-a".into()),
+            }),
+            ..Default::default()
+        };
+        let id = |value: &str| Some(value.to_string());
+        // New handles after a restart, and Windows swapped the names.
+        let displays = [
+            display(20, "\\\\.\\DISPLAY1"),
+            display(21, "\\\\.\\DISPLAY2"),
+        ];
+        assert_eq!(
+            match_monitor(&config, &displays, &[id("panel-b"), id("panel-a")]),
+            Ok(1)
+        );
+        // A different panel that inherited handle and name is not the selected one.
+        assert_eq!(
+            match_monitor(&config, &[display(7, "\\\\.\\DISPLAY1")], &[id("panel-b")]),
+            Err("desktop_control_monitor_unavailable")
+        );
+        assert_eq!(
+            match_monitor(&config, &displays, &[id("panel-a"), id("panel-a")]),
             Err("desktop_control_monitor_ambiguous")
         );
     }
@@ -345,6 +444,7 @@ mod tests {
                 monitor: Some(MonitorSelection {
                     id,
                     name: selected.name.clone(),
+                    stable_id: None,
                 }),
                 ..Default::default()
             };

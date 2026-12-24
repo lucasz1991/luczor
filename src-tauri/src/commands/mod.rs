@@ -18,7 +18,12 @@ mod desktop_linux;
 mod desktop_pipewire;
 mod desktop_target;
 #[cfg(windows)]
+mod desktop_uia;
+#[cfg(all(test, windows, feature = "native-browser-smoke"))]
+mod desktop_uia_smoke;
+#[cfg(windows)]
 mod desktop_window_input;
+pub mod desktop_windows;
 pub mod device_jobs;
 pub mod device_key;
 pub mod device_run_journal;
@@ -38,6 +43,7 @@ pub mod run_archive;
 mod script_environment;
 pub mod system;
 mod system_diagnostics;
+pub mod system_shell;
 pub mod system_status_controller;
 mod system_status_model;
 pub mod system_status_window;

@@ -1,6 +1,9 @@
-//! Linux accessibility actions target an observed application object, never renderer DBus paths.
+//! Accessibility actions target an observed control: AT-SPI on Linux, UI Automation on Windows.
+//! The renderer never supplies DBus paths or native element identifiers.
 use super::execution::{ExecutionOnly, Guarded};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(target_os = "linux")]
+use serde::Serialize;
 #[cfg(target_os = "linux")]
 #[path = "desktop_portal.rs"]
 pub(super) mod portal;
@@ -14,8 +17,16 @@ pub(super) mod portal;
     )
 )]
 pub struct Observe {
+    /// Linux: restrict the snapshot to one application.
     application_pid: Option<u32>,
     max_nodes: Option<usize>,
+    /// Windows: the window whose controls are read. Omit for the foreground window.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "Windows only"))]
+    window_id: Option<u64>,
+    #[cfg_attr(not(windows), allow(dead_code, reason = "Windows only"))]
+    query: Option<String>,
+    #[cfg_attr(not(windows), allow(dead_code, reason = "Windows only"))]
+    offset: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -41,7 +52,15 @@ enum ActionKind {
     Invoke,
     SetText,
     Focus,
+    Toggle,
+    Select,
+    Expand,
+    Collapse,
+    ScrollUp,
+    ScrollDown,
+    ScrollIntoView,
 }
+#[cfg(target_os = "linux")]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
@@ -53,6 +72,7 @@ pub struct Node {
     editable: bool,
     focused: bool,
 }
+#[cfg(target_os = "linux")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -67,15 +87,24 @@ pub struct Snapshot {
 pub async fn desktop_accessibility_observe(
     window: super::CallerWebview,
     payload: Guarded<Observe>,
-) -> Result<Snapshot, String> {
+) -> Result<serde_json::Value, String> {
     super::ensure_main_webview(&window)?;
     #[cfg(target_os = "linux")]
     {
-        tauri::async_runtime::spawn_blocking(move || linux::observe(payload))
+        tauri::async_runtime::spawn_blocking(move || {
+            serde_json::to_value(linux::observe(payload)?)
+                .map_err(|_| "desktop_accessibility_unavailable".to_string())
+        })
+        .await
+        .map_err(|_| "desktop_accessibility_worker_failed")?
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || observe_windows(payload))
             .await
             .map_err(|_| "desktop_accessibility_worker_failed")?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = payload;
         Err("desktop_accessibility_adapter_not_available".into())
@@ -85,19 +114,64 @@ pub async fn desktop_accessibility_observe(
 pub async fn desktop_accessibility_action(
     window: super::CallerWebview,
     payload: Guarded<Action>,
-) -> Result<bool, String> {
+) -> Result<serde_json::Value, String> {
     super::ensure_main_webview(&window)?;
     #[cfg(target_os = "linux")]
     {
-        tauri::async_runtime::spawn_blocking(move || linux::action(payload))
+        tauri::async_runtime::spawn_blocking(move || {
+            linux::action(payload).map(|delivered| serde_json::json!({"delivered": delivered}))
+        })
+        .await
+        .map_err(|_| "desktop_accessibility_worker_failed")?
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || act_windows(payload))
             .await
             .map_err(|_| "desktop_accessibility_worker_failed")?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = payload;
         Err("desktop_accessibility_adapter_not_available".into())
     }
+}
+#[cfg(windows)]
+pub(super) fn observe_windows(payload: Guarded<Observe>) -> Result<serde_json::Value, String> {
+    let request = payload.request;
+    super::desktop_uia::observe(
+        payload.execution,
+        super::desktop_uia::Request {
+            window_id: request.window_id,
+            max_nodes: request.max_nodes.unwrap_or(80),
+            offset: request.offset.unwrap_or(0),
+            query: request.query,
+        },
+    )
+}
+#[cfg(windows)]
+pub(super) fn act_windows(payload: Guarded<Action>) -> Result<serde_json::Value, String> {
+    use super::desktop_uia::Operation;
+    let request = &payload.request;
+    let operation = match request.action {
+        ActionKind::Invoke => Operation::Invoke,
+        ActionKind::SetText => Operation::SetText,
+        ActionKind::Focus => Operation::Focus,
+        ActionKind::Toggle => Operation::Toggle,
+        ActionKind::Select => Operation::Select,
+        ActionKind::Expand => Operation::Expand,
+        ActionKind::Collapse => Operation::Collapse,
+        ActionKind::ScrollUp => Operation::ScrollUp,
+        ActionKind::ScrollDown => Operation::ScrollDown,
+        ActionKind::ScrollIntoView => Operation::ScrollIntoView,
+    };
+    super::desktop_uia::action(
+        &payload.execution,
+        &request.observation_id,
+        &request.node_id,
+        operation,
+        request.value.as_deref(),
+    )
 }
 #[tauri::command]
 pub async fn desktop_adapter_status(
@@ -113,7 +187,7 @@ pub async fn desktop_adapter_status(
     #[cfg(windows)]
     {
         Ok(
-            serde_json::json!({"backend":"win32","windowInput":true,"semanticInput":false,"portal":"not_required"}),
+            serde_json::json!({"backend":"win32","windowInput":true,"semanticInput":true,"portal":"not_required"}),
         )
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -439,6 +513,13 @@ pub(super) mod linux {
             return Err("desktop_accessibility_target_changed".into());
         }
         gate.check()?;
+        // AT-SPI exposes these through the control's own named actions instead.
+        if !matches!(
+            request.action,
+            ActionKind::Invoke | ActionKind::SetText | ActionKind::Focus
+        ) {
+            return Err("desktop_accessibility_action_unsupported".into());
+        }
         if matches!(request.action, ActionKind::Focus)
             && crate::commands::desktop_control::isolated()
         {
@@ -480,6 +561,7 @@ pub(super) mod linux {
             ActionKind::Focus => {
                 proxy(&bus, &current.object, "org.a11y.atspi.Component")?.call("GrabFocus", &())
             }
+            _ => return Err("desktop_accessibility_action_unsupported".into()),
         };
         result.map_err(|_| "desktop_accessibility_action_failed_outcome_unknown".into())
     }

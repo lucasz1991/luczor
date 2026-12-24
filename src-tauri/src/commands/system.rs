@@ -195,10 +195,11 @@ pub(super) fn capture_bound_screen(
     let action = super::desktop_target::lock_input()
         .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_busy"))?;
     let config = super::desktop_control::config().map_err(ScreenCaptureFailure::blocked)?;
-    let selection = config
-        .monitor
-        .as_ref()
-        .ok_or_else(|| ScreenCaptureFailure::blocked("desktop_control_monitor_required"))?;
+    if config.monitor.is_none() {
+        return Err(ScreenCaptureFailure::blocked(
+            "desktop_control_monitor_required",
+        ));
+    }
     if let Some(request) = &payload {
         if request
             .expected_revision
@@ -206,11 +207,6 @@ pub(super) fn capture_bound_screen(
         {
             return Err(ScreenCaptureFailure::blocked(
                 "desktop_control_config_changed",
-            ));
-        }
-        if request.monitor_id.is_some_and(|id| id != selection.id) {
-            return Err(ScreenCaptureFailure::blocked(
-                "desktop_control_capture_outside_selected_monitor",
             ));
         }
     }
@@ -229,6 +225,15 @@ pub(super) fn capture_bound_screen(
         .map_err(|_| ScreenCaptureFailure::blocked("desktop_control_monitors_unavailable"))?;
     let index = super::desktop_control::bound_monitor_index(&config, &infos)
         .map_err(ScreenCaptureFailure::blocked)?;
+    if payload
+        .as_ref()
+        .and_then(|request| request.monitor_id)
+        .is_some_and(|id| id != infos[index].id)
+    {
+        return Err(ScreenCaptureFailure::blocked(
+            "desktop_control_capture_outside_selected_monitor",
+        ));
+    }
     if let Some(lease) = &gate {
         lease
             .check()
@@ -285,6 +290,32 @@ pub async fn read_clipboard(window: crate::commands::CallerWebview) -> Result<St
         .map_err(|e| format!("Clipboard read failed: {e}"))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardPayload {
+    pub text: String,
+}
+
+/// Replace the system clipboard text.
+#[tauri::command]
+pub async fn write_clipboard(
+    window: crate::commands::CallerWebview,
+    payload: Guarded<ClipboardPayload>,
+) -> Result<(), String> {
+    ensure_main_webview(&window)?;
+    let lease = admit(&payload.execution, true)?;
+    let text = payload.request.text;
+    if text.is_empty() || text.chars().count() > 100_000 || text.contains('\0') {
+        return Err("Clipboard text must contain 1 to 100000 characters.".into());
+    }
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {e}"))?;
+    lease.check()?;
+    clipboard
+        .set_text(text)
+        .map_err(|e| format!("Clipboard write failed: {e}"))
+}
+
 #[derive(Debug, Serialize)]
 pub struct WindowInfo {
     pub id: u32,
@@ -296,6 +327,34 @@ pub struct WindowInfo {
     pub height: u32,
     pub focused: bool,
     pub minimized: bool,
+    /// Fully inside the selected Luczor monitor; absent while no monitor is available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_control_monitor: Option<bool>,
+}
+
+fn window_info(window: &xcap::Window, selected: Option<&MonitorInfo>) -> Option<WindowInfo> {
+    let title = window.title().ok()?;
+    if title.trim().is_empty() {
+        return None;
+    }
+    let (x, y) = (window.x().ok()?, window.y().ok()?);
+    let (width, height) = (window.width().ok()?, window.height().ok()?);
+    let minimized = window.is_minimized().unwrap_or(false);
+    Some(WindowInfo {
+        id: window.id().ok()?,
+        title,
+        // Programs without version information have no readable name.
+        app_name: window.app_name().unwrap_or_default(),
+        x,
+        y,
+        width,
+        height,
+        focused: window.is_focused().unwrap_or(false),
+        minimized,
+        on_control_monitor: selected.map(|monitor| {
+            !minimized && super::desktop_control::contains_rect(monitor, x, y, width, height)
+        }),
+    })
 }
 
 /// List visible windows (title + owning app). Read-only perception.
@@ -304,38 +363,17 @@ pub async fn list_windows(
     window: crate::commands::CallerWebview,
 ) -> Result<Vec<WindowInfo>, String> {
     ensure_main_webview(&window)?;
-    let windows = xcap::Window::all().map_err(|e| format!("Window::all failed: {e}"))?;
-    let mut out = Vec::new();
-    for w in windows {
-        let title = w
-            .title()
-            .map_err(|e| format!("Window::title failed: {e}"))?;
-        if title.trim().is_empty() {
-            continue;
-        }
-        out.push(WindowInfo {
-            id: w.id().map_err(|e| format!("Window::id failed: {e}"))?,
-            title,
-            app_name: w
-                .app_name()
-                .map_err(|e| format!("Window::app_name failed: {e}"))?,
-            x: w.x().map_err(|e| format!("Window::x failed: {e}"))?,
-            y: w.y().map_err(|e| format!("Window::y failed: {e}"))?,
-            width: w
-                .width()
-                .map_err(|e| format!("Window::width failed: {e}"))?,
-            height: w
-                .height()
-                .map_err(|e| format!("Window::height failed: {e}"))?,
-            focused: w
-                .is_focused()
-                .map_err(|e| format!("Window::is_focused failed: {e}"))?,
-            minimized: w
-                .is_minimized()
-                .map_err(|e| format!("Window::is_minimized failed: {e}"))?,
-        });
-    }
-    Ok(out)
+    tauri::async_runtime::spawn_blocking(|| {
+        let selected = super::desktop_control::selected_monitor().ok();
+        let windows = xcap::Window::all().map_err(|e| format!("Window::all failed: {e}"))?;
+        // One closing or unreadable window must not hide all the others.
+        Ok(windows
+            .iter()
+            .filter_map(|window| window_info(window, selected.as_ref()))
+            .collect())
+    })
+    .await
+    .map_err(|_| "Window list worker could not finish.".to_string())?
 }
 
 static METRICS_CACHE: OnceLock<Mutex<Option<(Instant, SystemMetrics)>>> = OnceLock::new();
@@ -874,6 +912,68 @@ pub struct MouseClickPayload {
     pub double: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DragPayload {
+    pub from_x: i32,
+    pub from_y: i32,
+    pub to_x: i32,
+    pub to_y: i32,
+}
+
+/// Hold the left button between two points of one observed window.
+#[tauri::command]
+pub async fn mouse_drag(
+    window: crate::commands::CallerWebview,
+    payload: InputPayload<DragPayload>,
+) -> Result<(), String> {
+    ensure_main_webview(&window)?;
+    tauri::async_runtime::spawn_blocking(move || mouse_drag_bound(payload))
+        .await
+        .map_err(|_| "desktop_control_worker_failed")?
+}
+
+fn mouse_drag_bound(payload: InputPayload<DragPayload>) -> Result<(), String> {
+    let guard = DesktopActionGuard::acquire(&payload.execution, &payload.observation_id)?;
+    let request = payload.request;
+    if guard.isolated() {
+        return Err("desktop_control_shared_mode_required".into());
+    }
+    #[cfg(target_os = "linux")]
+    if super::desktop_linux::is_wayland() {
+        return Err("desktop_control_platform_unsupported".into());
+    }
+    let (from, to) = (
+        (request.from_x, request.from_y),
+        (request.to_x, request.to_y),
+    );
+    validate_coordinates(from.0, from.1)?;
+    validate_coordinates(to.0, to.1)?;
+    guard.point(to.0, to.1)?;
+    guard.show_point(from.0, from.1)?;
+    move_pointer(from.0, from.1)?;
+    let mut enigo = new_enigo()?;
+    guard.current_point()?;
+    let result = enigo
+        .button(Button::Left, Direction::Press)
+        .map_err(|e| format!("drag failed: {e}"))
+        .and_then(|()| {
+            const STEPS: i32 = 12;
+            for step in 1..=STEPS {
+                let at = |start: i32, end: i32| start + (end - start) * step / STEPS;
+                guard.check()?;
+                move_pointer(at(from.0, to.0), at(from.1, to.1))?;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(())
+        });
+    // The button must never stay pressed, not even after Not-Aus or a lost target.
+    let released = enigo
+        .button(Button::Left, Direction::Release)
+        .map_err(|e| format!("drag release failed: {e}"));
+    result.and(released)
+}
+
 fn validate_mouse_click(payload: &MouseClickPayload) -> Result<Button, String> {
     match (payload.x, payload.y) {
         (Some(x), Some(y)) => validate_coordinates(x, y)?,
@@ -997,8 +1097,9 @@ fn type_text_bound(payload: InputPayload<TypeTextPayload>) -> Result<(), String>
         return Ok(());
     }
     let mut enigo = new_enigo()?;
+    let mut checked = Instant::now();
     for character in payload.text.chars() {
-        guard.check()?;
+        guard.check_typing(&mut checked)?;
         enigo
             .text(&character.to_string())
             .map_err(|e| format!("type_text failed: {e}"))?;
@@ -1031,6 +1132,20 @@ fn parse_key(name: &str) -> Result<Key, String> {
         "right" => Key::RightArrow,
         "home" => Key::Home,
         "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
         other => {
             let mut chars = other.chars();
             match (chars.next(), chars.next()) {
@@ -1628,6 +1743,7 @@ mod tests {
             height: 800,
             focused: true,
             minimized: false,
+            on_control_monitor: None,
         };
         let value = serde_json::to_value(window).expect("serialize window info");
         assert_eq!(value["focused"], true);

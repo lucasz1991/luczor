@@ -131,9 +131,9 @@ onMounted(load)
           ></label
         >
         <p v-if="status.isolatedBackend === 'win32_window_messages'">
-          Getrennte Fenstereingaben unterstützen klassische Windows-Textfelder und Schaltflächen. Andere Programme
-          können eine eigene Sitzung oder den gemeinsamen Modus benötigen. Eine zweite virtuelle Hardware-Tastatur wird
-          nicht installiert.
+          Luczor liest und bedient Schaltflächen, Felder, Menüs und Listen der meisten Programme direkt, ohne deine Maus
+          und ohne den Fokus zu wechseln. Zeichenflächen, Spiele, Ziehen und globale Tastenkombinationen brauchen den
+          gemeinsamen Modus. Programme mit Administratorrechten bleiben gesperrt.
         </p>
         <p v-else-if="status.isolatedBackend === 'at_spi'">
           Unter Linux/X11 können unterstützte Programme über AT-SPI angesprochen werden. Native Mauswerkzeuge benötigen

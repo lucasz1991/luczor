@@ -71,6 +71,7 @@ pub(super) async fn run(app: &AppHandle, execution: Value) -> Result<(), String>
         monitor: Some(control::MonitorSelection {
             id: monitor.id,
             name: monitor.name.clone(),
+            stable_id: None,
         }),
         ..control::config()?
     };

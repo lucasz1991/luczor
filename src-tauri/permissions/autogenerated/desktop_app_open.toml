@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-app-open"
+description = "Enables the desktop_app_open command without any pre-configured scope."
+commands.allow = ["desktop_app_open"]
+
+[[permission]]
+identifier = "deny-desktop-app-open"
+description = "Denies the desktop_app_open command without any pre-configured scope."
+commands.deny = ["desktop_app_open"]

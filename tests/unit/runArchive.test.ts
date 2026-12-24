@@ -86,6 +86,16 @@ describe('encrypted segmented run archive and coordinator', () => {
             type: 'function',
             function: { name: 'browser_fill', arguments: '{"selector":"ref:login","value":"UNLABELLED_PASSWORD"}' },
           },
+          {
+            id: 'program',
+            type: 'function',
+            function: { name: 'os_ui_action', arguments: '{"ref":"e1","value":"UNLABELLED_PASSWORD"}' },
+          },
+          {
+            id: 'clipboard',
+            type: 'function',
+            function: { name: 'os_write_clipboard', arguments: '{"text":"UNLABELLED_PASSWORD"}' },
+          },
         ],
       },
       {

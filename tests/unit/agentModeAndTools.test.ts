@@ -542,6 +542,34 @@ describe('agent mode and tool reliability', () => {
     expect(next.workingContext?.uncertainMutations).toHaveLength(1)
   })
 
+  it.each([
+    [{ ok: false, code: 'desktop_app_not_found', executed: false }, 2],
+    [{ ok: false, exitCode: 1, settled: true }, 2],
+    [{ ok: false, code: 'desktop_control_window_action_failed' }, 1],
+  ])('allows a desktop retry only after a settled result: %j', async (output, executions) => {
+    mocks.getTool.mockReturnValue({
+      name: 'os_terminal_run',
+      category: 'os',
+      mutating: true,
+      requiresApproval: false,
+      effects: ['execute'],
+      parameters: { type: 'object', additionalProperties: true },
+      execute: mocks.execute,
+    })
+    mocks.execute.mockResolvedValueOnce(output).mockResolvedValueOnce({ ok: true })
+    mocks.streamChatWithTools
+      .mockResolvedValueOnce(browserAgentCall('first', 'os_terminal_run', { command: 'dir' }))
+      .mockResolvedValueOnce(browserAgentCall('second', 'os_terminal_run', { command: 'dir' }))
+      .mockResolvedValueOnce({ content: 'Fertig.', toolCalls: [], rawToolCalls: [] })
+    await runAgent({
+      projectId: 'project-2',
+      mode: 'act',
+      baseMessages: [{ role: 'user', content: 'Zeige den Ordner im Terminal' }],
+      maxRounds: 3,
+    })
+    expect(mocks.execute).toHaveBeenCalledTimes(executions)
+  })
+
   it.each([true, false])(
     'does not replay a redacted original effect after archive restart (confirmed=%s)',
     async confirmed => {

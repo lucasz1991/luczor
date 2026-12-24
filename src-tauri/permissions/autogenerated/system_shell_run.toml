@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-system-shell-run"
+description = "Enables the system_shell_run command without any pre-configured scope."
+commands.allow = ["system_shell_run"]
+
+[[permission]]
+identifier = "deny-system-shell-run"
+description = "Denies the system_shell_run command without any pre-configured scope."
+commands.deny = ["system_shell_run"]

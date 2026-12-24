@@ -273,6 +273,30 @@ describe('focused local tool context', () => {
       expect(external.some(name => name.startsWith('os_'))).toBe(true)
     })
 
+    const programs = ['os_app_open', 'os_list_windows', 'os_ui_read', 'os_ui_action', 'os_window_control']
+    it.each([
+      'Öffne den Editor und schreibe eine Notiz',
+      'Starte Excel',
+      'Klicke im Programm Lager auf Speichern',
+      'Minimiere alle Fenster',
+      'Verschiebe das Fenster auf den anderen Bildschirm',
+    ])('offers the program controls together: %s', objective => {
+      for (const budget of [6, 8]) expect(offered(objective, [], budget)).toEqual(expect.arrayContaining(programs))
+    })
+
+    it('offers the system terminal when the task names it', () => {
+      expect(offered('Zeige mir per PowerShell die freien Laufwerke', [], 6)).toContain('os_terminal_run')
+      expect(offered('Führe im Terminal den Befehl ipconfig aus')).toContain('os_terminal_run')
+    })
+
+    it('continues in the opened program and leaves other tasks alone', () => {
+      const program: WireMessage[] = [...opened, ...browserResult('os_ui_read', 'c3')]
+      expect(offered('Und jetzt auf Speichern klicken.', program)).toEqual(expect.arrayContaining(programs))
+      expect(offered('Und jetzt auf Speichern klicken.', opened)).not.toContain('os_ui_action')
+      expect(offered('Schreibe ein Programm in Python')).not.toContain('os_ui_action')
+      expect(offered('Öffne example.com und klicke auf Anmelden')).not.toContain('os_app_open')
+    })
+
     it('fits opening, scanning, clicking and typing into the small budget', () => {
       const names = offered('Melde mich auf http://127.0.0.1:8080/ für den Newsletter an.', [], 6)
       expect(names.slice(0, 4)).toEqual(['browser_open', 'browser_dom_scan', 'browser_click', 'browser_fill'])

@@ -42,14 +42,21 @@ const linkPattern = /https?:\/\/\S+|\bwww\.\S+/g
 /** A bare domain such as example.com. The part after the @ of an e-mail address is none. */
 const domainPattern = /(^|[^@\w.-])[a-z0-9][a-z0-9.-]*\.(?:de|com|org|net|at|ch|eu|info|shop)\b(?![\w-])/g
 
-/** The latest browser action in the recent conversation decides, and closing ends the session. */
-function browserSessionOpen(archive?: () => readonly WireMessage[]): boolean {
+const PROGRAM_TOOLS = ['os_app_open', 'os_list_windows', 'os_ui_read', 'os_ui_action', 'os_window_control']
+
+/** The latest page or program action in the recent conversation decides, and closing ends the browser session. */
+function openSession(archive?: () => readonly WireMessage[]): 'browser' | 'program' | undefined {
   const latest = [...(archive?.().slice(-12) ?? [])]
     .reverse()
     .find(
-      message => message.role === 'tool' && message.name?.startsWith('browser_') && message.name !== 'browser_status'
+      message =>
+        message.role === 'tool' &&
+        !!message.name &&
+        ((message.name.startsWith('browser_') && message.name !== 'browser_status') ||
+          PROGRAM_TOOLS.includes(message.name))
     )
-  return latest?.role === 'tool' && latest.name !== 'browser_close'
+  if (latest?.role !== 'tool' || !latest.name || latest.name === 'browser_close') return undefined
+  return latest.name.startsWith('browser_') ? 'browser' : 'program'
 }
 
 export function focusedTools(
@@ -334,7 +341,23 @@ export function focusedTools(
         /recherch|\bresearch|\binternet\b|\bonline\b|im netz\b|\bgoogl|duckduckgo|web ?such|web ?search|\bnews\b|schlagzeilen|aktuelle[nrs]? (?:nachricht|meldung|preis|kurs)/.test(
           text
         )
+      // Operating an installed program: a program is named together with something to do in it.
+      const programObjective =
+        !browserObjective &&
+        /\b(?:programm|anwendung|app|explorer|excel|word|powerpoint|outlook|editor|notepad|paint|taschenrechner|rechner|task-?manager)\b/.test(
+          prose
+        ) &&
+        /öffne|\bopen|start|klick|click|bedien|schließ|\bclose|minimier|maximier|verschieb|tippe|trage|wechsel|steuer/.test(
+          prose
+        )
+      const terminalObjective =
+        /terminal|powershell|kommandozeile|command line|eingabeaufforderung|konsole|\bcmd\b|\bshell\b/.test(prose)
+      const windowObjective =
+        programObjective ||
+        /desktop|bildschirm|\bscreen\b|fenster|\bwindow\b|\bmaus|\bmouse|tastatur|keyboard/.test(prose)
       const desktopObjective =
+        programObjective ||
+        terminalObjective ||
         /desktop|bildschirm|screen|fenster|window|maus|mouse|tastatur|keyboard|extern|chrome|firefox|edge|hardware|diagnos|system/.test(
           text
         )
@@ -347,8 +370,10 @@ export function focusedTools(
       // Chrome or the desktop means an external window, which these controls cannot reach.
       const pageControl = (address || /browser/.test(prose)) && !fileObjective && !desktopObjective
       // "Click on contact" after a page was opened names neither. The open session is the signal.
-      const pageFollowUp =
-        !pageControl && !fileObjective && !researchObjective && !desktopObjective && browserSessionOpen(archive)
+      const session =
+        pageControl || fileObjective || researchObjective || desktopObjective ? undefined : openSession(archive)
+      const pageFollowUp = session === 'browser'
+      const programFollowUp = session === 'program' && !browserObjective
       const preferred = ['project_get_state', 'workspace_get', 'agent_assist']
       const repositoryFirst =
         /\b(repo(?:sitory)?|code|quellcode|codegraph|graph|lsp|symbole?s?|funktion(?:en)?|functions?|imports?|references?|referenzen|aufrufer|callers?|abhängigkeiten)\b/u.test(
@@ -381,6 +406,7 @@ export function focusedTools(
         .filter(
           name =>
             (name.startsWith('browser_') ||
+              PROGRAM_TOOLS.includes(name) ||
               ['camera_status', 'camera_capture', 'os_control_status', 'agent_assist', 'agent_assist_status'].includes(
                 name
               )) &&
@@ -410,6 +436,8 @@ export function focusedTools(
             ? ['browser_dom_scan', 'browser_click', 'browser_fill', ...(compactSelection ? [] : ['browser_select'])]
             : []),
           ...repositoryFirst,
+          ...(terminalObjective ? ['os_terminal_run'] : []),
+          ...(windowObjective || programFollowUp ? PROGRAM_TOOLS : []),
           ...(compactSelection ? taskPreferred : []),
           ...matched,
           ...preferred,

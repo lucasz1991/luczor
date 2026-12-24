@@ -141,6 +141,13 @@ const TOOL_CONTRACT = [
   { name: 'os_open_url', category: 'os', mutating: true, requiresApproval: true },
   { name: 'os_environment', category: 'os', mutating: false, requiresApproval: true },
   { name: 'os_observe_desktop', category: 'os', mutating: false, requiresApproval: true },
+  { name: 'os_drag', category: 'os', mutating: true, requiresApproval: true },
+  { name: 'os_app_open', category: 'os', mutating: true, requiresApproval: true },
+  { name: 'os_window_control', category: 'os', mutating: true, requiresApproval: true },
+  { name: 'os_ui_read', category: 'os', mutating: false, requiresApproval: true },
+  { name: 'os_ui_action', category: 'os', mutating: true, requiresApproval: true },
+  { name: 'os_terminal_run', category: 'os', mutating: true, requiresApproval: true },
+  { name: 'os_write_clipboard', category: 'os', mutating: true, requiresApproval: true },
   { name: 'web_search', category: 'app', mutating: true, requiresApproval: true },
   { name: 'web_read', category: 'app', mutating: true, requiresApproval: true },
   { name: 'browser_status', category: 'app', mutating: false, requiresApproval: false },
@@ -205,8 +212,8 @@ const TOOL_CONTRACT = [
 ] as const
 
 // Model-facing contracts include the chat camera and the local analysis paths for captured images.
-const TOOL_SCHEMA_SHA256 = '3f5bd4a21eed9c02645d94c9a85934f728930f65672dafea2562089af6f2d330'
-const CORE_TOOL_SCHEMA_SHA256 = '2a3675ea274f040e958c5843e61fb68f7952f45bad33b1e3c2e2139cab480462'
+const TOOL_SCHEMA_SHA256 = '5d7dcd3536e8729fe2b54226b2de3da300e5bd5dd8dab4118e9226899a8cd406'
+const CORE_TOOL_SCHEMA_SHA256 = '30eb60d29c323e49952f694aa16f96a4544a0f7b1a11e0f4c03a4c25091ef37d'
 const PROJECT_CONTEXT = { projectId: 'project-1' }
 
 describe('tool registry contract', () => {

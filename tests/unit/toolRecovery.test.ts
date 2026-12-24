@@ -615,4 +615,13 @@ describe('tool failure recovery', () => {
     })
     expect(outcome.ok).toBe(false)
   })
+
+  it.each([
+    ['os_ui_read', 'desktop_control_window_outside_selected_monitor', 'os_window_control'],
+    ['os_type_text', 'desktop_control_isolated_focus_not_supported', 'os_ui_read'],
+    ['os_ui_action', 'desktop_accessibility_target_changed', 'os_ui_read'],
+  ])('leads %s from %s to the tool that helps', (name, code, next) => {
+    const outcome = new ToolRecoveryGuard().record(name, {}, { ok: false, output: { ok: false, code } })
+    expect(outcome.output).toMatchObject({ recovery: { code, next_tool: next } })
+  })
 })

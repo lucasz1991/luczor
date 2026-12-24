@@ -20,6 +20,8 @@ const pool = [
   'browser_dom_read',
   'os_open_url',
   'os_click',
+  'os_app_open',
+  'os_terminal_run',
   'fs_read',
   'memory_recall',
   'device_dispatch',
@@ -209,6 +211,8 @@ describe('hierarchical tool discovery', () => {
     ['Dateisystem auslesen', 'fs_read'],
     ['external chrome', 'os_open_url'],
     ['Tastatur', 'os_click'],
+    ['Programm starten', 'os_app_open'],
+    ['PowerShell', 'os_terminal_run'],
   ])('finds synonyms without relying on tool descriptions: %s', (query, name) => {
     expect(searchToolCatalog(pool, query).map(item => item.meta.name)).toContain(name)
   })

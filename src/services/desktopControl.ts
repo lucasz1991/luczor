@@ -93,3 +93,117 @@ export function desktopCaptureFailure(cause: unknown, preflight: boolean) {
     ...(notStarted ? { executed: false as const, next_tool: 'os_control_status' } : {}),
   }
 }
+
+type ControlFailure = { error: string; started?: true; next_tool?: string }
+/** Every native refusal below happens before the effect, unless `started` says otherwise. */
+const controlFailures = new Map<string, ControlFailure>(
+  Object.entries({
+    desktop_control_own_window_protected: {
+      error: 'Luczor bedient seine eigenen Fenster nicht selbst. Freigaben, Modus und Not-Aus bleiben beim Nutzer.',
+    },
+    desktop_control_target_elevated: {
+      error:
+        'Das Programm läuft mit Administratorrechten oder ist geschützt. Windows lässt dort keine Bedienung durch Luczor zu. Dem Nutzer mitteilen, nicht umgehen.',
+    },
+    desktop_control_window_outside_selected_monitor: {
+      error:
+        'Das Fenster liegt nicht vollständig auf Luczors Bildschirm. Mit os_window_control und action to_monitor dorthin holen, dann erneut versuchen.',
+      next_tool: 'os_window_control',
+    },
+    desktop_control_window_not_found: {
+      error: 'Dieses Fenster gibt es nicht mehr. Fensterliste neu lesen.',
+      next_tool: 'os_list_windows',
+    },
+    desktop_control_target_changed: {
+      error: 'Das Fenster gehört inzwischen zu einem anderen Programm. Fensterliste neu lesen.',
+      next_tool: 'os_list_windows',
+    },
+    desktop_control_window_position_invalid: { error: 'x und y gehören zusammen.' },
+    desktop_control_window_action_failed: {
+      error: 'Windows hat die Fensteraktion nicht bestätigt. Zustand mit os_list_windows prüfen.',
+      started: true,
+      next_tool: 'os_list_windows',
+    },
+    desktop_control_isolated_focus_not_supported: {
+      error:
+        'Bei getrennten Eingaben nimmt Luczor dem Nutzer den Fokus nicht weg. os_ui_read und os_ui_action funktionieren ohne Fokus. Nur wenn das nicht reicht: Der Nutzer kann unter Einstellungen, Bildschirmsteuerung den gemeinsamen Modus wählen.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_control_shared_mode_required: {
+      error:
+        'Ziehen mit der Maus braucht den gemeinsamen Modus. Der Nutzer kann ihn unter Einstellungen, Bildschirmsteuerung wählen.',
+    },
+    desktop_control_isolated_action_unsupported_use_internal_browser_or_supported_control: {
+      error:
+        'Dieses Bedienelement nimmt keine getrennte Mauseingabe an. Die Bedienelemente mit os_ui_read lesen und mit os_ui_action bedienen.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_control_external_browser_launch_uses_system_focus_use_browser_open: {
+      error: 'Bei getrennten Eingaben Webseiten mit browser_open im internen Browser öffnen.',
+      next_tool: 'browser_open',
+    },
+    desktop_control_delivery_unconfirmed_do_not_repeat_without_observation: {
+      error: 'Das Programm hat die Aktion nicht bestätigt. Vor jeder Wiederholung den Zustand mit os_ui_read prüfen.',
+      started: true,
+      next_tool: 'os_ui_read',
+    },
+    desktop_control_read_only: { error: 'Dieses Feld ist schreibgeschützt.' },
+    desktop_control_platform_unsupported: { error: 'Diese Funktion gibt es auf diesem Betriebssystem noch nicht.' },
+    desktop_accessibility_observation_missing_or_consumed: {
+      error: 'Die Beobachtung ist unbekannt oder abgelaufen. Fenster mit os_ui_read neu lesen.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_accessibility_observation_expired_or_changed: {
+      error: 'Die Beobachtung ist abgelaufen. Fenster mit os_ui_read neu lesen.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_accessibility_target_changed: {
+      error: 'Das Bedienelement ist nicht mehr dasselbe. Fenster mit os_ui_read neu lesen.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_accessibility_node_not_observed: {
+      error: 'Diese ref stammt nicht aus der Beobachtung. Eine ref aus os_ui_read unverändert übernehmen.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_accessibility_target_disabled: {
+      error: 'Das Bedienelement ist gerade gesperrt. Oft fehlt vorher eine Eingabe oder Auswahl.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_accessibility_action_unsupported: {
+      error: 'Das Bedienelement kennt diese Aktion nicht. Nur eine unter actions genannte Aktion verwenden.',
+      next_tool: 'os_ui_read',
+    },
+    desktop_accessibility_value_invalid: { error: 'Der Wert passt nicht zu diesem Bedienelement.' },
+    desktop_accessibility_unavailable: { error: 'Die Bedienelemente dieses Fensters sind nicht lesbar.' },
+    desktop_app_path_invalid: {
+      error: 'Nur vorhandene Dateien, Ordner und Programme auf lokalen Laufwerken mit vollständigem Pfad.',
+    },
+    desktop_app_start_cancelled: { error: 'Der Start wurde abgebrochen, zum Beispiel in der Windows-Rückfrage.' },
+    desktop_app_start_failed: { error: 'Windows konnte das Programm oder die Datei nicht öffnen.' },
+    desktop_app_catalog_unavailable: { error: 'Die Liste der installierten Programme ist nicht lesbar.' },
+    system_shell_unavailable: { error: 'Diese Shell gibt es auf diesem Betriebssystem nicht.' },
+    system_shell_cmd_requires_one_line: { error: 'cmd nimmt nur eine Zeile an. Für mehrere Zeilen powershell nutzen.' },
+    system_shell_command_too_long: { error: 'Der Befehl ist zu lang.' },
+    system_shell_command_invalid: { error: 'Der Befehl ist leer oder zu lang.' },
+    system_shell_directory_invalid: { error: 'Der Arbeitsordner muss ein vorhandener vollständiger Pfad sein.' },
+    system_shell_timeout_invalid: { error: 'Das Zeitlimit muss zwischen 1 und 600 Sekunden liegen.' },
+  })
+)
+
+/** A known native refusal as a tool result; anything else stays an exception with unknown effect. */
+export function desktopControlFailure(cause: unknown) {
+  const code = typeof cause === 'string' ? cause : cause instanceof Error ? cause.message : ''
+  const known = controlFailures.get(code)
+  if (known)
+    return {
+      ok: false as const,
+      code,
+      error: known.error,
+      ...(known.started ? {} : { executed: false as const }),
+      ...(known.next_tool ? { next_tool: known.next_tool } : {}),
+    }
+  const blocked = desktopControlCode(code)
+  return blocked
+    ? { ok: false as const, code: blocked, error: desktopControlError(blocked), executed: false as const }
+    : undefined
+}

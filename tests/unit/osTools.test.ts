@@ -247,4 +247,83 @@ describe('native computer perception and input contracts', () => {
       },
     })
   })
+
+  describe('programs, windows, controls and terminal', () => {
+    const execution = expect.any(Object)
+    beforeEach(() => {
+      mocks.invoke.mockResolvedValue({ ok: true })
+      updateExecutionControls({ mode: 'act', killSwitch: false, scope: 'computer-test' })
+    })
+
+    it.each<[string, Record<string, unknown>, string, Record<string, unknown>]>([
+      ['os_app_open', { name: 'Editor' }, 'desktop_app_open', { name: 'Editor' }],
+      [
+        'os_window_control',
+        { window_id: 5, action: 'move', x: -10, y: 20 },
+        'desktop_window_control',
+        { windowId: 5, action: 'move', x: -10, y: 20 },
+      ],
+      ['os_ui_read', { window_id: 5 }, 'desktop_accessibility_observe', { windowId: 5, offset: 0, maxNodes: 60 }],
+      [
+        'os_ui_action',
+        { observation_id: 'o', ref: 'e1', action: 'set_text', value: '' },
+        'desktop_accessibility_action',
+        { observationId: 'o', nodeId: 'e1', action: 'set_text', value: '' },
+      ],
+      ['os_terminal_run', { command: 'dir' }, 'system_shell_run', { command: 'dir', timeoutSeconds: 60 }],
+      ['os_write_clipboard', { text: 'a' }, 'write_clipboard', { text: 'a' }],
+      [
+        'os_drag',
+        { from_x: 1, from_y: 2, to_x: 3, to_y: 4, observation_id: 'o' },
+        'mouse_drag',
+        { fromX: 1, fromY: 2, toX: 3, toY: 4, observationId: 'o' },
+      ],
+    ])('passes %s to its native command', async (name, args, command, payload) => {
+      expect(await execute(name, args)).toMatchObject({ ok: true })
+      expect(mocks.invoke).toHaveBeenCalledWith(command, { payload: { ...payload, execution } })
+    })
+
+    it.each<[string, Record<string, unknown>]>([
+      ['os_app_open', {}],
+      ['os_app_open', { name: 'Editor', path: 'C:/a.exe' }],
+      ['os_window_control', { window_id: 5, action: 'kill' }],
+      ['os_window_control', { window_id: 5, action: 'move', x: 1 }],
+      ['os_window_control', { window_id: 5, action: 'close', x: 1, y: 1 }],
+      ['os_ui_read', { window_id: '5' }],
+      ['os_ui_action', { observation_id: 'o', ref: 'e1', action: 'set_text' }],
+      ['os_ui_action', { observation_id: 'o', ref: 'e1', action: 'invoke', value: 'x' }],
+      ['os_terminal_run', { command: ' ' }],
+      ['os_terminal_run', { command: 'dir', timeout_seconds: 601 }],
+      ['os_drag', { from_x: 1, from_y: 2, to_x: 3 }],
+    ])('rejects malformed %s before native admission: %j', async (name, args) => {
+      await expect(execute(name, args)).rejects.toThrow()
+      expect(mocks.invoke).not.toHaveBeenCalled()
+    })
+
+    it('changes nothing in observe mode', async () => {
+      updateExecutionControls({ mode: 'observe', killSwitch: false, scope: 'computer-test' })
+      await expect(execute('os_terminal_run', { command: 'dir' })).rejects.toThrow()
+      await expect(execute('os_app_open', { name: 'Editor' })).rejects.toThrow()
+      const commands = mocks.invoke.mock.calls.map(([command]) => command)
+      expect(commands).not.toContain('system_shell_run')
+      expect(commands).not.toContain('desktop_app_open')
+    })
+
+    it('separates a proven refusal, an unconfirmed effect and an unknown failure', async () => {
+      const click = { observation_id: 'o', ref: 'e1', action: 'invoke' }
+      mocks.invoke.mockRejectedValueOnce('desktop_control_target_elevated')
+      expect(await execute('os_ui_action', click)).toMatchObject({ ok: false, executed: false })
+      mocks.invoke.mockRejectedValueOnce('desktop_control_delivery_unconfirmed_do_not_repeat_without_observation')
+      const unclear = await execute('os_ui_action', click)
+      expect(unclear).toMatchObject({ ok: false, next_tool: 'os_ui_read' })
+      expect(unclear).not.toHaveProperty('executed')
+      mocks.invoke.mockRejectedValueOnce('something new')
+      await expect(execute('os_ui_action', click)).rejects.toBe('something new')
+    })
+
+    it('treats a failed command as a known result', async () => {
+      mocks.invoke.mockResolvedValueOnce({ ok: false, exitCode: 1, stderr: 'x' })
+      expect(await execute('os_terminal_run', { command: 'dir' })).toMatchObject({ exitCode: 1, settled: true })
+    })
+  })
 })

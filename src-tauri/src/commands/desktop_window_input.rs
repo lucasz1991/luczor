@@ -109,8 +109,9 @@ pub fn text(guard: &DesktopActionGuard, text: &str) -> Result<(), String> {
     if unsafe { GetWindowLongW(window, GWL_STYLE) } as u32 & ES_READONLY as u32 != 0 {
         return Err("desktop_control_read_only".into());
     }
+    let mut checked = std::time::Instant::now();
     for character in text.encode_utf16() {
-        guard.check()?;
+        guard.check_typing(&mut checked)?;
         message(window, WM_CHAR, character as usize, 1)?;
     }
     Ok(())

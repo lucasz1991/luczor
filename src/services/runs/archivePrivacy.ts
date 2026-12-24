@@ -61,8 +61,14 @@ export function createArchivePrivacy() {
     return result
   }
 
+  const privateArguments = new Map<unknown, string>([
+    ['browser_fill', 'value'],
+    ['os_ui_action', 'value'],
+    ['os_type_text', 'text'],
+    ['os_write_clipboard', 'text'],
+  ])
   function argumentsFor(name: unknown, value: unknown): unknown {
-    const field = name === 'browser_fill' ? 'value' : name === 'os_type_text' ? 'text' : undefined
+    const field = privateArguments.get(name)
     if (!field) return sanitize(value)
     // An input target can be a password field without saying so in the model arguments.
     if (typeof value === 'string') {

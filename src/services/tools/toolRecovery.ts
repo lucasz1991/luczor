@@ -1,5 +1,6 @@
 import { compactToolOutput } from '@/services/inference/contextBudget'
 import { getBrowserFailure } from '@/services/browserFailure'
+import { desktopControlFailure } from '@/services/desktopControl'
 import { isWebRead } from './webReads'
 
 type Outcome = { ok: boolean; error?: string; output?: unknown }
@@ -215,6 +216,13 @@ function recovery(name: string, outcome: Outcome): Recovery | undefined {
       next_arguments: { action: 'capabilities' },
     }
   }
+  const refusal = name.startsWith('os_') ? desktopControlFailure(output?.code) : undefined
+  if (refusal)
+    return {
+      code: refusal.code,
+      guidance: refusal.error,
+      ...('next_tool' in refusal && refusal.next_tool ? { next_tool: refusal.next_tool } : {}),
+    }
   if (name.startsWith('os_') && /Desktop observation|Desktop focus|visible foreground window/u.test(error)) {
     return {
       code: 'desktop_observation_required',
