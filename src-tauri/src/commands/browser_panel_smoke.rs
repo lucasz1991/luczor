@@ -674,11 +674,7 @@ async fn control_probe(app: &AppHandle, host: &str, base: &Value) -> Result<(), 
     let started = std::time::Instant::now();
     let answered = act("click", json!({"selector":"#async"})).await?;
     let seen = act("read", json!({"selector":"#out"})).await?;
-    assert_eq!(
-        seen.data["text"], "Antwort vom Server",
-        "{}",
-        answered.data
-    );
+    assert_eq!(seen.data["text"], "Antwort vom Server", "{}", answered.data);
     assert_eq!(answered.data["settle"]["waiting"], false);
     println!(
         "CONTROL_PROBE_BACKGROUND_REQUEST_MS={}",
